@@ -1,8 +1,13 @@
 from django.shortcuts import render, redirect
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
-def Login(request):
-    if request.method == 'POST':
+
+
+def agenda(request):
+    return render(request, 'turnos/agenda.html')
+
+
+def Login(request):    if request.method == 'POST':
         email    = request.POST.get('email')
         password = request.POST.get('password')
 

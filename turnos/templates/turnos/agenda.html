@@ -1,0 +1,140 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agenda de pacientes</title>
+  <link rel="stylesheet" href="{% static 'css/agenda.css' %}">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">Agenda</p>
+        <h1>Pacientes del día</h1>
+      </div>
+      <div class="date-pill">Lunes, 23 de agosto</div>
+    </header>
+
+    <section class="summary" aria-label="Resumen de agenda">
+      <div class="stat">
+        <span>Turnos hoy</span>
+        <strong>12</strong>
+      </div>
+      <div class="stat">
+        <span>Confirmados</span>
+        <strong>8</strong>
+      </div>
+      <div class="stat">
+        <span>Pendientes</span>
+        <strong>3</strong>
+      </div>
+      <div class="stat">
+        <span>Ausentes</span>
+        <strong>1</strong>
+      </div>
+    </section>
+
+    <div class="toolbar">
+      <div class="search-wrap">
+        <input type="search" placeholder="Buscar paciente o turno" aria-label="Buscar paciente" />
+      </div>
+      <button class="primary-btn" type="button">+ Nuevo turno</button>
+    </div>
+
+    <main class="panel">
+      <div class="list-header">
+        <h2>Lista de pacientes</h2>
+        <span>5 pendientes de confirmación</span>
+      </div>
+
+      <ul class="patient-list">
+        <li class="patient-item">
+          <div class="patient-main">
+            <div class="avatar">MA</div>
+            <div class="patient-info">
+              <h3>María Alvarez</h3>
+              <p>Consulta de seguimiento · 09:00 hs</p>
+            </div>
+          </div>
+          <div class="meta">
+            <span class="badge badge-confirmado">Confirmado</span>
+            <span class="time">09:00</span>
+          </div>
+        </li>
+
+        <li class="patient-item">
+          <div class="patient-main">
+            <div class="avatar">JR</div>
+            <div class="patient-info">
+              <h3>Juan Romero</h3>
+              <p>Primera consulta · 09:30 hs</p>
+            </div>
+          </div>
+          <div class="meta">
+            <span class="badge badge-pendiente">Pendiente</span>
+            <span class="time">09:30</span>
+          </div>
+        </li>
+
+        <li class="patient-item">
+          <div class="patient-main">
+            <div class="avatar">CS</div>
+            <div class="patient-info">
+              <h3>Carla Sol</h3>
+              <p>Control emocional · 10:15 hs</p>
+            </div>
+          </div>
+          <div class="meta">
+            <span class="badge badge-confirmado">Confirmado</span>
+            <span class="time">10:15</span>
+          </div>
+        </li>
+
+        <li class="patient-item">
+          <div class="patient-main">
+            <div class="avatar">LP</div>
+            <div class="patient-info">
+              <h3>Lautaro Pérez</h3>
+              <p>Consulta por ansiedad · 11:00 hs</p>
+            </div>
+          </div>
+          <div class="meta">
+            <span class="badge badge-cancelado">Cancelado</span>
+            <span class="time">11:00</span>
+          </div>
+        </li>
+
+        <li class="patient-item">
+          <div class="patient-main">
+            <div class="avatar">NT</div>
+            <div class="patient-info">
+              <h3>Nora Torres</h3>
+              <p>Revisión de tratamiento · 12:00 hs</p>
+            </div>
+          </div>
+          <div class="meta">
+            <span class="badge badge-confirmado">Confirmado</span>
+            <span class="time">12:00</span>
+          </div>
+        </li>
+
+        <li class="patient-item">
+          <div class="patient-main">
+            <div class="avatar">DG</div>
+            <div class="patient-info">
+              <h3>Diego García</h3>
+              <p>Seguimiento terapéutico · 13:30 hs</p>
+            </div>
+          </div>
+          <div class="meta">
+            <span class="badge badge-pendiente">Pendiente</span>
+            <span class="time">13:30</span>
+          </div>
+        </li>
+      </ul>
+    </main>
+  </div>
+</body>
+</html>
