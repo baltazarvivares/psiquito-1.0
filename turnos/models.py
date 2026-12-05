@@ -22,8 +22,7 @@ class ObraSocial(models.Model):
 
 class Paciente(Persona):
     fechaNacimiento = models.DateField()
-    # relación "tiene" (1 a 1) con obraSocial; aporte es atributo de la relación
-    obraSocial = models.OneToOneField(
+    obraSocial = models.ForeignKey(
         ObraSocial,
         on_delete=models.SET_NULL,
         null=True,
@@ -49,19 +48,33 @@ class Horario(models.Model):
         Psicologo, on_delete=models.CASCADE, related_name="horarios"
     )
 
-    class Meta:
-        unique_together = ("nomDia", "psicologo")
-
     def __str__(self):
         return f"{self.nomDia} ({self.horaInicio}-{self.horaFin})"
 
 
 class Turno(models.Model):
+    MODALIDAD_PRESENCIAL = "presencial"
+    MODALIDAD_VIRTUAL = "virtual"
+    MODALIDAD_CHOICES = (
+        (MODALIDAD_PRESENCIAL, "Presencial"),
+        (MODALIDAD_VIRTUAL, "Virtual"),
+    )
+    ESTADO_PENDIENTE = "pendiente"
+    ESTADO_CONFIRMADO = "confirmado"
+    ESTADO_CANCELADO = "cancelado"
+    ESTADO_REALIZADO = "realizado"
+    ESTADO_CHOICES = (
+        (ESTADO_PENDIENTE, "Pendiente"),
+        (ESTADO_CONFIRMADO, "Confirmado"),
+        (ESTADO_CANCELADO, "Cancelado"),
+        (ESTADO_REALIZADO, "Realizado"),
+    )
+
     idTurno = models.AutoField(primary_key=True)
     fecha = models.DateField()
     hora = models.TimeField()
-    modalidad = models.CharField(max_length=50)
-    estado = models.CharField(max_length=50)
+    modalidad = models.CharField(max_length=50, choices=MODALIDAD_CHOICES)
+    estado = models.CharField(max_length=50, choices=ESTADO_CHOICES)
     precio = models.DecimalField(max_digits=10, decimal_places=2)
     # relación "asiste" (1 paciente a N turnos)
     paciente = models.ForeignKey(
@@ -71,6 +84,14 @@ class Turno(models.Model):
     psicologo = models.ForeignKey(
         Psicologo, on_delete=models.CASCADE, related_name="turnos"
     )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("psicologo", "fecha", "hora"),
+                name="unique_psychologist_appointment_slot",
+            )
+        ]
 
     def __str__(self):
         return f"Turno {self.idTurno} - {self.fecha} {self.hora}"

@@ -11,4 +11,4 @@ venv/
 env/
 
 # Variables de entorno (si llegás a usar un .env para contraseñas)
-.env``
+.env

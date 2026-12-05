@@ -1,11 +1,13 @@
 import re
+from datetime import date, time
 from urllib.parse import urlsplit
 
 from django.core import mail
+from django.db import IntegrityError, transaction
 from django.test import TestCase
 from django.test.utils import override_settings
 from django.urls import reverse
-from .models import Paciente, Persona, Psicologo
+from .models import Horario, ObraSocial, Paciente, Persona, Psicologo, Turno
 
 
 class LoginFlowTests(TestCase):
@@ -204,4 +206,101 @@ class LoginFlowTests(TestCase):
                 username="usuario",
                 password="NuevaClaveSegura123!",
             )
+        )
+
+
+class SchedulingModelTests(TestCase):
+    def test_multiple_patients_can_share_an_obra_social(self):
+        obra_social = ObraSocial.objects.create(
+            numero="OSDE-210", nombreObraSocial="OSDE"
+        )
+        for username, dni in (("paciente1", "11111111"), ("paciente2", "22222222")):
+            Paciente.objects.create_user(
+                username=username,
+                password="ClaveSegura123!",
+                dni=dni,
+                genero="otro",
+                telefono="1122334455",
+                fechaNacimiento=date(1990, 1, 1),
+                obraSocial=obra_social,
+            )
+
+        self.assertEqual(obra_social.paciente.count(), 2)
+
+    def test_psychologist_can_have_multiple_schedule_blocks_per_day(self):
+        psicologo = Psicologo.objects.create_user(
+            username="psicologo",
+            password="ClaveSegura123!",
+            dni="33333333",
+            genero="otro",
+            telefono="1122334455",
+            matricula="MN-123",
+        )
+        Horario.objects.create(
+            nomDia="lunes",
+            horaInicio=time(9, 0),
+            horaFin=time(12, 0),
+            psicologo=psicologo,
+        )
+        Horario.objects.create(
+            nomDia="lunes",
+            horaInicio=time(16, 0),
+            horaFin=time(20, 0),
+            psicologo=psicologo,
+        )
+
+        self.assertEqual(psicologo.horarios.count(), 2)
+
+    def test_psychologist_cannot_have_two_appointments_at_same_time(self):
+        psicologo = Psicologo.objects.create_user(
+            username="psicologo",
+            password="ClaveSegura123!",
+            dni="44444444",
+            genero="otro",
+            telefono="1122334455",
+            matricula="MN-456",
+        )
+        paciente = Paciente.objects.create_user(
+            username="paciente",
+            password="ClaveSegura123!",
+            dni="55555555",
+            genero="otro",
+            telefono="1122334455",
+            fechaNacimiento=date(1990, 1, 1),
+        )
+        segundo_paciente = Paciente.objects.create_user(
+            username="paciente2",
+            password="ClaveSegura123!",
+            dni="66666666",
+            genero="otro",
+            telefono="1122334455",
+            fechaNacimiento=date(1990, 1, 1),
+        )
+        appointment = {
+            "fecha": date(2026, 12, 7),
+            "hora": time(10, 0),
+            "modalidad": Turno.MODALIDAD_PRESENCIAL,
+            "estado": Turno.ESTADO_PENDIENTE,
+            "precio": "1000.00",
+            "paciente": paciente,
+            "psicologo": psicologo,
+        }
+        Turno.objects.create(**appointment)
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Turno.objects.create(**{**appointment, "paciente": segundo_paciente})
+
+    def test_turno_fields_have_restricted_choices(self):
+        self.assertEqual(
+            {value for value, _ in Turno._meta.get_field("modalidad").choices},
+            {Turno.MODALIDAD_PRESENCIAL, Turno.MODALIDAD_VIRTUAL},
+        )
+        self.assertEqual(
+            {value for value, _ in Turno._meta.get_field("estado").choices},
+            {
+                Turno.ESTADO_PENDIENTE,
+                Turno.ESTADO_CONFIRMADO,
+                Turno.ESTADO_CANCELADO,
+                Turno.ESTADO_REALIZADO,
+            },
         )
