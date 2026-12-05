@@ -10,10 +10,28 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
+from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
+from django.urls import reverse_lazy
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+
+def env_bool(name, default):
+    value = os.getenv(name)
+    if value is None:
+        return default
+
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ImproperlyConfigured(f"{name} debe ser true o false.")
 
 
 # Quick-start development settings - unsuitable for production
@@ -43,6 +61,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
+    'django.middleware.locale.LocaleMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
@@ -103,7 +122,7 @@ AUTH_PASSWORD_VALIDATORS = [
 # Internationalization
 # https://docs.djangoproject.com/en/6.1/topics/i18n/
 
-LANGUAGE_CODE = 'en-us'
+LANGUAGE_CODE = 'es'
 
 TIME_ZONE = 'UTC'
 
@@ -121,9 +140,47 @@ STATIC_URL = 'static/'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+EMAIL_BACKEND = os.getenv(
+    "EMAIL_BACKEND",
+    "django.core.mail.backends.console.EmailBackend",
+)
+EMAIL_HOST = os.getenv("EMAIL_HOST", "")
+try:
+    EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
+except ValueError as exc:
+    raise ImproperlyConfigured("EMAIL_PORT debe ser un número.") from exc
+EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
+EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", False)
+EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
+EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
+DEFAULT_FROM_EMAIL = os.getenv(
+    "DEFAULT_FROM_EMAIL",
+    EMAIL_HOST_USER or "no-reply@localhost",
+)
+EMAIL_TIMEOUT = 10
+
+if not 1 <= EMAIL_PORT <= 65535:
+    raise ImproperlyConfigured("EMAIL_PORT debe estar entre 1 y 65535.")
+if EMAIL_USE_TLS and EMAIL_USE_SSL:
+    raise ImproperlyConfigured("No se pueden activar EMAIL_USE_TLS y EMAIL_USE_SSL a la vez.")
+if EMAIL_BACKEND == "django.core.mail.backends.smtp.EmailBackend":
+    missing_email_settings = [
+        name
+        for name, value in (
+            ("EMAIL_HOST", EMAIL_HOST),
+            ("EMAIL_HOST_USER", EMAIL_HOST_USER),
+            ("EMAIL_HOST_PASSWORD", EMAIL_HOST_PASSWORD),
+            ("DEFAULT_FROM_EMAIL", os.getenv("DEFAULT_FROM_EMAIL")),
+        )
+        if not value
+    ]
+    if missing_email_settings:
+        missing_settings = ", ".join(missing_email_settings)
+        raise ImproperlyConfigured(
+            f"Configurá {missing_settings} en el archivo .env para usar SMTP."
+        )
 AUTH_USER_MODEL = 'turnos.Persona'
+
+
+LOGIN_URL = reverse_lazy("turnos:login")
+LOGIN_REDIRECT_URL = reverse_lazy("turnos:agenda")

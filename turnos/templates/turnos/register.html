@@ -16,23 +16,76 @@
       {% csrf_token %}
       <div class="field">
         <label for="username">Usuario</label>
-        <input type="text" id="username" name="username" autocomplete="username" required>
+        <input type="text" id="username" name="username" autocomplete="username" value="{{ form.username.value|default_if_none:'' }}" required>
       </div>
       <div class="field">
         <label for="email">Email</label>
-        <input type="email" id="email" name="email" autocomplete="email" required>
+        <input type="email" id="email" name="email" autocomplete="email" value="{{ form.email.value|default_if_none:'' }}" required>
+      </div>
+      <div class="field">
+        <label for="dni">DNI</label>
+        <input type="text" id="dni" name="dni" value="{{ form.dni.value|default_if_none:'' }}" required>
+      </div>
+      <div class="field">
+        <label for="genero">Género</label>
+        <select id="genero" name="genero" required>
+          <option value="" disabled {% if not form.genero.value %}selected{% endif %}>Seleccioná una opción</option>
+          <option value="masculino" {% if form.genero.value == "masculino" %}selected{% endif %}>Masculino</option>
+          <option value="femenino" {% if form.genero.value == "femenino" %}selected{% endif %}>Femenino</option>
+          <option value="otro" {% if form.genero.value == "otro" %}selected{% endif %}>Otro</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="telefono">Teléfono</label>
+        <input type="tel" id="telefono" name="telefono" value="{{ form.telefono.value|default_if_none:'' }}" required>
+      </div>
+      <div class="field">
+        <label for="tipo_usuario">Tipo de cuenta</label>
+        <select id="tipo_usuario" name="tipo_usuario" data-user-type required>
+          <option value="" disabled {% if not form.tipo_usuario.value %}selected{% endif %}>Seleccioná una opción</option>
+          <option value="paciente" {% if form.tipo_usuario.value == "paciente" %}selected{% endif %}>Paciente</option>
+          <option value="psicologo" {% if form.tipo_usuario.value == "psicologo" %}selected{% endif %}>Psicólogo</option>
+        </select>
+      </div>
+      <div class="field" data-role-field="paciente" hidden>
+        <label for="fechaNacimiento">Fecha de nacimiento</label>
+        <input type="date" id="fechaNacimiento" name="fechaNacimiento" value="{{ form.fechaNacimiento.value|default_if_none:'' }}">
+      </div>
+      <div class="field" data-role-field="psicologo" hidden>
+        <label for="matricula">Matrícula</label>
+        <input type="text" id="matricula" name="matricula" value="{{ form.matricula.value|default_if_none:'' }}">
       </div>
       <div class="field">
         <label for="password1">Contraseña</label>
-        <input type="password" id="password1" name="password1" autocomplete="new-password" required>
+        <div class="password-input">
+          <input type="password" id="password1" name="password1" autocomplete="new-password" required>
+          <button type="button" class="password-toggle" data-password-toggle aria-controls="password1" data-show-label="Mostrar contraseña" data-hide-label="Ocultar contraseña" aria-label="Mostrar contraseña" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+              <path class="eye-slash" d="M4 4l16 16"></path>
+            </svg>
+          </button>
+        </div>
       </div>
       <div class="field">
         <label for="password2">Confirmar contraseña</label>
-        <input type="password" id="password2" name="password2" autocomplete="new-password" required>
+        <div class="password-input">
+          <input type="password" id="password2" name="password2" autocomplete="new-password" required>
+          <button type="button" class="password-toggle" data-password-toggle aria-controls="password2" data-show-label="Mostrar contraseña" data-hide-label="Ocultar contraseña" aria-label="Mostrar contraseña" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+              <path class="eye-slash" d="M4 4l16 16"></path>
+            </svg>
+          </button>
+        </div>
       </div>
 
       {% if form.errors %}
-      <div class="error" style="display:block;">Revisá los datos ingresados.</div>
+      <div class="error" style="display:block;">
+        {{ form.errors }}
+      </div>
       {% endif %}
 
       <button type="submit">Crear cuenta</button>
@@ -41,5 +94,6 @@
     <hr class="divider">
     <div class="foot">¿Ya tenés cuenta? <a href="{% url 'turnos:login' %}">Iniciá sesión</a></div>
   </div>
+  <script src="{% static 'js/form-controls.js' %}" defer></script>
 </body>
 </html>
