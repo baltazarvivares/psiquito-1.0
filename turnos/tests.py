@@ -416,9 +416,11 @@ class SchedulingModelTests(TestCase):
                 Turno.ESTADO_REALIZADO,
                 Turno.ESTADO_AUSENTE,
                 Turno.ESTADO_POR_VERIFICAR,
+                Turno.ESTADO_PENDIENTE_PAGO,
             },
         )
         self.assertNotIn(Turno.ESTADO_POR_VERIFICAR, Turno.ESTADOS_TURNO)
+        self.assertNotIn(Turno.ESTADO_PENDIENTE_PAGO, Turno.ESTADOS_TURNO)
 
 
 class TurnosAgendaAndCrudTests(TestCase):

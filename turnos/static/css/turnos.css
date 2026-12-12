@@ -718,6 +718,12 @@ tbody tr:last-child td {
   color: var(--estado-ausente);
 }
 
+/* Reserva online esperando el pago: mismos colores que "sin confirmar". */
+.badge--pendiente_pago {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+}
+
 .badge--modalidad {
   background: var(--superficie-suave);
   color: var(--texto);

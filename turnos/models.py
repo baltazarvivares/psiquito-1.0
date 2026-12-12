@@ -1,6 +1,7 @@
 """Database models for users, professional schedules, and appointments."""
 
 import re
+import uuid
 from datetime import timedelta
 
 from django.contrib.auth.models import AbstractUser
@@ -620,6 +621,11 @@ class Turno(models.Model):
     # resumen, "Mis turnos" ni las reconfirmaciones. Con un email sin cuenta
     # no tiene paciente (la cuenta se crea al confirmar, con ``reserva_*``).
     ESTADO_POR_VERIFICAR = "por_verificar"
+    # Reserva online esperando el pago en Mercado Pago. Como "por_verificar",
+    # es una retención: ocupa el horario hasta ``retenido_hasta`` y todavía no
+    # es un turno real (no va en ESTADOS_TURNO). A diferencia de aquella,
+    # siempre tiene paciente (el pago se pide después de verificar el email).
+    ESTADO_PENDIENTE_PAGO = "pendiente_pago"
     ESTADO_CHOICES = (
         (ESTADO_PENDIENTE, "Pendiente"),
         (ESTADO_CONFIRMADO, "Confirmado"),
@@ -627,8 +633,10 @@ class Turno(models.Model):
         (ESTADO_REALIZADO, "Realizado"),
         (ESTADO_AUSENTE, "Ausente"),
         (ESTADO_POR_VERIFICAR, "Por verificar"),
+        (ESTADO_PENDIENTE_PAGO, "Pendiente de pago"),
     )
-    # Estados de un turno real (todos menos la retención por verificar).
+    # Estados de un turno real (todos menos las retenciones por verificar y
+    # pendiente de pago).
     ESTADOS_TURNO = (
         ESTADO_PENDIENTE,
         ESTADO_CONFIRMADO,
@@ -640,6 +648,9 @@ class Turno(models.Model):
     ESTADOS_CERRADOS = (ESTADO_REALIZADO, ESTADO_AUSENTE)
 
     idTurno = models.AutoField(primary_key=True)
+    # Identificador público y no adivinable del turno: es lo que viaja a
+    # Mercado Pago como ``external_reference`` (nunca el id correlativo).
+    uuid = models.UUIDField(unique=True, default=uuid.uuid4, editable=False)
     fecha = models.DateField()
     hora = models.TimeField()
     duracion_minutos = models.PositiveSmallIntegerField(

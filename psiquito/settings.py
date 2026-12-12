@@ -17,6 +17,15 @@ from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
 from django.urls import reverse_lazy
 
+from pagos.config import (
+    RETENCION_MINUTOS_MAX,
+    RETENCION_MINUTOS_MIN,
+    validar_config_mp,
+    validar_entero,
+    validar_site_url_produccion,
+    validar_statement_descriptor,
+)
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -76,6 +85,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'turnos',
     'usuarios',
+    'pagos',
 ]
 
 MIDDLEWARE = [
@@ -217,6 +227,44 @@ except ValueError as exc:
 if RESERVA_IP_PROXIES_CONFIABLES < 1:
     raise ImproperlyConfigured("RESERVA_IP_PROXIES_CONFIABLES debe ser 1 o más.")
 
+# Mercado Pago (Checkout Pro). Las validaciones están en pagos/config.py y
+# sus mensajes nunca muestran el token ni el secret.
+# MP_ENTORNO: "prueba" (default) o "produccion". En prueba el token tiene que
+# ser TEST-...; las credenciales APP_USR- de un usuario de prueba solo se
+# aceptan con MP_PERMITIR_APP_USR_EN_PRUEBA=true (así un token de producción
+# no se cuela por error en un entorno de prueba).
+MP_ENTORNO = os.getenv("MP_ENTORNO", "prueba").strip().lower() or "prueba"
+MP_ACCESS_TOKEN = os.getenv("MP_ACCESS_TOKEN", "").strip()
+MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET", "").strip()
+MP_PERMITIR_APP_USR_EN_PRUEBA = env_bool("MP_PERMITIR_APP_USR_EN_PRUEBA", False)
+# Sin token o sin secret los cobros quedan deshabilitados (todo sigue
+# funcionando como "sin pago").
+MP_HABILITADO = validar_config_mp(
+    MP_ENTORNO, MP_ACCESS_TOKEN, MP_WEBHOOK_SECRET, MP_PERMITIR_APP_USR_EN_PRUEBA
+)
+# Texto que ve el paciente en el resumen de la tarjeta (máx. 22 caracteres).
+MP_STATEMENT_DESCRIPTOR = validar_statement_descriptor(
+    os.getenv("MP_STATEMENT_DESCRIPTOR", "PSIQUITO").strip()
+)
+# Antigüedad máxima (segundos) de la firma de un webhook: más vieja se
+# rechaza (evita que se reenvíe una notificación capturada).
+MP_WEBHOOK_TOLERANCIA_SEGUNDOS = validar_entero(
+    "MP_WEBHOOK_TOLERANCIA_SEGUNDOS",
+    os.getenv("MP_WEBHOOK_TOLERANCIA_SEGUNDOS", "300"),
+    minimo=1,
+)
+# Cuánto se retiene el horario esperando el pago, si el profesional no
+# configuró otro valor (ConfiguracionCobro.minutos_retencion).
+PAGO_RETENCION_MINUTOS_DEFAULT = validar_entero(
+    "PAGO_RETENCION_MINUTOS_DEFAULT",
+    os.getenv("PAGO_RETENCION_MINUTOS_DEFAULT", "20"),
+    minimo=RETENCION_MINUTOS_MIN,
+    maximo=RETENCION_MINUTOS_MAX,
+)
+if not EJECUTANDO_TESTS:
+    # Mercado Pago redirige y notifica a SITE_URL: en producción, https.
+    validar_site_url_produccion(MP_ENTORNO, SITE_URL)
+
 if not 1 <= EMAIL_PORT <= 65535:
     raise ImproperlyConfigured("EMAIL_PORT debe estar entre 1 y 65535.")
 if EMAIL_USE_TLS and EMAIL_USE_SSL:
@@ -237,6 +285,53 @@ if EMAIL_BACKEND == "django.core.mail.backends.smtp.EmailBackend":
         raise ImproperlyConfigured(
             f"Configurá {missing_settings} en el archivo .env para usar SMTP."
         )
+
+# Seguridad en producción (DEBUG desactivado). No se aplica al correr los
+# tests: el cliente de pruebas usa http y la redirección a https los rompería.
+if not DEBUG and not EJECUTANDO_TESTS:
+    SECURE_SSL_REDIRECT = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = validar_entero(
+        "SECURE_HSTS_SECONDS", os.getenv("SECURE_HSTS_SECONDS", "31536000"), minimo=0
+    )
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = "same-origin"
+    # Detrás de un proxy inverso que termina el TLS (nginx, balanceador),
+    # Django ve http y SECURE_SSL_REDIRECT entraría en un bucle. Con
+    # SECURE_PROXY_SSL_HEADER_HTTP_X_FORWARDED_PROTO=true confía en la
+    # cabecera X-Forwarded-Proto. SOLO usarlo si el proxy de confianza
+    # sobrescribe siempre esa cabecera: si el cliente llega directo a Django,
+    # puede mandarla él y hacer pasar una conexión http por https.
+    if env_bool("SECURE_PROXY_SSL_HEADER_HTTP_X_FORWARDED_PROTO", False):
+        SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Logging: además de la configuración por defecto de Django (que se
+# conserva), el logger "pagos" escribe en consola pasando por un filtro que
+# oculta el token y el secret de Mercado Pago (pagos/logging_filters.py).
+# Durante los tests solo muestra advertencias, para no ensuciar la salida.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {
+        "ocultar_secretos_mp": {"()": "pagos.logging_filters.OcultarSecretosMP"},
+    },
+    "handlers": {
+        "consola_pagos": {
+            "class": "logging.StreamHandler",
+            "filters": ["ocultar_secretos_mp"],
+        },
+    },
+    "loggers": {
+        "pagos": {
+            "handlers": ["consola_pagos"],
+            "level": "WARNING" if EJECUTANDO_TESTS else "INFO",
+            "propagate": False,
+        },
+    },
+}
+
 AUTH_USER_MODEL = 'turnos.Persona'
 
 # Inicio de sesión por email (también en el admin), no por nombre de usuario.

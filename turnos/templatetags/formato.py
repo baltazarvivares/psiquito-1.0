@@ -43,10 +43,17 @@ def pesos(valor):
 
 @register.filter
 def etiqueta_estado(estado):
-    """``"realizado"`` → ``"Asistió"`` (texto visible de ``forms.ESTADO_LABELS``)."""
-    from ..forms import ESTADO_LABELS
+    """``"realizado"`` → ``"Asistió"`` (texto visible de ``forms.ESTADO_LABELS``).
 
-    return ESTADO_LABELS.get(estado, str(estado).capitalize())
+    Las retenciones (fuera de ESTADO_LABELS) usan la etiqueta del modelo:
+    ``"pendiente_pago"`` → ``"Pendiente de pago"``.
+    """
+    from ..forms import ESTADO_LABELS
+    from ..models import Turno
+
+    if estado in ESTADO_LABELS:
+        return ESTADO_LABELS[estado]
+    return dict(Turno.ESTADO_CHOICES).get(estado, str(estado).capitalize())
 
 
 @register.simple_tag(takes_context=True)
