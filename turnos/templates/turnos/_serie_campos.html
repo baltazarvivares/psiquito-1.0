@@ -1,0 +1,50 @@
+{# Repetición del turno (sesiones recurrentes). Sin JS se ven todos los #}
+{# campos; con JS (turnos.js) solo los que aplican a la opción elegida. #}
+<fieldset class="field serie-campos" data-serie-campos>
+  <legend>Repetición</legend>
+  <div class="form-grid">
+    <div class="field">
+      <label for="{{ form.repetir.id_for_label }}">{{ form.repetir.label }}</label>
+      {{ form.repetir }}
+      {% if form.repetir.errors %}
+        <div class="field-error" id="{{ form.repetir.auto_id }}-error" data-para="{{ form.repetir.auto_id }}">{{ form.repetir.errors|striptags }}</div>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="serie-campos__fin" data-serie-fin>
+    <fieldset class="field">
+      <legend>{{ form.termina.label }}</legend>
+      <div class="segmented segmented--radios">
+        {% for opcion in form.termina %}
+          <label class="segmented__item" for="{{ opcion.id_for_label }}">{{ opcion.tag }}<span>{{ opcion.choice_label }}</span></label>
+        {% endfor %}
+      </div>
+      {% if form.termina.errors %}
+        <div class="field-error" id="{{ form.termina.auto_id }}-error" data-para="{{ form.termina.auto_id }}">{{ form.termina.errors|striptags }}</div>
+      {% endif %}
+    </fieldset>
+    <div class="form-grid">
+      <div class="field" data-serie-termina="fecha">
+        <label for="{{ form.fecha_fin.id_for_label }}">{{ form.fecha_fin.label }}</label>
+        {{ form.fecha_fin }}
+        {% if form.fecha_fin.errors %}
+          <div class="field-error" id="{{ form.fecha_fin.auto_id }}-error" data-para="{{ form.fecha_fin.auto_id }}">{{ form.fecha_fin.errors|striptags }}</div>
+        {% endif %}
+      </div>
+      <div class="field" data-serie-termina="sesiones">
+        <label for="{{ form.sesiones.id_for_label }}">{{ form.sesiones.label }}</label>
+        {{ form.sesiones }}
+        {% if form.sesiones.errors %}
+          <div class="field-error" id="{{ form.sesiones.auto_id }}-error" data-para="{{ form.sesiones.auto_id }}">{{ form.sesiones.errors|striptags }}</div>
+        {% endif %}
+      </div>
+    </div>
+    <p class="secondary-cell" data-serie-termina="nunca">
+      Sin fin: se agendan las sesiones de los próximos 6 meses y se van agregando solas a medida que pasa el tiempo.
+    </p>
+    <p class="secondary-cell">
+      La primera sesión es la del día y horario elegidos arriba. Antes de guardar vas a ver todas las fechas y cuáles chocan con otros turnos o bloqueos.
+    </p>
+  </div>
+</fieldset>

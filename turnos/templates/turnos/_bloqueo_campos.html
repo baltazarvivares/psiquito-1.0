@@ -1,0 +1,68 @@
+{% if form.non_field_errors %}
+  <div class="form-errors" role="alert">
+    {{ form.non_field_errors }}
+  </div>
+{% endif %}
+
+{% if form.turnos_afectados %}
+  <div class="bloqueo-afectados" role="alert">
+    <strong>{% if form.instancia %}Turnos activos que el cambio deja dentro del bloqueo{% else %}Turnos activos dentro de este bloqueo{% endif %} ({{ form.turnos_afectados|length }}):</strong>
+    <ul>
+      {% for turno in form.turnos_afectados %}
+        <li>{{ turno.fecha|date:"l d/m/Y"|capfirst }} a las {{ turno.hora|time:"H:i" }} hs · {{ turno.paciente }} · {% include "turnos/_estado_badge.html" with estado=turno.estado %}</li>
+      {% endfor %}
+    </ul>
+    <p class="secondary-cell">No se cancelan ni se avisa a los pacientes: quedan como están y se marcan en el calendario como "en conflicto con bloqueo".</p>
+    <input type="hidden" name="{{ form.turnos_confirmados.html_name }}" value="{{ form.ids_turnos_afectados }}">
+    <label class="bloqueo-afectados__confirmar">
+      <input type="checkbox" name="{{ form.confirmar_turnos_afectados.html_name }}" value="on">
+      {{ form.confirmar_turnos_afectados.label }}
+    </label>
+  </div>
+{% endif %}
+
+<fieldset class="field">
+  <legend>{{ form.modo.label }}</legend>
+  <div class="segmented segmented--radios bloqueo-modo__opciones">
+    {% for opcion in form.modo %}
+      <label class="segmented__item" for="{{ opcion.id_for_label }}">{{ opcion.tag }}<span>{{ opcion.choice_label }}</span></label>
+    {% endfor %}
+  </div>
+  {% if form.modo.errors %}
+    <div class="field-error" id="{{ form.modo.auto_id }}-error" data-para="{{ form.modo.auto_id }}">{{ form.modo.errors|striptags }}</div>
+  {% endif %}
+</fieldset>
+
+<div class="form-grid bloqueo-modo--dias">
+  {% for field in form %}
+    {% if field.name == "fecha_desde" or field.name == "fecha_hasta" %}
+      <div class="field">
+        <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+        {{ field }}
+        {% if field.help_text %}<div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>{% endif %}
+        {% if field.errors %}<div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>{% endif %}
+      </div>
+    {% endif %}
+  {% endfor %}
+</div>
+
+<div class="form-grid bloqueo-modo--horas">
+  {% for field in form %}
+    {% if field.name == "fecha" or field.name == "hora_desde" or field.name == "hora_hasta" %}
+      <div class="field">
+        <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+        {{ field }}
+        {% if field.help_text %}<div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>{% endif %}
+        {% if field.errors %}<div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>{% endif %}
+      </div>
+    {% endif %}
+  {% endfor %}
+</div>
+
+<div class="form-grid">
+  <div class="field">
+    <label for="{{ form.motivo.id_for_label }}">{{ form.motivo.label }}</label>
+    {{ form.motivo }}
+    {% if form.motivo.errors %}<div class="field-error" id="{{ form.motivo.auto_id }}-error" data-para="{{ form.motivo.auto_id }}">{{ form.motivo.errors|striptags }}</div>{% endif %}
+  </div>
+</div>

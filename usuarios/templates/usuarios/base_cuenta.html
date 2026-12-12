@@ -1,0 +1,29 @@
+{% load static %}<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}Psiquito{% endblock %}</title>
+  {# Mismo sistema de diseño que el panel (tokens de turnos.css) + ajustes de estas pantallas. #}
+  <link rel="stylesheet" href="{% static 'css/turnos.css' %}">
+  <link rel="stylesheet" href="{% static 'css/login.css' %}">
+</head>
+<body class="cuenta">
+  <a href="#contenido" class="skip-link">Saltar al contenido</a>
+
+  <header class="cuenta__cabecera">
+    <p class="cuenta__marca">Psiquito</p>
+    <p class="cuenta__lema">Turnos para psicólogos y sus pacientes</p>
+  </header>
+
+  <main class="cuenta__main" id="contenido" tabindex="-1">
+    <div class="card cuenta__card">
+      {% block content %}{% endblock %}
+    </div>
+    {% block despues %}{% endblock %}
+  </main>
+
+  <script src="{% static 'js/turnos.js' %}" defer></script>
+  <script src="{% static 'js/form-controls.js' %}" defer></script>
+</body>
+</html>

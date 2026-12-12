@@ -1,0 +1,44 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Cancelar turno · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Paciente</span>
+{% endblock %}
+
+{% block content %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>Cancelar turno</h1>
+        <p class="page-subtitle">Revisá el turno antes de cancelarlo.</p>
+      </div>
+      <a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">Volver a mis turnos</a>
+    </div>
+
+    <section class="card" aria-labelledby="titulo-turno">
+      <h2 class="card__title" id="titulo-turno">Tu turno con {{ psicologo }}</h2>
+      <dl class="datos-turno">
+        <div><dt>Día</dt><dd>{{ turno.fecha|date:"l d/m/Y"|capfirst }}</dd></div>
+        <div><dt>Hora</dt><dd>{{ turno.hora|time:"H:i" }} hs</dd></div>
+        <div><dt>Modalidad</dt><dd>{{ turno.get_modalidad_display }}</dd></div>
+        <div><dt>Estado</dt><dd>{% include "turnos/_estado_badge.html" with estado=turno.estado %}</dd></div>
+      </dl>
+
+      <p><strong>¿Querés cancelar este turno?</strong></p>
+      {% if turno.serie %}
+        <p class="secondary-cell">Es una sesión de una serie ({{ turno.serie.etiqueta_sesion|lower }}): se cancela solo esta sesión, las demás siguen agendadas.</p>
+      {% endif %}
+      <p class="secondary-cell">El horario queda libre y le avisamos por mail a tu profesional. También te mandamos un mail de confirmación.</p>
+
+      <form method="post" action="{% url 'turnos:cancelar_turno_paciente' turno.pk %}">
+        {% csrf_token %}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-danger">Sí, cancelar el turno</button>
+          <a href="{% url 'turnos:reprogramar_turno_paciente' turno.pk %}" class="btn btn-secondary">Prefiero cambiar el horario</a>
+          <a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">No, volver sin cancelar</a>
+        </div>
+      </form>
+    </section>
+  </div>
+{% endblock %}

@@ -1,0 +1,58 @@
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Confirmar turno · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Reserva online · Paso 3 de 3</span>
+{% endblock %}
+
+{% block user_info %}Confirmar turno{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Confirmá tu turno</h1>
+      <p class="page-subtitle">Revisá los datos y tocá "Confirmar reserva" para terminar.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_pasos_reserva.html" with paso=3 %}
+
+  <section class="card" aria-labelledby="titulo-turno">
+    <h2 class="card__title" id="titulo-turno">El turno</h2>
+    <dl class="datos-turno">
+      <div><dt>Profesional</dt><dd>{{ psicologo }}</dd></div>
+      <div><dt>Día</dt><dd>{{ fecha|date:"l d/m/Y"|capfirst }}</dd></div>
+      <div><dt>Hora</dt><dd>{{ hora|time:"H:i" }} hs</dd></div>
+      <div><dt>Duración</dt><dd>{{ psicologo.duracion_turno_minutos }} minutos</dd></div>
+      <div><dt>Modalidad</dt><dd>{{ modalidad }}</dd></div>
+      <div><dt>Precio</dt><dd>{{ precio|pesos }}</dd></div>
+    </dl>
+  </section>
+
+  <section class="card" aria-labelledby="titulo-datos">
+    <h2 class="card__title" id="titulo-datos">Tus datos</h2>
+    <dl class="datos-turno">
+      <div><dt>Nombre</dt><dd>{{ datos_paciente.nombre }} {{ datos_paciente.apellido }}</dd></div>
+      <div><dt>Mail</dt><dd>{{ datos_paciente.email }}</dd></div>
+    </dl>
+    {% if usa_cuenta_propia %}
+      <p class="secondary-cell">El turno se reservará con tu cuenta.</p>
+    {% else %}
+      <p class="secondary-cell">Te vamos a enviar un mail a esta dirección para que confirmes la reserva. Guardamos el horario 30 minutos.</p>
+    {% endif %}
+  </section>
+
+  <div class="form-actions form-actions--reserva">
+    {% if usa_cuenta_propia %}
+      <a href="{% url 'turnos:agenda_publica' psicologo.slug %}" class="btn btn-secondary">Cambiar día y hora</a>
+    {% else %}
+      <a href="{% url 'turnos:reserva_datos' psicologo.slug %}" class="btn btn-secondary">Volver a mis datos</a>
+    {% endif %}
+    <form method="post" action="{% url 'turnos:reserva_confirmar' psicologo.slug %}" class="inline-form">
+      {% csrf_token %}
+      <button type="submit" class="btn btn-primary">Confirmar reserva</button>
+    </form>
+  </div>
+{% endblock %}

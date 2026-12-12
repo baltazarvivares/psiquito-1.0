@@ -15,16 +15,3 @@ document.querySelectorAll("[data-password-toggle]").forEach((toggle) => {
   });
 });
 
-const userType = document.querySelector("[data-user-type]");
-if (userType) {
-  const updateRoleFields = () => {
-    document.querySelectorAll("[data-role-field]").forEach((field) => {
-      const visible = field.dataset.roleField === userType.value;
-      field.hidden = !visible;
-      field.querySelector("input").required = visible;
-    });
-  };
-
-  userType.addEventListener("change", updateRoleFields);
-  updateRoleFields();
-}

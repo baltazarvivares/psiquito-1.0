@@ -1,0 +1,43 @@
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Cambiar horario de atención · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  {# Valores guardados (form.initial): si el POST falla, el objeto ya tiene los nuevos. #}
+  {% with dia=form.initial.dia_semana|nombre_dia desde=form.initial.horaInicio|time:"H:i" hasta=form.initial.horaFin|time:"H:i" %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>Cambiar horario de atención</h1>
+        <p class="page-subtitle">Ahora: {{ dia }} de {{ desde }} a {{ hasta }} hs. Podés cambiar el día o las horas.</p>
+      </div>
+      <a href="{% url 'turnos:horarios' %}" class="btn btn-secondary">Volver sin guardar</a>
+    </div>
+
+    <section class="card">
+      <form method="post" action="{% url 'turnos:editar_horario' horario.pk %}">
+        {% csrf_token %}
+        {% include "turnos/_horario_campos.html" %}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Guardar cambios</button>
+          <a href="{% url 'turnos:horarios' %}" class="btn btn-secondary">Volver sin guardar</a>
+        </div>
+      </form>
+    </section>
+
+    <section class="card zona-peligro" aria-labelledby="titulo-borrar-horario">
+      <h2 class="card__title" id="titulo-borrar-horario">Borrar este horario</h2>
+      <p class="secondary-cell">Tus pacientes ya no van a poder reservar online el {{ dia }} de {{ desde }} a {{ hasta }} hs. Los turnos ya agendados no se cancelan.</p>
+      <form method="post" action="{% url 'turnos:eliminar_horario' horario.pk %}">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-danger" data-confirm="¿Borrar el horario del {{ dia }} de {{ desde }} a {{ hasta }} hs? Tus pacientes ya no van a poder reservar online en ese horario. Los turnos ya agendados no se cancelan.">Borrar horario</button>
+      </form>
+    </section>
+  </div>
+  {% endwith %}
+{% endblock %}

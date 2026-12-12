@@ -1,0 +1,86 @@
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Revisá la serie · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>Revisá las fechas de la serie</h1>
+        <p class="page-subtitle">{{ paciente_texto }} · {{ descripcion }}</p>
+      </div>
+    </div>
+
+    <section class="card">
+      <dl class="serie-resumen">
+        <div><dt>Repetir</dt><dd>{{ frecuencia_label }}</dd></div>
+        <div><dt>Termina</dt><dd>{% if datos.termina == 'nunca' %}Sin fin (se generan 6 meses y se extiende sola){% elif datos.termina == 'sesiones' %}Después de {{ datos.sesiones }} sesiones{% else %}El {{ datos.fecha_fin|date:"d/m/Y" }}{% endif %}</dd></div>
+        <div><dt>Modalidad</dt><dd>{{ datos.modalidad|capfirst }}</dd></div>
+        <div><dt>Precio por sesión</dt><dd>{{ datos.precio|pesos }}</dd></div>
+      </dl>
+
+      {% if a_crear %}
+        <div class="alert alert--info" role="status">
+          <span class="alert__icono" aria-hidden="true">ℹ</span>
+          <span>Se van a agendar <strong>{{ a_crear }}</strong> sesión{{ a_crear|pluralize:"es" }}.
+          {% if omitidas %}Se omiten <strong>{{ omitidas }}</strong> fecha{{ omitidas|pluralize }} con conflicto.{% endif %}
+          {% if fuera_de_horario %}{{ fuera_de_horario }} cae{{ fuera_de_horario|pluralize:"n" }} fuera de tu horario de atención: se agenda{{ fuera_de_horario|pluralize:"n" }} igual.{% endif %}</span>
+        </div>
+      {% else %}
+        <div class="alert alert--error" role="alert">
+          <span class="alert__icono" aria-hidden="true">⚠</span>
+          <span>Ninguna de las fechas está disponible: no hay nada para agendar. Volvé y elegí otro día u horario.</span>
+        </div>
+      {% endif %}
+
+      <div class="table-wrap">
+        <table class="serie-fechas tabla-apilada">
+          <thead>
+            <tr>
+              <th scope="col">Fecha</th>
+              <th scope="col">Hora</th>
+              <th scope="col">Resultado</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for fila in filas %}
+              <tr class="{% if fila.se_crea %}serie-fechas__ok{% else %}serie-fechas__omitida{% endif %}">
+                <td data-label="Fecha"><span class="primary-cell">{{ fila.fecha|date:"l d/m/Y"|capfirst }}</span></td>
+                <td data-label="Hora">{{ fila.hora|time:"H:i" }} hs</td>
+                <td data-label="Resultado">
+                  {% if fila.se_crea %}
+                    <span class="badge badge--confirmado"><span aria-hidden="true">✓</span> Se agenda</span>
+                    {% if fila.fuera_de_horario %}<span class="badge badge--pendiente"><span aria-hidden="true">◷</span> Fuera de tu horario de atención</span>{% endif %}
+                  {% else %}
+                    <span class="badge badge--cancelado"><span aria-hidden="true">✕</span> Se omite</span>
+                    <span class="secondary-cell">{{ fila.detalle|capfirst }}</span>
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <form method="post" action="{% url 'turnos:crear_turno' %}">
+        {% csrf_token %}
+        {% for clave, valor in reenvio %}<input type="hidden" name="{{ clave }}" value="{{ valor }}">
+        {% endfor %}
+        {% for fila in filas %}{% if fila.se_crea %}<input type="hidden" name="fechas" value="{{ fila.fecha|date:'Y-m-d' }}">
+        {% endif %}{% endfor %}
+        <div class="form-actions">
+          {% if a_crear %}
+            <button type="submit" name="confirmar_serie" value="1" class="btn btn-primary">Agendar {{ a_crear }} sesión{{ a_crear|pluralize:"es" }}{% if omitidas %} (omitir las que chocan){% endif %}</button>
+          {% endif %}
+          <button type="submit" name="volver" value="1" class="btn btn-secondary">Volver y modificar</button>
+          <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:agenda' %}{% endif %}" class="btn btn-secondary">Salir sin agendar</a>
+        </div>
+      </form>
+    </section>
+  </div>
+{% endblock %}

@@ -12,3 +12,8 @@ env/
 
 # Variables de entorno (si llegás a usar un .env para contraseñas)
 .env
+# Backups locales de la base (tienen datos reales)
+db.sqlite3.bak-*
+
+# Archivos temporales de Claude Code
+.claude/scheduled_tasks.lock

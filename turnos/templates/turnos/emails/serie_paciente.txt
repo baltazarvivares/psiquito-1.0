@@ -1,0 +1,19 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+{{ psicologo }} te agendó {{ cantidad }} sesiones ({{ serie.descripcion }}) a partir del {{ primera|date:"d/m" }}.
+
+Modalidad: {{ serie.get_modalidad_display }}
+Duración: {{ serie.duracion_minutos }} minutos{% if serie.fecha_fin %}
+Última sesión prevista: {{ serie.fecha_fin|date:"d/m/Y" }}{% else %}
+La serie no tiene fecha de fin: las próximas sesiones se van agendando solas.{% endif %}
+
+Fechas agendadas:
+{% for fecha in fechas %}- {{ fecha|date:"l d/m/Y" }} a las {{ serie.hora|time:"H:i" }} hs
+{% endfor %}
+El día anterior a cada sesión te vamos a enviar un mail para que confirmes tu asistencia.
+
+Podés ver tus turnos ingresando con tu email en:
+{{ url_mis_turnos }}
+
+Psiquito
+{% endautoescape %}

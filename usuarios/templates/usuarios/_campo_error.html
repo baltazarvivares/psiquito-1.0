@@ -1,0 +1,2 @@
+{# Error de un campo, vinculado al input (turnos.js agrega aria-describedby y aria-invalid). Recibe: errores, para (id del input). #}
+{% if errores %}<div class="field-error" id="{{ para }}-error" data-para="{{ para }}">{{ errores|striptags }}</div>{% endif %}

@@ -1,0 +1,123 @@
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Horarios de atención · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Horarios de atención</h1>
+      <p class="page-subtitle">Los días y horas en que atendés cada semana. Tus pacientes solo pueden reservar online dentro de estos horarios.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  <section class="card" aria-labelledby="titulo-rutina">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-rutina">Tu semana</h2>
+    </div>
+    <ul class="rutina">
+      {% for dia in rutina %}
+        <li class="rutina__dia{% if not dia.tramos %} rutina__dia--cerrado{% endif %}">
+          <h3 class="rutina__nombre">{{ dia.nombre }}</h3>
+          <div class="rutina__tramos">
+            {% for tramo in dia.tramos %}
+              {% with desde=tramo.horaInicio|time:"H:i" hasta=tramo.horaFin|time:"H:i" %}
+              <div class="rutina__tramo">
+                <span class="primary-cell">De {{ desde }} a {{ hasta }} hs</span>
+                <div class="actions-group">
+                  <a href="{% url 'turnos:editar_horario' tramo.pk %}" class="btn btn-secondary">Cambiar<span class="visually-hidden"> el horario del {{ dia.nombre|lower }} de {{ desde }} a {{ hasta }}</span></a>
+                  <form method="post" action="{% url 'turnos:eliminar_horario' tramo.pk %}" class="inline-form">
+                    {% csrf_token %}
+                    <button type="submit" class="btn btn-danger" data-confirm="¿Borrar el horario del {{ dia.nombre|lower }} de {{ desde }} a {{ hasta }} hs? Tus pacientes ya no van a poder reservar online en ese horario. Los turnos ya agendados no se cancelan.">Borrar<span class="visually-hidden"> el horario del {{ dia.nombre|lower }} de {{ desde }} a {{ hasta }}</span></button>
+                  </form>
+                </div>
+              </div>
+              {% endwith %}
+            {% empty %}
+              <span class="rutina__cerrado"><span aria-hidden="true">–</span> No atendés</span>
+            {% endfor %}
+          </div>
+        </li>
+      {% endfor %}
+    </ul>
+  </section>
+
+  <details class="create-panel" open>
+    <summary>
+      <span>+ Agregar un horario de atención</span>
+      <span class="create-panel__hint">Podés cargar más de uno por día (por ejemplo, mañana y tarde)</span>
+    </summary>
+    <div class="create-panel__body">
+      <form method="post" action="{% url 'turnos:horarios' %}">
+        {% csrf_token %}
+        {% include "turnos/_horario_campos.html" %}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Agregar horario</button>
+        </div>
+      </form>
+    </div>
+  </details>
+
+  <details class="create-panel" {% if config_form.errors %}open{% endif %}>
+    <summary>
+      <span>Duración, precio y cambios online</span>
+      <span class="create-panel__hint">Turnos de {{ psicologo.duracion_turno_minutos }} minutos · {{ psicologo.precio_turno|pesos }} · cambios hasta {{ psicologo.horas_limite_cambios }} horas antes</span>
+    </summary>
+    <div class="create-panel__body">
+      <form method="post" action="{% url 'turnos:actualizar_configuracion_turnos' %}">
+        {% csrf_token %}
+        <div class="form-grid">
+          <div class="field">
+            <label for="{{ config_form.duracion_turno_minutos.id_for_label }}">{{ config_form.duracion_turno_minutos.label }}</label>
+            {{ config_form.duracion_turno_minutos }}
+            {% if config_form.duracion_turno_minutos.help_text %}
+              <div class="secondary-cell field-help" id="{{ config_form.duracion_turno_minutos.auto_id }}-ayuda" data-para="{{ config_form.duracion_turno_minutos.auto_id }}">{{ config_form.duracion_turno_minutos.help_text }}</div>
+            {% endif %}
+            {% if config_form.duracion_turno_minutos.errors %}
+              <div class="field-error" id="{{ config_form.duracion_turno_minutos.auto_id }}-error" data-para="{{ config_form.duracion_turno_minutos.auto_id }}">{{ config_form.duracion_turno_minutos.errors|striptags }}</div>
+            {% endif %}
+          </div>
+          <div class="field">
+            <label for="{{ config_form.precio_turno.id_for_label }}">{{ config_form.precio_turno.label }}</label>
+            {{ config_form.precio_turno }}
+            {% if config_form.precio_turno.help_text %}
+              <div class="secondary-cell field-help" id="{{ config_form.precio_turno.auto_id }}-ayuda" data-para="{{ config_form.precio_turno.auto_id }}">{{ config_form.precio_turno.help_text }}</div>
+            {% endif %}
+            {% if config_form.precio_turno.errors %}
+              <div class="field-error" id="{{ config_form.precio_turno.auto_id }}-error" data-para="{{ config_form.precio_turno.auto_id }}">{{ config_form.precio_turno.errors|striptags }}</div>
+            {% endif %}
+          </div>
+          <div class="field">
+            <label for="{{ config_form.horas_limite_cambios.id_for_label }}">{{ config_form.horas_limite_cambios.label }}</label>
+            {{ config_form.horas_limite_cambios }}
+            {% if config_form.horas_limite_cambios.help_text %}
+              <div class="secondary-cell field-help" id="{{ config_form.horas_limite_cambios.auto_id }}-ayuda" data-para="{{ config_form.horas_limite_cambios.auto_id }}">{{ config_form.horas_limite_cambios.help_text }}</div>
+            {% endif %}
+            {% if config_form.horas_limite_cambios.errors %}
+              <div class="field-error" id="{{ config_form.horas_limite_cambios.auto_id }}-error" data-para="{{ config_form.horas_limite_cambios.auto_id }}">{{ config_form.horas_limite_cambios.errors|striptags }}</div>
+            {% endif %}
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-secondary">Guardar duración y precio</button>
+        </div>
+      </form>
+    </div>
+  </details>
+
+  <section class="card" aria-labelledby="titulo-agenda-online">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-agenda-online">Tu agenda online</h2>
+    </div>
+    {% include "turnos/_link_agenda.html" %}
+    {% url 'turnos:actualizar_link_agenda' as slug_action %}
+    {% include "turnos/_editar_link_agenda.html" %}
+    <p class="secondary-cell">También podés cambiarlo desde <a href="{% url 'turnos:perfil' %}">Mi perfil</a>.</p>
+  </section>
+{% endblock %}

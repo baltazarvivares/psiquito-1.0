@@ -1,0 +1,65 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Editar turno · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>Editar turno</h1>
+        <p class="page-subtitle">{{ turno.paciente }} · {{ turno.fecha|date:"d/m/Y" }} a las {{ turno.hora|time:"H:i" }} hs. Podés cambiar el día, el horario o el estado.</p>
+      </div>
+      <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:agenda' %}{% endif %}" class="btn btn-secondary">Volver sin guardar</a>
+    </div>
+
+    {% if serie %}
+      <section class="card serie-aviso" aria-labelledby="serie-aviso-titulo">
+        <h2 class="card__title" id="serie-aviso-titulo"><span aria-hidden="true">↻</span> Parte de una serie {{ serie.frecuencia }} desde el {{ serie.fecha_inicio|date:"d/m" }}</h2>
+        <p class="secondary-cell">
+          {{ serie.descripcion|capfirst }} · {% if serie.fecha_fin %}termina el {{ serie.fecha_fin|date:"d/m/Y" }}{% else %}sin fin{% endif %}{% if not serie.activa %} · serie terminada{% endif %}.
+          Si cambiás el día u horario de este turno, se modifica solo este (los demás de la serie siguen igual).
+        </p>
+        <div class="actions-group">
+          {% if turno_activo %}
+            <a href="{% url 'turnos:cancelar_turnos_serie' turno.idTurno %}?alcance=solo{% if next_url %}&amp;next={{ next_url|urlencode }}{% endif %}" class="btn btn-sm btn-secondary">Cancelar solo este turno</a>
+          {% endif %}
+          {% if serie.activa %}
+            <a href="{% url 'turnos:cancelar_turnos_serie' turno.idTurno %}?alcance=siguientes{% if next_url %}&amp;next={{ next_url|urlencode }}{% endif %}" class="btn btn-sm btn-danger">Cancelar este y los siguientes</a>
+            <a href="{% url 'turnos:cancelar_turnos_serie' turno.idTurno %}?alcance=toda{% if next_url %}&amp;next={{ next_url|urlencode }}{% endif %}" class="btn btn-sm btn-danger">Cancelar toda la serie</a>
+          {% endif %}
+        </div>
+      </section>
+    {% endif %}
+
+    <section class="card">
+      <form method="post" action="{% url 'turnos:editar_turno' turno.idTurno %}">
+        {% csrf_token %}
+        {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
+
+        {% if form.non_field_errors %}
+          <div class="form-errors" role="alert">
+            {{ form.non_field_errors }}
+          </div>
+        {% endif %}
+
+        <div class="paciente-fijo">
+          <span class="paciente-fijo__label">Paciente</span>
+          <strong class="paciente-fijo__nombre">{{ turno.paciente }}</strong>
+          <span class="paciente-fijo__email">{{ turno.paciente.email }}</span>
+          <span class="secondary-cell">El paciente de un turno no se cambia: para otro paciente, agendá un turno nuevo.</span>
+        </div>
+
+        {% include "turnos/_turno_campos.html" %}
+
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Guardar cambios</button>
+          <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:agenda' %}{% endif %}" class="btn btn-secondary">Volver sin guardar</a>
+        </div>
+      </form>
+    </section>
+  </div>
+{% endblock %}

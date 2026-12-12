@@ -1,0 +1,46 @@
+{# Alta de turno del psicólogo: paciente de la cartera o paciente nuevo. #}
+<div class="modo-paciente" data-modo-paciente>
+  <fieldset class="field">
+    <legend>{{ form.modo_paciente.label }}</legend>
+    <div class="segmented segmented--radios">
+      {% for opcion in form.modo_paciente %}
+        <label class="segmented__item" for="{{ opcion.id_for_label }}">{{ opcion.tag }}<span>{{ opcion.choice_label }}</span></label>
+      {% endfor %}
+    </div>
+    {% if form.modo_paciente.errors %}
+      <div class="field-error" id="{{ form.modo_paciente.auto_id }}-error" data-para="{{ form.modo_paciente.auto_id }}">{{ form.modo_paciente.errors|striptags }}</div>
+    {% endif %}
+  </fieldset>
+
+  <fieldset class="modo-paciente__bloque" data-modo-bloque="existente">
+    <legend class="visually-hidden">Paciente existente</legend>
+    {% if form.cartera_vacia %}
+      <div class="alert alert--info">
+        Todavía no tenés pacientes. Agendá el primero como <strong>Paciente nuevo</strong> y va a quedar en tu cartera.
+      </div>
+    {% else %}
+      <div class="form-grid">
+        <div class="field" data-filtro-pacientes-campo hidden>
+          <label for="{{ form.paciente.auto_id }}_buscar">Buscar en tu cartera</label>
+          <input type="search" id="{{ form.paciente.auto_id }}_buscar" data-filtro-pacientes="{{ form.paciente.auto_id }}" placeholder="Nombre, apellido o mail" autocomplete="off">
+          <div class="secondary-cell" data-filtro-pacientes-estado aria-live="polite"></div>
+        </div>
+        <div class="field">
+          <label for="{{ form.paciente.id_for_label }}">{{ form.paciente.label }}</label>
+          {{ form.paciente }}
+          {% if form.paciente.errors %}
+            <div class="field-error" id="{{ form.paciente.auto_id }}-error" data-para="{{ form.paciente.auto_id }}">{{ form.paciente.errors|striptags }}</div>
+          {% endif %}
+        </div>
+      </div>
+      <p class="secondary-cell">
+        Se usa su cuenta tal como está: sus datos personales (nombre, apellido, mail) solo los puede modificar el paciente.
+      </p>
+    {% endif %}
+  </fieldset>
+
+  <fieldset class="modo-paciente__bloque" data-modo-bloque="nuevo">
+    <legend class="visually-hidden">Paciente nuevo</legend>
+    {% include "turnos/_datos_paciente_campos.html" %}
+  </fieldset>
+</div>

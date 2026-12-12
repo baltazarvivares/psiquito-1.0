@@ -1,0 +1,18 @@
+{# Indicador de pasos de la reserva online. Recibe `paso` (1, 2 o 3). #}
+<nav class="pasos" aria-label="Pasos de la reserva">
+  <p class="pasos__actual">Paso {{ paso }} de 3</p>
+  <ol class="pasos__lista">
+    <li class="pasos__item{% if paso == 1 %} pasos__item--actual{% elif paso > 1 %} pasos__item--hecho{% endif %}"{% if paso == 1 %} aria-current="step"{% endif %}>
+      <span class="pasos__numero" aria-hidden="true">{% if paso > 1 %}✓{% else %}1{% endif %}</span>
+      <span>Día y horario{% if paso > 1 %}<span class="visually-hidden"> (listo)</span>{% endif %}</span>
+    </li>
+    <li class="pasos__item{% if paso == 2 %} pasos__item--actual{% elif paso > 2 %} pasos__item--hecho{% endif %}"{% if paso == 2 %} aria-current="step"{% endif %}>
+      <span class="pasos__numero" aria-hidden="true">{% if paso > 2 %}✓{% else %}2{% endif %}</span>
+      <span>Tus datos{% if paso > 2 %}<span class="visually-hidden"> (listo)</span>{% endif %}</span>
+    </li>
+    <li class="pasos__item{% if paso == 3 %} pasos__item--actual{% endif %}"{% if paso == 3 %} aria-current="step"{% endif %}>
+      <span class="pasos__numero" aria-hidden="true">3</span>
+      <span>Confirmar</span>
+    </li>
+  </ol>
+</nav>

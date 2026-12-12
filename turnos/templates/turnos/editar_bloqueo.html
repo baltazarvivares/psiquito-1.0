@@ -1,0 +1,41 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Cambiar día bloqueado · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>Cambiar día bloqueado</h1>
+        <p class="page-subtitle">Ahora: {{ bloqueo.rango_legible }}{% if bloqueo.motivo %} · {{ bloqueo.motivo }}{% endif %}</p>
+      </div>
+      <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:bloqueos' %}{% endif %}" class="btn btn-secondary">Volver sin guardar</a>
+    </div>
+
+    <section class="card">
+      <form method="post" action="{% url 'turnos:editar_bloqueo' bloqueo.pk %}" class="bloqueo-form">
+        {% csrf_token %}
+        {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
+        {% include "turnos/_bloqueo_campos.html" %}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Guardar cambios</button>
+          <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:bloqueos' %}{% endif %}" class="btn btn-secondary">Volver sin guardar</a>
+        </div>
+      </form>
+    </section>
+
+    <section class="card zona-peligro" aria-labelledby="titulo-quitar-bloqueo">
+      <h2 class="card__title" id="titulo-quitar-bloqueo">Quitar este bloqueo</h2>
+      <p class="secondary-cell">Ese horario vuelve a estar disponible para reservar online. Los turnos que ya tengas no cambian.</p>
+      <form method="post" action="{% url 'turnos:eliminar_bloqueo' bloqueo.pk %}">
+        {% csrf_token %}
+        {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
+        <button type="submit" class="btn btn-danger" data-confirm="¿Quitar el bloqueo {{ bloqueo.rango_legible }}{% if bloqueo.motivo %} ({{ bloqueo.motivo }}){% endif %}? Ese horario vuelve a estar disponible para reservar online.">Quitar bloqueo</button>
+      </form>
+    </section>
+  </div>
+{% endblock %}

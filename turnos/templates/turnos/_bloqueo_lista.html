@@ -1,0 +1,35 @@
+{# Lista de bloqueos. Recibe: bloqueos, vacio (texto) y, opcional, guia. #}
+{% if bloqueos %}
+  <ul class="bloqueo-lista">
+    {% for bloqueo in bloqueos %}
+      <li class="bloqueo-lista__item">
+        <div class="bloqueo-lista__datos">
+          <div class="primary-cell"><span aria-hidden="true">▨</span> {{ bloqueo.rango_legible }}</div>
+          <div class="secondary-cell">{% if bloqueo.motivo %}Motivo: {{ bloqueo.motivo }}{% else %}Sin motivo{% endif %}</div>
+          {% if bloqueo.turnos_en_conflicto %}
+            <div class="bloqueo-lista__conflicto">
+              <p><span aria-hidden="true">⚠</span> {{ bloqueo.turnos_en_conflicto|length }} turno{{ bloqueo.turnos_en_conflicto|length|pluralize }} activo{{ bloqueo.turnos_en_conflicto|length|pluralize }} dentro de este bloqueo:</p>
+              <ul>
+                {% for turno in bloqueo.turnos_en_conflicto %}
+                  <li>{{ turno.fecha|date:"d/m/Y" }} a las {{ turno.hora|time:"H:i" }} hs · {{ turno.paciente }}</li>
+                {% endfor %}
+              </ul>
+            </div>
+          {% endif %}
+        </div>
+        <div class="actions-group">
+          <a href="{% url 'turnos:editar_bloqueo' bloqueo.pk %}" class="btn btn-secondary">Cambiar<span class="visually-hidden"> el bloqueo {{ bloqueo.rango_legible }}</span></a>
+          <form method="post" action="{% url 'turnos:eliminar_bloqueo' bloqueo.pk %}" class="inline-form">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-danger" data-confirm="¿Quitar el bloqueo {{ bloqueo.rango_legible }}{% if bloqueo.motivo %} ({{ bloqueo.motivo }}){% endif %}? Ese horario vuelve a estar disponible para reservar online.">Quitar bloqueo<span class="visually-hidden"> {{ bloqueo.rango_legible }}</span></button>
+          </form>
+        </div>
+      </li>
+    {% endfor %}
+  </ul>
+{% else %}
+  <div class="empty-state">
+    <strong>{{ vacio }}</strong>
+    {% if guia %}<p>{{ guia }}</p>{% endif %}
+  </div>
+{% endif %}

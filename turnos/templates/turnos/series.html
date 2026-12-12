@@ -1,0 +1,65 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Series de turnos · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Series de turnos</h1>
+      <p class="page-subtitle">Pacientes con turnos que se repiten (cada semana, cada 2 semanas o cada mes). Para crear una, agendá un turno y elegí "Repetir".</p>
+    </div>
+    <a href="{% url 'turnos:crear_turno' %}?next={{ request.get_full_path|urlencode }}" class="btn btn-primary">Agendar turno</a>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  <section class="card" aria-labelledby="titulo-series">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-series">Series activas</h2>
+    </div>
+    {% if series %}
+      <div class="table-wrap" role="region" tabindex="0" aria-labelledby="titulo-series">
+        <table class="tabla-apilada">
+          <thead>
+            <tr>
+              <th scope="col">Paciente</th>
+              <th scope="col">Se repite</th>
+              <th scope="col">Próximo turno</th>
+              <th scope="col">Termina</th>
+              <th scope="col">Acciones</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for serie in series %}
+              <tr>
+                <td data-label="Paciente">
+                  <div class="primary-cell">{{ serie.paciente }}</div>
+                  <div class="secondary-cell">{{ serie.paciente.email }}</div>
+                </td>
+                <td data-label="Se repite">
+                  <span class="badge badge--modalidad"><span aria-hidden="true">↻</span> {{ serie.get_frecuencia_display }}</span>
+                  <div>{{ serie.descripcion|capfirst }} hs</div>
+                  <div class="secondary-cell">Desde el {{ serie.fecha_inicio|date:"d/m/Y" }} · {{ serie.get_modalidad_display }}</div>
+                </td>
+                <td data-label="Próximo turno">{% if serie.proxima_fecha %}{{ serie.proxima_fecha|date:"l d/m/Y"|capfirst }} a las {{ serie.proxima_hora|time:"H:i" }} hs{% else %}<span class="secondary-cell">No hay turnos próximos</span>{% endif %}</td>
+                <td data-label="Termina">{% if serie.fecha_fin %}{{ serie.fecha_fin|date:"d/m/Y" }}{% else %}Sin fecha de fin{% endif %}</td>
+                <td data-label="Acciones">
+                  <a href="{% url 'turnos:cancelar_serie' serie.pk %}?next={{ request.get_full_path|urlencode }}" class="btn btn-danger">Cancelar serie<span class="visually-hidden"> de {{ serie.paciente }}</span></a>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>No tenés series activas.</strong>
+        <p>Para que un turno se repita, tocá <a href="{% url 'turnos:crear_turno' %}?next={{ request.get_full_path|urlencode }}">Agendar turno</a> y en "Repetir" elegí cada semana, cada 2 semanas o cada mes.</p>
+      </div>
+    {% endif %}
+  </section>
+{% endblock %}

@@ -1,18 +1,137 @@
-<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Mis turnos · Psiquito</title>
-</head>
-<body>
-  <main>
-    <h1>Mis turnos paciente</h1>
-    <p>Bienvenido/a, {{ request.user.username }}.</p>
-    <form method="post" action="{% url 'turnos:logout' %}">
-      {% csrf_token %}
-      <button type="submit">Cerrar sesión</button>
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Mis turnos · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Paciente</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Mis turnos</h1>
+      <p class="page-subtitle">
+        Hola, {{ paciente }}. Acá ves tus turnos y podés cancelarlos o cambiarlos de horario.
+      </p>
+    </div>
+  </div>
+
+  {% if proximo_turno %}
+    <section class="card highlight-card" aria-labelledby="titulo-proximo">
+      <p class="proximo-turno-paciente__etiqueta" id="titulo-proximo">Tu próximo turno</p>
+      <div class="highlight-grid">
+        <div>
+          <h2 class="card__title">
+            {{ proximo_turno.fecha|date:"l d/m/Y"|capfirst }} a las {{ proximo_turno.hora|time:"H:i" }} hs
+          </h2>
+          <div class="highlight-meta proximo-turno-paciente__datos">
+            <span>Con <strong>{{ proximo_turno.psicologo }}</strong> (Mat. {{ proximo_turno.psicologo.matricula }})</span>
+            <span>Modalidad: <strong>{{ proximo_turno.get_modalidad_display }}</strong></span>
+            <span>Valor: <strong>{{ proximo_turno.precio|pesos }}</strong></span>
+            {% if proximo_turno.serie %}<span class="serie-etiqueta"><span aria-hidden="true">↻</span> {{ proximo_turno.serie.etiqueta_sesion }}</span>{% endif %}
+          </div>
+        </div>
+        <div>
+          {% include "turnos/_estado_badge.html" with estado=proximo_turno.estado %}
+        </div>
+      </div>
+    </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-todos">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-todos">Todos mis turnos</h2>
+    </div>
+
+    <ul class="chips-estado" aria-label="Filtrar por estado">
+      <li><a href="{% url_filtro_estado %}" class="chip-estado{% if not estado_filtro %} chip-estado--activo{% endif %}"{% if not estado_filtro %} aria-current="true"{% endif %}>Todos <span class="chip-estado__numero">{{ resumen.total }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'pendiente' %}" class="chip-estado{% if estado_filtro == 'pendiente' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'pendiente' %} aria-current="true"{% endif %}>Sin confirmar <span class="chip-estado__numero">{{ resumen.pendiente }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'confirmado' %}" class="chip-estado{% if estado_filtro == 'confirmado' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'confirmado' %} aria-current="true"{% endif %}>Confirmados <span class="chip-estado__numero">{{ resumen.confirmado }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'realizado' %}" class="chip-estado{% if estado_filtro == 'realizado' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'realizado' %} aria-current="true"{% endif %}>Asistió <span class="chip-estado__numero">{{ resumen.realizado }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'ausente' %}" class="chip-estado{% if estado_filtro == 'ausente' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'ausente' %} aria-current="true"{% endif %}>Ausentes <span class="chip-estado__numero">{{ resumen.ausente }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'cancelado' %}" class="chip-estado{% if estado_filtro == 'cancelado' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'cancelado' %} aria-current="true"{% endif %}>Cancelados <span class="chip-estado__numero">{{ resumen.cancelado }}</span></a></li>
+    </ul>
+
+    <form method="get" action="{{ request.path }}" class="filters-bar filtros-turnos" role="search" aria-label="Buscar mis turnos">
+      {% if estado_filtro %}<input type="hidden" name="estado" value="{{ estado_filtro }}">{% endif %}
+      <div class="field">
+        <label for="paciente-q">Buscar por profesional</label>
+        <input type="search" id="paciente-q" name="q" value="{{ busqueda }}" placeholder="Nombre o matrícula">
+      </div>
+
+      <div class="form-actions form-actions--en-linea">
+        <button type="submit" class="btn btn-primary">Buscar</button>
+        {% if estado_filtro or busqueda %}
+          <a href="{{ request.path }}" class="btn btn-secondary">Ver todos</a>
+        {% endif %}
+      </div>
     </form>
-  </main>
-</body>
-</html>
+
+    {% if turnos %}
+      <div class="table-wrap">
+        <table class="tabla-apilada">
+          <thead>
+            <tr>
+              <th scope="col">Día y hora</th>
+              <th scope="col">Profesional</th>
+              <th scope="col">Modalidad y valor</th>
+              <th scope="col">Estado</th>
+              <th scope="col">Acciones</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for turno in turnos %}
+              {% with fecha_texto=turno.fecha|date:"d/m/Y" hora_texto=turno.hora|time:"H:i" %}
+              <tr>
+                <td data-label="Día y hora">
+                  <div class="primary-cell">{{ turno.fecha|date:"l"|capfirst }} {{ fecha_texto }}</div>
+                  <div>{{ hora_texto }} hs</div>
+                  {% if turno.serie %}<div class="secondary-cell serie-etiqueta"><span aria-hidden="true">↻</span> {{ turno.serie.etiqueta_sesion }}</div>{% endif %}
+                </td>
+                <td data-label="Profesional">
+                  <div class="primary-cell">{{ turno.psicologo }}</div>
+                  <div class="secondary-cell">Matrícula {{ turno.psicologo.matricula }}</div>
+                </td>
+                <td data-label="Modalidad y valor">
+                  <span class="badge badge--modalidad">{{ turno.get_modalidad_display }}</span>
+                  <div class="primary-cell">{{ turno.precio|pesos }}</div>
+                </td>
+                <td data-label="Estado">
+                  {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+                </td>
+                <td data-label="Acciones">
+                  {% if turno.puede_cambiar %}
+                    <div class="actions-group">
+                      <a href="{% url 'turnos:reprogramar_turno_paciente' turno.pk %}" class="btn btn-secondary">Cambiar horario<span class="visually-hidden"> del turno del {{ fecha_texto }} a las {{ hora_texto }} hs</span></a>
+                      <a href="{% url 'turnos:cancelar_turno_paciente' turno.pk %}" class="btn btn-danger">Cancelar turno<span class="visually-hidden"> del {{ fecha_texto }} a las {{ hora_texto }} hs</span></a>
+                    </div>
+                  {% elif turno.futuro_activo %}
+                    <p class="secondary-cell">
+                      Para cambios con menos de {{ turno.psicologo.horas_limite_cambios }} horas, contactá a tu profesional:
+                      {% if turno.psicologo.telefono %}<a href="tel:{{ turno.psicologo.telefono }}">{{ turno.psicologo.telefono }}</a> ·{% endif %}
+                      <a href="mailto:{{ turno.psicologo.email }}">{{ turno.psicologo.email }}</a>
+                    </p>
+                  {% else %}
+                    <span class="secondary-cell">Sin acciones</span>
+                  {% endif %}
+                </td>
+              </tr>
+              {% endwith %}
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        {% if estado_filtro or busqueda %}
+          <strong>No hay turnos con esos criterios.</strong>
+          <p>Tocá <a href="{{ request.path }}">Ver todos</a> para ver todos tus turnos.</p>
+        {% else %}
+          <strong>Todavía no tenés turnos.</strong>
+          <p>Cuando reserves un turno desde la agenda online de tu profesional, o cuando tu profesional te agende uno, va a aparecer acá.</p>
+        {% endif %}
+      </div>
+    {% endif %}
+  </section>
+{% endblock %}

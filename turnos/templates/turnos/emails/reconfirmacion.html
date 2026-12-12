@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="es">
+<body style="margin:0;padding:24px;background:#f5f5f7;font-family:Helvetica,Arial,sans-serif;color:#1d1d1f;">
+  <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:12px;padding:24px;">
+    <p>Hola {{ paciente.first_name|default:paciente }},</p>
+    <p>Mañana tenés turno:</p>
+    <p style="line-height:1.6;">
+      <strong>Profesional:</strong> {{ psicologo }}<br>
+      <strong>Día:</strong> {{ turno.fecha|date:"l j \d\e F \d\e Y" }}<br>
+      <strong>Hora:</strong> {{ turno.hora|time:"H:i" }} hs<br>
+      <strong>Modalidad:</strong> {{ turno.get_modalidad_display }}
+    </p>
+    <p>¿Vas a asistir?</p>
+    <p>
+      <a href="{{ url_confirmar }}" style="display:inline-block;padding:10px 18px;margin:0 8px 8px 0;background:#0071e3;color:#ffffff;border-radius:8px;text-decoration:none;">Confirmo asistencia</a>
+      <a href="{{ url_cancelar }}" style="display:inline-block;padding:10px 18px;margin:0 8px 8px 0;background:#ffffff;color:#d70015;border:1px solid #d70015;border-radius:8px;text-decoration:none;">No puedo ir</a>
+    </p>
+    <p style="color:#6e6e73;font-size:13px;">"No puedo ir" cancela el turno y libera el horario.</p>
+    <p><a href="{{ url_mis_turnos }}" style="color:#0071e3;">Gestionar mi turno</a> (ingresando a "Mis turnos").</p>
+    <p>Psiquito</p>
+  </div>
+</body>
+</html>

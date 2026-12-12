@@ -1,0 +1,46 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Tu turno · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Confirmación de turno</span>
+{% endblock %}
+
+{% block user_info %}{% if request.user.is_authenticated %}{{ request.user }}{% endif %}{% endblock %}
+
+{% block content %}
+  <section class="card highlight-card" aria-labelledby="titulo-turno">
+    <div class="empty-state">
+      {% if error %}
+        <h1 id="titulo-turno"><span aria-hidden="true">⚠</span> No pudimos procesar el link</h1>
+        <p>{{ error }}</p>
+        <p>Si necesitás cambiar tu turno, comunicate directamente con tu profesional.</p>
+      {% else %}
+        <h1 id="titulo-turno">Tu turno</h1>
+        <p>
+          <strong>{{ turno.fecha|date:"l d/m/Y"|capfirst }} a las {{ turno.hora|time:"H:i" }} hs</strong> con {{ turno.psicologo }}
+          · {{ turno.get_modalidad_display }}
+        </p>
+        <p>{% include "turnos/_estado_badge.html" with estado=turno.estado %}</p>
+
+        {% if resultado %}
+          <div class="alert {% if resultado == 'confirmado' or resultado == 'ya_confirmado' %}alert--success{% else %}alert--info{% endif %}">
+            <span class="alert__icono" aria-hidden="true">{% if resultado == 'confirmado' or resultado == 'ya_confirmado' %}✓{% else %}ℹ{% endif %}</span>
+            <span>{{ mensaje }}</span>
+          </div>
+        {% else %}
+          <form method="post" class="inline-form">
+            {% csrf_token %}
+            {% if es_confirmar %}
+              <p><strong>¿Confirmás que vas a asistir?</strong></p>
+              <button type="submit" class="btn btn-primary btn-lg">Sí, confirmo asistencia</button>
+            {% else %}
+              <p><strong>¿Querés cancelar este turno?</strong> El horario va a quedar libre para otra persona.</p>
+              <button type="submit" class="btn btn-danger btn-lg">Sí, no puedo ir: cancelar turno</button>
+            {% endif %}
+          </form>
+        {% endif %}
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

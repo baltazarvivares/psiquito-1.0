@@ -1,0 +1,41 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Completá tu perfil · Psiquito{% endblock %}
+
+{% block content %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>Completá tu perfil de profesional</h1>
+        <p class="page-subtitle">Sesión iniciada como {{ request.user.email }}.</p>
+      </div>
+    </div>
+
+    <section class="card">
+      <p>Tu cuenta todavía no tiene un perfil asociado. Si sos psicólogo/a, completá estos datos para empezar a usar tu agenda. Tu email y tu contraseña no cambian.</p>
+      <form method="post" action="{% url 'turnos:completar_perfil' %}">
+        {% csrf_token %}
+        {% if form.non_field_errors %}
+          <div class="form-errors" role="alert">{{ form.non_field_errors }}</div>
+        {% endif %}
+        <div class="form-grid">
+          {% for field in form %}
+            <div class="field">
+              <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+              {{ field }}
+              {% if field.help_text %}
+                <div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>
+              {% endif %}
+              {% if field.errors %}
+                <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Crear mi perfil</button>
+        </div>
+      </form>
+    </section>
+  </div>
+{% endblock %}

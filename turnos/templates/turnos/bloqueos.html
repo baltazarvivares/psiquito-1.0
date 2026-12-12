@@ -1,0 +1,50 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Días bloqueados · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Días bloqueados</h1>
+      <p class="page-subtitle">Vacaciones, feriados o ausencias: en esos días u horas nadie puede reservar online.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  <details class="create-panel" open>
+    <summary>
+      <span>+ Bloquear un horario</span>
+      <span class="create-panel__hint">Días completos o unas horas de un día</span>
+    </summary>
+    <div class="create-panel__body">
+      <form method="post" action="{% url 'turnos:bloqueos' %}" class="bloqueo-form">
+        {% csrf_token %}
+        {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
+        {% include "turnos/_bloqueo_campos.html" %}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Bloquear</button>
+          {% if next_url %}<a href="{{ next_url }}" class="btn btn-secondary">Volver sin bloquear</a>{% endif %}
+        </div>
+      </form>
+    </div>
+  </details>
+
+  <section class="card" aria-labelledby="titulo-proximos">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-proximos">Próximos y en curso</h2>
+    </div>
+    {% include "turnos/_bloqueo_lista.html" with bloqueos=proximos vacio="No tenés días bloqueados próximos." guia="Si te vas de vacaciones o hay un feriado, bloquealo con el formulario de arriba para que nadie reserve esos días." %}
+  </section>
+
+  <section class="card" aria-labelledby="titulo-recientes">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-recientes">Ya pasaron (últimos 30 días)</h2>
+    </div>
+    {% include "turnos/_bloqueo_lista.html" with bloqueos=recientes vacio="No hubo días bloqueados en los últimos 30 días." %}
+  </section>
+{% endblock %}

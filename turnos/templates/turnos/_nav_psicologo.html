@@ -1,0 +1,20 @@
+<nav class="section-nav" aria-label="Secciones del panel">
+  <div class="section-nav__grupo">
+    <p class="section-nav__titulo" id="nav-grupo-agenda">Agenda</p>
+    <ul class="section-tabs" aria-labelledby="nav-grupo-agenda">
+      <li><a href="{% url 'turnos:agenda' %}" class="section-tabs__item{% if seccion == 'lista' %} section-tabs__item--active{% endif %}"{% if seccion == 'lista' %} aria-current="page"{% endif %}>Inicio</a></li>
+      <li><a href="{% url 'turnos:calendario' %}" class="section-tabs__item{% if seccion == 'calendario' %} section-tabs__item--active{% endif %}"{% if seccion == 'calendario' %} aria-current="page"{% endif %}>Calendario</a></li>
+      <li><a href="{% url 'turnos:pacientes' %}" class="section-tabs__item{% if seccion == 'pacientes' %} section-tabs__item--active{% endif %}"{% if seccion == 'pacientes' %} aria-current="page"{% endif %}>Pacientes</a></li>
+    </ul>
+  </div>
+  <div class="section-nav__grupo">
+    <p class="section-nav__titulo" id="nav-grupo-configuracion">Configuración</p>
+    <ul class="section-tabs" aria-labelledby="nav-grupo-configuracion">
+      <li><a href="{% url 'turnos:horarios' %}" class="section-tabs__item{% if seccion == 'horarios' %} section-tabs__item--active{% endif %}"{% if seccion == 'horarios' %} aria-current="page"{% endif %}>Horarios</a></li>
+      <li><a href="{% url 'turnos:bloqueos' %}" class="section-tabs__item{% if seccion == 'bloqueos' %} section-tabs__item--active{% endif %}"{% if seccion == 'bloqueos' %} aria-current="page"{% endif %}>Días bloqueados</a></li>
+      <li><a href="{% url 'turnos:series' %}" class="section-tabs__item{% if seccion == 'series' %} section-tabs__item--active{% endif %}"{% if seccion == 'series' %} aria-current="page"{% endif %}>Series de turnos</a></li>
+      <li><a href="{% url 'turnos:perfil' %}" class="section-tabs__item{% if seccion == 'perfil' %} section-tabs__item--active{% endif %}"{% if seccion == 'perfil' %} aria-current="page"{% endif %}>Mi perfil</a></li>
+      <li><a href="{% url 'turnos:analisis' %}" class="section-tabs__item{% if seccion == 'analisis' %} section-tabs__item--active{% endif %}"{% if seccion == 'analisis' %} aria-current="page"{% endif %}>Análisis</a></li>
+    </ul>
+  </div>
+</nav>

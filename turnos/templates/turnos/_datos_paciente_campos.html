@@ -1,0 +1,73 @@
+<div class="form-grid">
+  <div class="field">
+    <label for="{{ form.email.id_for_label }}">{{ form.email.label }}</label>
+    {{ form.email }}
+    {% if form.email.errors %}
+      <div class="field-error" id="{{ form.email.auto_id }}-error" data-para="{{ form.email.auto_id }}">{{ form.email.errors|striptags }}</div>
+    {% endif %}
+  </div>
+
+  <div class="field">
+    <label for="{{ form.nombre.id_for_label }}">{{ form.nombre.label }}</label>
+    {{ form.nombre }}
+    {% if form.nombre.errors %}
+      <div class="field-error" id="{{ form.nombre.auto_id }}-error" data-para="{{ form.nombre.auto_id }}">{{ form.nombre.errors|striptags }}</div>
+    {% endif %}
+  </div>
+
+  <div class="field">
+    <label for="{{ form.apellido.id_for_label }}">{{ form.apellido.label }}</label>
+    {{ form.apellido }}
+    {% if form.apellido.errors %}
+      <div class="field-error" id="{{ form.apellido.auto_id }}-error" data-para="{{ form.apellido.auto_id }}">{{ form.apellido.errors|striptags }}</div>
+    {% endif %}
+  </div>
+</div>
+
+{% if form.es_reserva_publica %}
+  <div class="alert alert--info">
+    Solo necesitamos tu nombre y tu mail. Si es la primera vez que reservás, te enviamos los datos del turno y un link para crear tu contraseña; si ya tenés cuenta, te enviamos un mail para que confirmes la reserva.
+  </div>
+{% else %}
+  <div class="alert alert--info">
+    Se crea la cuenta del paciente con este mail. Le vamos a enviar un mail para que cree su contraseña y pueda ver sus turnos. Si ya está en tu cartera, elegilo en "Paciente existente".
+  </div>
+{% endif %}
+
+  <div class="form-grid">
+    {% if not form.es_reserva_publica %}
+      <div class="field">
+        <label for="{{ form.dni.id_for_label }}">{{ form.dni.label }} <span class="secondary-cell">(opcional)</span></label>
+        {{ form.dni }}
+        {% if form.dni.errors %}
+          <div class="field-error" id="{{ form.dni.auto_id }}-error" data-para="{{ form.dni.auto_id }}">{{ form.dni.errors|striptags }}</div>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    <div class="field">
+      <label for="{{ form.telefono.id_for_label }}">{{ form.telefono.label }}{% if form.es_reserva_publica %} <span class="secondary-cell">(opcional)</span>{% endif %}</label>
+      {{ form.telefono }}
+      {% if form.telefono.errors %}
+        <div class="field-error" id="{{ form.telefono.auto_id }}-error" data-para="{{ form.telefono.auto_id }}">{{ form.telefono.errors|striptags }}</div>
+      {% endif %}
+    </div>
+
+    {% if not form.es_reserva_publica %}
+      <div class="field">
+        <label for="{{ form.genero.id_for_label }}">{{ form.genero.label }} <span class="secondary-cell">(opcional)</span></label>
+        {{ form.genero }}
+        {% if form.genero.errors %}
+          <div class="field-error" id="{{ form.genero.auto_id }}-error" data-para="{{ form.genero.auto_id }}">{{ form.genero.errors|striptags }}</div>
+        {% endif %}
+      </div>
+
+      <div class="field">
+        <label for="{{ form.fechaNacimiento.id_for_label }}">{{ form.fechaNacimiento.label }} <span class="secondary-cell">(opcional)</span></label>
+        {{ form.fechaNacimiento }}
+        {% if form.fechaNacimiento.errors %}
+          <div class="field-error" id="{{ form.fechaNacimiento.auto_id }}-error" data-para="{{ form.fechaNacimiento.auto_id }}">{{ form.fechaNacimiento.errors|striptags }}</div>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>

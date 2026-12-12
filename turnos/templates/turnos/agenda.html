@@ -1,18 +1,303 @@
-<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Mi agenda · Psiquito</title>
-</head>
-<body>
-  <main>
-    <h1>Mi agenda</h1>
-    <p>Sesión iniciada como {{ request.user.username }}.</p>
-    <form method="post" action="{% url 'turnos:logout' %}">
-      {% csrf_token %}
-      <button type="submit">Cerrar sesión</button>
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Mi agenda · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  {% with pagina_actual=request.get_full_path %}
+  <div class="inicio-header">
+    <div>
+      <h1>{% if psicologo.first_name %}Hola, {{ psicologo.first_name }}{% else %}Inicio{% endif %}</h1>
+      <p class="inicio-header__fecha">{{ hoy|date:"l j \d\e F"|capfirst }}</p>
+    </div>
+    <div class="inicio-header__acciones">
+      <a href="{% url 'turnos:crear_turno' %}?next={{ pagina_actual|urlencode }}" class="btn btn-primary btn-lg">Agendar turno</a>
+      <div class="inicio-header__secundarias">
+        <a href="{% url 'turnos:calendario' %}" class="btn btn-secondary">Ver calendario</a>
+        <a href="{% url 'turnos:pacientes' %}" class="btn btn-secondary">Pacientes</a>
+      </div>
+    </div>
+  </div>
+
+  {# Accounts without profile are redirected to turnos:completar_perfil. #}
+  {% include "turnos/_nav_psicologo.html" %}
+
+  {% if matricula_provisoria %}
+    <div class="alert alert--error" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span><strong>Completá tu matrícula.</strong> Cargá la real en <a href="{% url 'turnos:perfil' %}">Mi perfil</a>.</span>
+    </div>
+  {% endif %}
+
+  {# Si el alta desde esta pantalla falló, el formulario va primero. #}
+  {% if show_create_form %}
+    {% include "turnos/_panel_alta_turno.html" %}
+  {% endif %}
+
+  {# ---------------- Turnos de hoy ---------------- #}
+  <section class="seccion-inicio" aria-labelledby="titulo-hoy">
+    <h2 class="seccion-inicio__titulo" id="titulo-hoy">Turnos de hoy</h2>
+    {% if turnos_hoy %}
+      <ul class="turnos-hoy">
+        {% for turno in turnos_hoy %}
+          <li class="turno-hoy turno-hoy--{{ turno.estado }}">
+            <div class="turno-hoy__hora">{{ turno.hora|time:"H:i" }} <small>hs</small></div>
+            <div>
+              <p class="turno-hoy__paciente">{{ turno.paciente }}</p>
+              <div class="turno-hoy__detalle">
+                <span>{{ turno.get_modalidad_display }}</span>
+                {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+                {% if turno.serie %}<span class="serie-etiqueta"><span aria-hidden="true">↻</span> {{ turno.serie.etiqueta_sesion }}</span>{% endif %}
+              </div>
+            </div>
+            <div class="turno-hoy__acciones">
+              {% if turno.estado == 'pendiente' %}
+                <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                  {% csrf_token %}
+                  <input type="hidden" name="estado" value="confirmado">
+                  <input type="hidden" name="next" value="{{ pagina_actual }}">
+                  <button type="submit" class="btn btn-primary">Confirmar</button>
+                </form>
+              {% elif turno.estado == 'confirmado' %}
+                <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                  {% csrf_token %}
+                  <input type="hidden" name="estado" value="realizado">
+                  <input type="hidden" name="next" value="{{ pagina_actual }}">
+                  <button type="submit" class="btn btn-primary">Asistió</button>
+                </form>
+                <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                  {% csrf_token %}
+                  <input type="hidden" name="estado" value="ausente">
+                  <input type="hidden" name="next" value="{{ pagina_actual }}">
+                  <button type="submit" class="btn btn-secondary" data-confirm="¿Marcar que {{ turno.paciente }} no vino al turno de las {{ turno.hora|time:'H:i' }} hs?">No vino</button>
+                </form>
+              {% endif %}
+              <a href="{% url 'turnos:editar_turno' turno.idTurno %}?next={{ pagina_actual|urlencode }}" class="btn btn-secondary">Ver o editar</a>
+            </div>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <div class="empty-state">
+        <strong>No tenés turnos para hoy.</strong>
+        <p>Podés agendar uno con el botón Agendar turno o mirar tu semana en el <a href="{% url 'turnos:calendario' %}">Calendario</a>.</p>
+      </div>
+    {% endif %}
+  </section>
+
+  {# ---------------- Próximos 7 días ---------------- #}
+  <section class="seccion-inicio" aria-labelledby="titulo-proximos">
+    <h2 class="seccion-inicio__titulo" id="titulo-proximos">Próximos 7 días</h2>
+    {% if turnos_proximos %}
+      {% regroup turnos_proximos by fecha as dias_proximos %}
+      <div class="proximos-dias">
+        {% for dia in dias_proximos %}
+          <section class="proximo-dia" aria-labelledby="proximo-dia-{{ forloop.counter }}">
+            <h3 class="proximo-dia__titulo" id="proximo-dia-{{ forloop.counter }}">{{ dia.grouper|date:"l d/m"|capfirst }}</h3>
+            <ul class="proximo-dia__lista">
+              {% for turno in dia.list %}
+                <li class="proximo-turno">
+                  <span class="proximo-turno__hora">{{ turno.hora|time:"H:i" }} hs</span>
+                  <span>{{ turno.paciente }}</span>
+                  {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+                  <a href="{% url 'turnos:editar_turno' turno.idTurno %}?next={{ pagina_actual|urlencode }}" class="btn btn-secondary btn-sm" aria-label="Ver o editar el turno de {{ turno.paciente }} del {{ turno.fecha|date:'d/m/Y' }} a las {{ turno.hora|time:'H:i' }} hs">Ver o editar</a>
+                </li>
+              {% endfor %}
+            </ul>
+          </section>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>No tenés turnos en los próximos 7 días.</strong>
+        <p>Cuando agendes uno lo vas a ver acá. También podés revisar tus <a href="{% url 'turnos:horarios' %}">horarios de atención</a> o compartir tu link de reservas desde <a href="{% url 'turnos:perfil' %}">Mi perfil</a>.</p>
+      </div>
+    {% endif %}
+  </section>
+
+  {# ---------------- Todos los turnos ---------------- #}
+  <section class="card seccion-inicio" aria-labelledby="titulo-todos">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-todos">Todos los turnos</h2>
+    </div>
+
+    <ul class="chips-estado" aria-label="Filtrar por estado">
+      <li><a href="{% url_filtro_estado %}" class="chip-estado{% if not estado_filtro %} chip-estado--activo{% endif %}"{% if not estado_filtro %} aria-current="true"{% endif %}>Todos <span class="chip-estado__numero">{{ resumen.total }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'pendiente' %}" class="chip-estado{% if estado_filtro == 'pendiente' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'pendiente' %} aria-current="true"{% endif %}>Sin confirmar <span class="chip-estado__numero">{{ resumen.pendiente }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'confirmado' %}" class="chip-estado{% if estado_filtro == 'confirmado' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'confirmado' %} aria-current="true"{% endif %}>Confirmados <span class="chip-estado__numero">{{ resumen.confirmado }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'realizado' %}" class="chip-estado{% if estado_filtro == 'realizado' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'realizado' %} aria-current="true"{% endif %}>Asistió <span class="chip-estado__numero">{{ resumen.realizado }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'ausente' %}" class="chip-estado{% if estado_filtro == 'ausente' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'ausente' %} aria-current="true"{% endif %}>Ausentes <span class="chip-estado__numero">{{ resumen.ausente }}</span></a></li>
+      <li><a href="{% url_filtro_estado 'cancelado' %}" class="chip-estado{% if estado_filtro == 'cancelado' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'cancelado' %} aria-current="true"{% endif %}>Cancelados <span class="chip-estado__numero">{{ resumen.cancelado }}</span></a></li>
+    </ul>
+
+    <form method="get" action="{{ request.path }}" class="filters-bar filtros-turnos" role="search" aria-label="Buscar turnos">
+      <div class="field">
+        <label for="filtro-estado">Estado</label>
+        <select id="filtro-estado" name="estado">
+          <option value="">Todos</option>
+          <option value="pendiente" {% if estado_filtro == 'pendiente' %}selected{% endif %}>Sin confirmar</option>
+          <option value="confirmado" {% if estado_filtro == 'confirmado' %}selected{% endif %}>Confirmado</option>
+          <option value="realizado" {% if estado_filtro == 'realizado' %}selected{% endif %}>Asistió</option>
+          <option value="ausente" {% if estado_filtro == 'ausente' %}selected{% endif %}>Ausente</option>
+          <option value="cancelado" {% if estado_filtro == 'cancelado' %}selected{% endif %}>Cancelado</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="filtro-fecha">Fecha</label>
+        <input type="date" id="filtro-fecha" name="fecha" value="{{ fecha_filtro }}">
+      </div>
+
+      <div class="field">
+        <label for="filtro-q">Paciente</label>
+        <input type="search" id="filtro-q" name="q" value="{{ busqueda }}" placeholder="Nombre, mail o DNI">
+      </div>
+
+      <div class="form-actions" style="margin-top: 0;">
+        <button type="submit" class="btn btn-primary">Buscar</button>
+        {% if estado_filtro or fecha_filtro or busqueda %}
+          <a href="{{ request.path }}" class="btn btn-secondary">Limpiar filtros</a>
+        {% endif %}
+      </div>
     </form>
-  </main>
-</body>
-</html>
+
+    {% if turnos %}
+      <div class="table-wrap tabla-turnos-wrap">
+        <table class="tabla-turnos">
+          <thead>
+            <tr>
+              <th scope="col">Fecha y hora</th>
+              <th scope="col">Paciente</th>
+              <th scope="col">Modalidad</th>
+              <th scope="col">Precio</th>
+              <th scope="col">Estado</th>
+              <th scope="col">Acciones</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for turno in turnos %}
+              {% with fecha_texto=turno.fecha|date:"d/m/Y" hora_texto=turno.hora|time:"H:i" %}
+              <tr>
+                <td data-label="Fecha y hora" class="tabla-turnos__fecha">
+                  <div class="primary-cell">{{ fecha_texto }}</div>
+                  <div>{{ hora_texto }} hs</div>
+                  {% if turno.serie %}<div class="secondary-cell serie-etiqueta"><span aria-hidden="true">↻</span> {{ turno.serie.etiqueta_sesion }}</div>{% endif %}
+                </td>
+                <td data-label="Paciente" class="tabla-turnos__paciente">
+                  <div class="primary-cell">
+                    {{ turno.paciente }}
+                    {% if turno.obra_social_paciente %}<span class="badge badge--obra-social" title="Obra social">{{ turno.obra_social_paciente }}</span>{% endif %}
+                  </div>
+                  <div class="secondary-cell tabla-turnos__contacto">
+                    {{ turno.paciente.email }} · DNI {{ turno.paciente.dni|default:"—" }} · Tel. {{ turno.paciente.telefono }}
+                  </div>
+                </td>
+                <td data-label="Modalidad" class="tabla-turnos__modalidad">
+                  <span class="badge badge--modalidad">{{ turno.get_modalidad_display }}</span>
+                </td>
+                <td data-label="Precio" class="primary-cell tabla-turnos__precio">{{ turno.precio|pesos }}</td>
+                <td data-label="Estado" class="tabla-turnos__estado">
+                  {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+                </td>
+                <td data-label="Acciones" class="tabla-turnos__acciones">
+                  <div class="actions-group">
+                    {% if turno.estado == 'pendiente' %}
+                      <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                        {% csrf_token %}
+                        <input type="hidden" name="estado" value="confirmado">
+                        <input type="hidden" name="next" value="{{ pagina_actual }}">
+                        <button type="submit" class="btn btn-sm btn-primary">Confirmar</button>
+                      </form>
+                    {% elif turno.estado == 'confirmado' %}
+                      <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                        {% csrf_token %}
+                        <input type="hidden" name="estado" value="realizado">
+                        <input type="hidden" name="next" value="{{ pagina_actual }}">
+                        <button type="submit" class="btn btn-sm btn-primary">Asistió</button>
+                      </form>
+                    {% endif %}
+
+                    <a href="{% url 'turnos:editar_turno' turno.idTurno %}?next={{ pagina_actual|urlencode }}" class="btn btn-sm btn-secondary">Editar</a>
+
+                    <details class="menu-acciones">
+                      <summary class="btn btn-sm btn-secondary" aria-label="Más opciones del turno de {{ turno.paciente }} del {{ fecha_texto }} a las {{ hora_texto }} hs">Más opciones</summary>
+                      <div class="menu-acciones__lista">
+                        {% if turno.estado != 'pendiente' %}
+                          <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                            {% csrf_token %}
+                            <input type="hidden" name="estado" value="pendiente">
+                            <input type="hidden" name="next" value="{{ pagina_actual }}">
+                            <button type="submit" class="btn btn-sm btn-secondary">Marcar sin confirmar</button>
+                          </form>
+                        {% endif %}
+                        {% if turno.estado != 'confirmado' and turno.estado != 'pendiente' %}
+                          <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                            {% csrf_token %}
+                            <input type="hidden" name="estado" value="confirmado">
+                            <input type="hidden" name="next" value="{{ pagina_actual }}">
+                            <button type="submit" class="btn btn-sm btn-secondary">Confirmar</button>
+                          </form>
+                        {% endif %}
+                        {% if turno.estado != 'realizado' and turno.estado != 'confirmado' %}
+                          <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                            {% csrf_token %}
+                            <input type="hidden" name="estado" value="realizado">
+                            <input type="hidden" name="next" value="{{ pagina_actual }}">
+                            <button type="submit" class="btn btn-sm btn-secondary">Marcar asistió</button>
+                          </form>
+                        {% endif %}
+                        {% if turno.estado != 'ausente' %}
+                          <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                            {% csrf_token %}
+                            <input type="hidden" name="estado" value="ausente">
+                            <input type="hidden" name="next" value="{{ pagina_actual }}">
+                            <button type="submit" class="btn btn-sm btn-secondary" data-confirm="¿Marcar que {{ turno.paciente }} no vino al turno del {{ fecha_texto }} a las {{ hora_texto }} hs?">Marcar que no vino</button>
+                          </form>
+                        {% endif %}
+                        {% if turno.estado != 'cancelado' %}
+                          <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+                            {% csrf_token %}
+                            <input type="hidden" name="estado" value="cancelado">
+                            <input type="hidden" name="next" value="{{ pagina_actual }}">
+                            <button type="submit" class="btn btn-sm btn-secondary" data-confirm="¿Cancelar el turno de {{ turno.paciente }} del {{ fecha_texto }} a las {{ hora_texto }} hs?">Cancelar turno</button>
+                          </form>
+                        {% endif %}
+                        <hr class="menu-acciones__separador">
+                        <form method="post" action="{% url 'turnos:eliminar_turno' turno.idTurno %}" class="inline-form">
+                          {% csrf_token %}
+                          <input type="hidden" name="next" value="{{ pagina_actual }}">
+                          <button type="submit" class="btn btn-sm btn-danger" data-confirm="¿Borrar definitivamente el turno de {{ turno.paciente }} del {{ fecha_texto }} a las {{ hora_texto }} hs? Esta acción no se puede deshacer. Si el paciente no viene, usá Cancelar turno.">Borrar turno</button>
+                        </form>
+                      </div>
+                    </details>
+                  </div>
+                </td>
+              </tr>
+              {% endwith %}
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>No hay turnos para mostrar.</strong>
+        <p>
+          {% if estado_filtro or fecha_filtro or busqueda %}
+            Probá con "Limpiar filtros" o agendá un turno nuevo con el botón Agendar turno.
+          {% else %}
+            Usá el botón Agendar turno, arriba, para registrar el primer turno de tu agenda.
+          {% endif %}
+        </p>
+      </div>
+    {% endif %}
+
+    {% if not show_create_form %}
+      {% include "turnos/_panel_alta_turno.html" %}
+    {% endif %}
+  </section>
+  {% endwith %}
+{% endblock %}

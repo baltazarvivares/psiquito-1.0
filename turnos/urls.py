@@ -1,58 +1,129 @@
-from django.urls import path, reverse_lazy
-from . import views
-from django.contrib.auth.views import (
-    LoginView,
-    LogoutView,
-    PasswordResetCompleteView,
-    PasswordResetConfirmView,
-    PasswordResetDoneView,
-    PasswordResetView,
-)
+"""URL routes for appointment scheduling."""
 
-app_name = 'turnos'
+from django.urls import path
+from . import views
+
+app_name = "turnos"
 
 urlpatterns = [
-    path(
-        "",
-        LoginView.as_view(
-            template_name="turnos/login.html",
-            redirect_authenticated_user=True,
-        ),
-        name="login",
-    ),
     path("mi-agenda/", views.agenda, name="agenda"),
-    path("register/", views.Register, name="register"),
-    path("logout/", LogoutView.as_view(next_page="turnos:login"), name="logout"),
+    path("mi-perfil/", views.perfil, name="perfil"),
+    # El paciente cancela o cambia de horario un turno propio ("Mis turnos").
     path(
-        "recuperar-contrasena/",
-        PasswordResetView.as_view(
-            template_name="turnos/password_reset_form.html",
-            email_template_name="turnos/password_reset_email.txt",
-            subject_template_name="turnos/password_reset_subject.txt",
-            success_url=reverse_lazy("turnos:password_reset_done"),
-        ),
-        name="password_reset",
+        "mi-agenda/turno/<int:id_turno>/cancelar/",
+        views.cancelar_turno_paciente_vista,
+        name="cancelar_turno_paciente",
     ),
     path(
-        "recuperar-contrasena/enviado/",
-        PasswordResetDoneView.as_view(
-            template_name="turnos/password_reset_done.html",
-        ),
-        name="password_reset_done",
+        "mi-agenda/turno/<int:id_turno>/cambiar-horario/",
+        views.reprogramar_turno_paciente_vista,
+        name="reprogramar_turno_paciente",
+    ),
+    path("mi-perfil/completar/", views.completar_perfil, name="completar_perfil"),
+    # Agenda pública de cada profesional (no existe un listado general).
+    path("agenda/<slug:slug>/", views.agenda_publica, name="agenda_publica"),
+    path("agenda/<slug:slug>/datos/", views.reserva_datos, name="reserva_datos"),
+    path(
+        "agenda/<slug:slug>/confirmar/",
+        views.reserva_confirmar,
+        name="reserva_confirmar",
+    ),
+    # Link firmado para confirmar una reserva hecha con el mail de un
+    # paciente existente (sin login, vence a los 30 minutos).
+    path(
+        "reserva/<int:id_turno>/verificar/<str:token>/",
+        views.verificar_reserva,
+        name="verificar_reserva",
+    ),
+    # Links firmados de los mails de reconfirmación (sin login).
+    path(
+        "turno/<int:id_turno>/respuesta/<str:token>/",
+        views.responder_turno,
+        name="responder_turno",
+    ),
+    path("turnos/", views.agenda, name="turnos"),
+    path("turnos/nuevo/", views.crear_turno, name="crear_turno"),
+    path("turnos/calendario/", views.calendario, name="calendario"),
+    path(
+        "turnos/disponibilidad/",
+        views.disponibilidad_turnos,
+        name="disponibilidad_turnos",
+    ),
+    path("turnos/horarios/", views.horarios_atencion, name="horarios"),
+    path(
+        "turnos/horarios/<int:id_horario>/editar/",
+        views.editar_horario,
+        name="editar_horario",
     ),
     path(
-        "recuperar-contrasena/confirmar/<uidb64>/<token>/",
-        PasswordResetConfirmView.as_view(
-            template_name="turnos/password_reset_confirm.html",
-            success_url=reverse_lazy("turnos:password_reset_complete"),
-        ),
-        name="password_reset_confirm",
+        "turnos/horarios/<int:id_horario>/eliminar/",
+        views.eliminar_horario,
+        name="eliminar_horario",
+    ),
+    path("turnos/bloqueos/", views.bloqueos, name="bloqueos"),
+    path(
+        "turnos/bloqueos/<int:id_bloqueo>/editar/",
+        views.editar_bloqueo,
+        name="editar_bloqueo",
     ),
     path(
-        "recuperar-contrasena/completado/",
-        PasswordResetCompleteView.as_view(
-            template_name="turnos/password_reset_complete.html",
-        ),
-        name="password_reset_complete",
+        "turnos/bloqueos/<int:id_bloqueo>/eliminar/",
+        views.eliminar_bloqueo,
+        name="eliminar_bloqueo",
+    ),
+    path("turnos/pacientes/", views.pacientes, name="pacientes"),
+    path(
+        "turnos/pacientes/<int:id_paciente>/obra-social/",
+        views.asignar_obra_social_paciente_vista,
+        name="asignar_obra_social_paciente",
+    ),
+    path(
+        "turnos/obras-sociales/<int:id_obra_social>/renombrar/",
+        views.renombrar_obra_social_vista,
+        name="renombrar_obra_social",
+    ),
+    path(
+        "turnos/obras-sociales/<int:id_obra_social>/eliminar/",
+        views.eliminar_obra_social_vista,
+        name="eliminar_obra_social",
+    ),
+    # Ingresos y estadísticas de la propia agenda (solo psicólogos).
+    path("turnos/analisis/", views.analisis_vista, name="analisis"),
+    path(
+        "turnos/analisis/exportar.csv",
+        views.analisis_exportar,
+        name="analisis_exportar",
+    ),
+    path(
+        "turnos/link-agenda/",
+        views.actualizar_link_agenda,
+        name="actualizar_link_agenda",
+    ),
+    path(
+        "turnos/configuracion/",
+        views.actualizar_configuracion_turnos,
+        name="actualizar_configuracion_turnos",
+    ),
+    path("turnos/series/", views.series, name="series"),
+    path(
+        "turnos/series/<int:id_serie>/cancelar/",
+        views.cancelar_serie_completa,
+        name="cancelar_serie",
+    ),
+    path(
+        "turnos/<int:id_turno>/serie/cancelar/",
+        views.cancelar_turnos_serie,
+        name="cancelar_turnos_serie",
+    ),
+    path("turnos/<int:id_turno>/editar/", views.editar_turno, name="editar_turno"),
+    path(
+        "turnos/<int:id_turno>/estado/",
+        views.cambiar_estado_turno,
+        name="cambiar_estado_turno",
+    ),
+    path(
+        "turnos/<int:id_turno>/eliminar/",
+        views.eliminar_turno,
+        name="eliminar_turno",
     ),
 ]

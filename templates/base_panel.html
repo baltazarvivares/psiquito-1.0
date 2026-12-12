@@ -1,0 +1,67 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}Psiquito{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'css/turnos.css' %}">
+</head>
+<body>
+  <a href="#contenido" class="skip-link">Saltar al contenido</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <div class="brand-group">
+        <a href="{% url 'turnos:agenda' %}" class="brand">Psiquito</a>
+        {% block role_badge %}{% endblock %}
+      </div>
+
+      <div class="user-actions">
+        <span class="user-name">
+          {% block user_info %}{{ request.user }}{% endblock %}
+        </span>
+        {% if request.user.is_authenticated %}
+          <form method="post" action="{% url 'usuarios:logout' %}" class="inline-form">
+            {% csrf_token %}
+            <button type="submit" class="btn btn-secondary">Cerrar sesión</button>
+          </form>
+        {% else %}
+          <a href="{% url 'usuarios:login' %}" class="btn btn-secondary">Ingresar</a>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  <main class="container" id="contenido" tabindex="-1">
+    {% if messages %}
+      {# Errores: role="alert" (se anuncian ya). El resto: región polite. #}
+      {% for message in messages %}
+        {% if 'error' in message.tags %}
+          <div class="messages">
+            <div class="alert alert--error" role="alert">
+              <span class="alert__icono" aria-hidden="true">⚠</span>
+              <span>{{ message }}</span>
+            </div>
+          </div>
+        {% endif %}
+      {% endfor %}
+      <div class="messages" aria-live="polite">
+        {% for message in messages %}
+          {% if 'error' not in message.tags %}
+            <div class="alert {% if 'success' in message.tags %}alert--success{% else %}alert--info{% endif %}">
+              <span class="alert__icono" aria-hidden="true">{% if 'success' in message.tags %}✓{% else %}ℹ{% endif %}</span>
+              <span>{{ message }}</span>
+            </div>
+          {% endif %}
+        {% endfor %}
+      </div>
+    {% endif %}
+
+    {% block content %}{% endblock %}
+  </main>
+
+  <script src="{% static 'js/turnos.js' %}" defer></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

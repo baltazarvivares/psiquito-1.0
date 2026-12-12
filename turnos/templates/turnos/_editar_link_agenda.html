@@ -1,0 +1,33 @@
+{# Form to change the public-agenda slug. Needs: slug_form, slug_action #}
+{# (URL to post to). Optional: slug_accion (hidden "accion" value), #}
+{# slug_sugerido (the value is a suggestion not saved yet), #}
+{# url_sugerir (shows the "Sugerir link con mi nombre" button). #}
+<details class="link-agenda__editar"{% if slug_form.errors or slug_sugerido %} open{% endif %}>
+  <summary>Cambiar el link</summary>
+  <form method="post" action="{{ slug_action }}">
+    {% csrf_token %}
+    {% if slug_accion %}<input type="hidden" name="accion" value="{{ slug_accion }}">{% endif %}
+    {% if slug_sugerido %}
+      <div class="alert alert--info"><span class="alert__icono" aria-hidden="true">ℹ</span><span>Te sugerimos este link a partir de tu nombre. Todavía no se guardó: revisalo y tocá "Guardar link".</span></div>
+    {% endif %}
+    <div class="form-grid">
+      <div class="field">
+        <label for="{{ slug_form.slug.id_for_label }}">{{ slug_form.slug.label }}</label>
+        {{ slug_form.slug }}
+        {% if slug_form.slug.help_text %}
+          <div class="secondary-cell field-help" id="{{ slug_form.slug.auto_id }}-ayuda" data-para="{{ slug_form.slug.auto_id }}">{{ slug_form.slug.help_text }}</div>
+        {% endif %}
+        {% if slug_form.slug.errors %}
+          <div class="field-error" id="{{ slug_form.slug.auto_id }}-error" data-para="{{ slug_form.slug.auto_id }}">{{ slug_form.slug.errors|striptags }}</div>
+        {% endif %}
+      </div>
+    </div>
+    <p class="secondary-cell"><span aria-hidden="true">⚠</span> Ojo: si lo cambiás, el link anterior deja de funcionar. Cambiar tu nombre no cambia el link.</p>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-secondary">Guardar link</button>
+      {% if url_sugerir %}
+        <a href="{{ url_sugerir }}" class="btn btn-secondary">Sugerir link con mi nombre</a>
+      {% endif %}
+    </div>
+  </form>
+</details>

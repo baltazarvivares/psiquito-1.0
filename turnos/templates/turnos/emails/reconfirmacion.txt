@@ -1,0 +1,22 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+Mañana tenés turno:
+
+Profesional: {{ psicologo }}
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs
+Modalidad: {{ turno.get_modalidad_display }}
+
+¿Vas a asistir? Respondé con uno de estos links:
+
+Confirmo asistencia:
+{{ url_confirmar }}
+
+No puedo ir (cancela el turno):
+{{ url_cancelar }}
+
+Gestionar mi turno (ingresando a "Mis turnos"):
+{{ url_mis_turnos }}
+
+Psiquito
+{% endautoescape %}

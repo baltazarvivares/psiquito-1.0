@@ -1,0 +1,25 @@
+{% load formato %}{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+Tu turno quedó reservado:
+
+Profesional: {{ psicologo }}
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs ({{ turno.duracion_minutos }} minutos)
+Modalidad: {{ turno.get_modalidad_display }}
+Precio: {{ turno.precio|pesos }}
+
+El día anterior te vamos a enviar un mail para que confirmes tu asistencia.
+
+Creamos tu cuenta en Psiquito con este email ({{ paciente.email }}). Para ver y gestionar tus turnos en "Mis turnos", creá tu contraseña:
+{{ url_definir_contrasena }}
+
+Si el link ya no funciona, pedí uno nuevo desde "Olvidé mi contraseña":
+{{ url_recuperar }}
+
+Gestionar mi turno (cancelarlo o cambiar el horario), una vez creada tu contraseña:
+{{ url_mis_turnos }}
+
+Si no reservaste este turno, ignorá este mail o avisale al profesional.
+
+Psiquito
+{% endautoescape %}

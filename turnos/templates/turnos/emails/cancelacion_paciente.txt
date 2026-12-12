@@ -1,0 +1,15 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+Cancelaste tu turno con {{ psicologo }}. Ya le avisamos y el horario quedó libre.
+
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs
+Modalidad: {{ turno.get_modalidad_display }}
+{% if turno.serie %}
+Era una sesión de una serie: solo se canceló esta sesión, las demás siguen agendadas.
+{% endif %}
+Podés ver y gestionar tus turnos en:
+{{ url_mis_turnos }}
+
+Psiquito
+{% endautoescape %}
