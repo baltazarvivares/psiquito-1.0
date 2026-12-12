@@ -9,10 +9,18 @@ psicólogo o el turno tiene que bloquearlos ANTES de llamarla.
 """
 
 import logging
+from datetime import timedelta
+from urllib.parse import urlsplit
 
+from django.conf import settings
+from django.core import signing
 from django.db import transaction
+from django.urls import reverse
 from django.utils import timezone
 
+from turnos.models import Psicologo, Turno
+
+from . import mp
 from .models import EventoPago, Pago
 
 logger = logging.getLogger("pagos")
@@ -161,3 +169,300 @@ def cambiar_estado_pago(pago, nuevo_estado, origen, actor=None, detalle="", **ca
             )
         )
     return evento
+
+
+# --- Checkout Pro: preferencia, inicio del pago y link a la pantalla de pago ---
+
+# Títulos genéricos del ítem: lo que ve quien paga y lo que queda en Mercado
+# Pago. NUNCA el nombre del paciente, del profesional, la modalidad ni nada
+# clínico.
+TITULO_SENA = "Seña de turno"
+TITULO_TOTAL = "Pago de turno"
+# Efectivo (Rapipago, Pago Fácil) y cajeros: se acreditan días después, mucho
+# más tarde de lo que dura la retención del horario.
+TIPOS_PAGO_EXCLUIDOS = ("ticket", "atm")
+# Un solo pago: es una seña o el valor de una sesión, montos chicos; las
+# cuotas suman costo financiero para el paciente y complican las devoluciones
+# parciales. Con 1 cuota máxima MP no ofrece financiación.
+CUOTAS_MAXIMAS = 1
+# Margen hacia atrás de ``expiration_date_from`` (que sale de cuándo se creó el
+# pago): si el reloj del servidor adelanta un poco respecto del de MP, el link
+# no queda "todavía no vigente".
+MARGEN_INICIO_PREFERENCIA = timedelta(minutes=1)
+
+DETALLE_PREFERENCIA_CREADA = "preferencia creada"
+
+# Estados del pago desde los que se puede ir a pagar: el primer intento o un
+# reintento después de un rechazo (MP deja reintentar en la misma preferencia).
+ESTADOS_PAGO_INICIABLES = (Pago.ESTADO_PENDIENTE, Pago.ESTADO_RECHAZADO)
+
+MENSAJE_PAGO_APROBADO = "Este pago ya está acreditado."
+MENSAJE_PAGO_EN_PROCESO = (
+    "Mercado Pago está procesando tu pago. Cuando se acredite, el turno queda "
+    "reservado y te avisamos por mail."
+)
+MENSAJE_RESERVA_NO_PENDIENTE = "Esta reserva ya no está pendiente de pago."
+MENSAJE_RESERVA_VENCIDA = (
+    "La reserva venció y el horario se liberó. Si querés el turno, elegí un "
+    "horario nuevo en la agenda del profesional."
+)
+MENSAJE_PAGO_NO_DISPONIBLE = "Este pago ya no se puede completar."
+
+# Hosts a los que se puede redirigir a pagar (y sus subdominios).
+DOMINIOS_MERCADO_PAGO = ("mercadopago.com.ar", "mercadopago.com", "mercadolibre.com")
+
+
+class PagoNoIniciable(Exception):
+    """The payment cannot be started now; ``str(exc)`` is for the user."""
+
+
+def pago_del_turno(turno):
+    """The appointment's most recent payment, or ``None``."""
+    return turno.pagos.order_by("-creado_en", "-pk").first()
+
+
+def es_sena(pago, turno=None):
+    """Whether ``pago`` is a deposit (less than the appointment's price).
+
+    Derived from the amounts: a payment of the full price (mode "total",
+    or a deposit capped at the price) is a full payment. With a price of 0
+    (not set), any amount is a deposit.
+    """
+    turno = turno or pago.turno
+    return not (turno.precio and turno.precio > 0 and pago.monto >= turno.precio)
+
+
+def _fecha_mp(momento):
+    """ISO 8601 with milliseconds and offset, in local time.
+
+    The format Mercado Pago documents for ``expiration_date_*`` (e.g.
+    ``2026-12-12T10:00:00.000-03:00``).
+    """
+    return timezone.localtime(momento).isoformat(timespec="milliseconds")
+
+
+def _site_url_es_https():
+    return settings.SITE_URL.startswith("https://")
+
+
+def _url_absoluta(nombre, *args):
+    return settings.SITE_URL + reverse(nombre, args=args)
+
+
+def datos_preferencia(pago, turno=None):
+    """Body of the Checkout Pro preference of ``pago`` (no personal data).
+
+    One generic item ("Seña de turno" / "Pago de turno"), the appointment's
+    ``uuid`` as ``external_reference``, back URLs to ``pagos:retorno``, an
+    expiration equal to the hold's end, no payer and no clinical data.
+
+    Deterministic for a given payment (nothing depends on the current time):
+    retries reuse the idempotency key ``pref-<pago.pk>``, and Mercado Pago
+    expects the same body for the same key.
+    """
+    turno = turno or pago.turno
+    datos = {
+        "items": [
+            {
+                "id": "turno",
+                "title": TITULO_SENA if es_sena(pago, turno) else TITULO_TOTAL,
+                "quantity": 1,
+                "unit_price": mp.a_float_centavos(pago.monto),
+                "currency_id": pago.moneda,
+            }
+        ],
+        # El webhook (P4) encuentra el turno por acá; es el uuid, nunca el id
+        # correlativo.
+        "external_reference": str(turno.uuid),
+        "back_urls": {
+            "success": _url_absoluta("pagos:retorno", "exito"),
+            "failure": _url_absoluta("pagos:retorno", "fallo"),
+            "pending": _url_absoluta("pagos:retorno", "pendiente"),
+        },
+        # El link de pago vence con la retención del horario.
+        "expires": True,
+        "expiration_date_from": _fecha_mp(pago.creado_en - MARGEN_INICIO_PREFERENCIA),
+        "expiration_date_to": _fecha_mp(turno.retenido_hasta),
+        # Modo binario: el pago queda aprobado o rechazado al instante, sin
+        # quedar "pendiente" (p. ej. en revisión manual). Encaja con una
+        # retención corta: no hay que sostener el horario esperando.
+        "binary_mode": True,
+        "payment_methods": {
+            "excluded_payment_types": [{"id": tipo} for tipo in TIPOS_PAGO_EXCLUIDOS],
+            "installments": CUOTAS_MAXIMAS,
+        },
+        "statement_descriptor": settings.MP_STATEMENT_DESCRIPTOR,
+        # Sin payer: Checkout Pro no lo necesita (MP le pide los datos a quien
+        # paga). Metadata sin nada clínico: solo el id interno del pago.
+        "metadata": {"pago_id": pago.pk},
+    }
+    if _site_url_es_https():
+        # MP rechaza la preferencia si hay auto_return con back_urls http.
+        datos["auto_return"] = "approved"
+        # MP solo notifica a URLs https. "source_news=webhooks": que mande
+        # solo notificaciones de tipo webhook (no las IPN viejas).
+        datos["notification_url"] = (
+            _url_absoluta("pagos:webhook") + "?source_news=webhooks"
+        )
+    else:
+        # En local se usa un túnel https como SITE_URL para recibir los avisos.
+        logger.warning(
+            "SITE_URL no es https: la preferencia del pago %s va sin "
+            "notification_url ni auto_return.",
+            pago.pk,
+        )
+    return datos
+
+
+def motivo_no_pagable(turno, pago, ahora=None):
+    """Message for the user if ``pago`` cannot be started now, else ``None``.
+
+    Payable: the appointment is "pendiente_pago" with its hold current, and
+    the payment is "pendiente" or "rechazado" (a retry).
+    """
+    ahora = ahora or timezone.now()
+    if pago.estado == Pago.ESTADO_APROBADO:
+        return MENSAJE_PAGO_APROBADO
+    if pago.estado == Pago.ESTADO_EN_PROCESO:
+        return MENSAJE_PAGO_EN_PROCESO
+    if turno.estado != Turno.ESTADO_PENDIENTE_PAGO:
+        if turno.retencion_liberada:
+            return MENSAJE_RESERVA_VENCIDA
+        return MENSAJE_RESERVA_NO_PENDIENTE
+    if turno.retenido_hasta is None or turno.retenido_hasta <= ahora:
+        return MENSAJE_RESERVA_VENCIDA
+    if pago.estado not in ESTADOS_PAGO_INICIABLES:
+        return MENSAJE_PAGO_NO_DISPONIBLE
+    return None
+
+
+def _bloquear_pago(pago):
+    """Lock psychologist -> appointment -> payment (the mandatory order).
+
+    Must run inside a transaction; returns the fresh ``(turno, pago)``.
+    """
+    Psicologo.objects.select_for_update().filter(pk=pago.psicologo_id).first()
+    turno = Turno.objects.select_for_update().get(pk=pago.turno_id)
+    pago = Pago.objects.select_for_update().get(pk=pago.pk)
+    return turno, pago
+
+
+def _preferencia_reutilizable(pago):
+    return bool(pago.mp_preference_id and pago.mp_init_point)
+
+
+def iniciar_pago(pago, ahora=None):
+    """Return the Checkout Pro link of ``pago``, creating the preference once.
+
+    Raises ``PagoNoIniciable`` (message for the user) when the appointment
+    or the payment is not payable (``motivo_no_pagable``), and lets
+    ``mp.ErrorMP`` through when Mercado Pago fails (nothing is saved then:
+    the status never changes here).
+
+    Three steps, so Mercado Pago is never called while holding row locks:
+
+    1. Under the locks (psychologist -> appointment -> payment): validate.
+       If the payment already has a preference and link (the hold is still
+       current, so the preference has not expired), reuse it.
+    2. Without locks: create the preference (idempotency key
+       ``pref-<pago.pk>``; the body is deterministic for the payment, so a
+       retry sends the same key with the same body).
+    3. Under the locks again: re-validate and save id and link, with an
+       audit event (origin "sistema", same status).
+
+    Accepted race: two requests may both pass step 1 and create two
+    preferences for the same payment. It is harmless: the webhook validates
+    the payment by ``external_reference`` (the appointment's uuid), not by
+    preference, and the idempotency key makes MP return the same preference
+    for the second call anyway. Only the first one to reach step 3 is saved.
+    """
+    with transaction.atomic():
+        turno, pago_bloqueado = _bloquear_pago(pago)
+        motivo = motivo_no_pagable(turno, pago_bloqueado, ahora)
+        if motivo:
+            raise PagoNoIniciable(motivo)
+        if _preferencia_reutilizable(pago_bloqueado):
+            return pago_bloqueado.mp_init_point
+        datos = datos_preferencia(pago_bloqueado, turno)
+
+    preference_id, init_point = mp.crear_preferencia(datos, f"pref-{pago.pk}")
+
+    with transaction.atomic():
+        turno, pago_bloqueado = _bloquear_pago(pago)
+        # La retención pudo vencer (o el pago cambiar) mientras esperábamos a
+        # MP: la preferencia nueva queda huérfana y vence sola.
+        motivo = motivo_no_pagable(turno, pago_bloqueado)
+        if motivo:
+            raise PagoNoIniciable(motivo)
+        if _preferencia_reutilizable(pago_bloqueado):
+            # Otro request guardó la suya primero: usamos esa.
+            return pago_bloqueado.mp_init_point
+        cambiar_estado_pago(
+            pago_bloqueado,
+            pago_bloqueado.estado,
+            EventoPago.ORIGEN_SISTEMA,
+            detalle=DETALLE_PREFERENCIA_CREADA,
+            mp_preference_id=preference_id,
+            mp_init_point=init_point,
+        )
+    return init_point
+
+
+def init_point_confiable(url):
+    """Whether ``url`` is an https link to Mercado Pago (safe to redirect to).
+
+    Guards against an open redirect if a response ever came back odd.
+    """
+    try:
+        partes = urlsplit(url or "")
+        host = (partes.hostname or "").lower()
+    except ValueError:
+        return False
+    if partes.scheme != "https" or not host:
+        return False
+    return any(host == dominio or host.endswith("." + dominio) for dominio in DOMINIOS_MERCADO_PAGO)
+
+
+# Link firmado a la pantalla de pago, para quien reservó sin cuenta (o sin
+# sesión iniciada): firma el id y el uuid del turno. El token solo da acceso a
+# la pantalla; si se puede pagar o no lo decide ``motivo_no_pagable`` con el
+# estado real del turno y del pago (así, con la retención vencida se ve el
+# mensaje de reserva vencida, y con un pago en proceso, ese aviso).
+SALT_PAGAR = "pagos.pagar"
+# Tope de seguridad de la antigüedad del link (que circula por mail y queda en
+# el historial del navegador). Holgado: pasada la retención el link igual
+# sirve para ver en qué quedó el pago.
+MAX_EDAD_TOKEN_PAGAR = timedelta(days=3)
+
+
+def generar_token_pago(turno):
+    """Signed token for the payment page of ``turno`` (timestamped)."""
+    return signing.dumps(
+        {"t": turno.pk, "u": str(turno.uuid)},
+        salt=SALT_PAGAR,
+        compress=True,
+    )
+
+
+def token_pago_valido(token, turno):
+    """Whether ``token`` is an authentic payment link of ``turno``.
+
+    Checks only the signature, the age (``MAX_EDAD_TOKEN_PAGAR``) and that it
+    belongs to this appointment; not whether the payment can be made.
+    """
+    try:
+        datos = signing.loads(
+            token, salt=SALT_PAGAR, max_age=MAX_EDAD_TOKEN_PAGAR.total_seconds()
+        )
+    except signing.BadSignature:  # Incluye SignatureExpired.
+        return False
+    if not isinstance(datos, dict):
+        return False
+    return datos.get("t") == turno.pk and datos.get("u") == str(turno.uuid)
+
+
+def url_pagar(turno, con_token=False):
+    """Relative URL of the payment page; ``con_token`` for visitors without login."""
+    if con_token and turno.retenido_hasta is not None:
+        return reverse("pagos:pagar_con_token", args=[turno.uuid, generar_token_pago(turno)])
+    return reverse("pagos:pagar", args=[turno.uuid])

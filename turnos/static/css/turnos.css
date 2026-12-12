@@ -3140,3 +3140,36 @@ form fieldset.field legend {
     width: 100%;
   }
 }
+
+/* ---------- Pantalla de pago (pagos:pagar) ---------- */
+
+.politica-cancelacion {
+  background: var(--superficie-suave);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-sm);
+  padding: var(--esp-3) var(--esp-4);
+  margin: var(--esp-4) 0;
+}
+
+.politica-cancelacion h3 {
+  margin: 0 0 var(--esp-2);
+  font-size: var(--texto-base);
+}
+
+.politica-cancelacion__texto p {
+  margin: 0 0 var(--esp-2);
+}
+
+/* Toda la etiqueta es zona de toque (44px) y el foco se ve en la casilla. */
+.aceptar-politica {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aceptar-politica input[type="checkbox"] {
+  flex: none;
+}

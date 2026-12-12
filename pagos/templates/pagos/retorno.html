@@ -1,0 +1,29 @@
+{% extends "base_panel.html" %}
+
+{% block title %}{% if estado == "exito" %}Volviste de Mercado Pago{% elif estado == "fallo" %}El pago no se completó{% else %}Pago pendiente{% endif %} · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Pago de la reserva</span>
+{% endblock %}
+
+{% block user_info %}{% if request.user.is_authenticated %}{{ request.user }}{% endif %}{% endblock %}
+
+{% block content %}
+  <section class="card highlight-card" aria-labelledby="titulo-retorno">
+    <div class="empty-state">
+      <h1 id="titulo-retorno">
+        {% if estado == "exito" %}Volviste de Mercado Pago{% elif estado == "fallo" %}<span aria-hidden="true">⚠</span> El pago no se completó{% else %}Pago pendiente{% endif %}
+      </h1>
+      {# Sin "éxito" verde: la URL de regreso se puede falsificar y el pago todavía no está verificado. #}
+      <div class="alert {% if estado == 'fallo' %}alert--error{% else %}alert--info{% endif %}" role="status">
+        <span class="alert__icono" aria-hidden="true">{% if estado == "fallo" %}⚠{% else %}ℹ{% endif %}</span>
+        <span>{{ mensaje }}</span>
+      </div>
+      {% if logueado %}
+        <p><a href="{% url 'turnos:agenda' %}" class="btn btn-primary">Ir a Mis turnos</a></p>
+      {% elif estado == "fallo" %}
+        <p class="secondary-cell">Para reintentar, volvé a abrir el link de pago o entrá a tu cuenta y buscá la reserva en "Mis turnos".</p>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

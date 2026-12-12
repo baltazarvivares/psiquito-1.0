@@ -496,3 +496,669 @@ class LoggingConFiltroTests(SimpleTestCase):
                         handler,
                     )
         self.assertFalse(logging.getLogger("django").propagate)
+
+
+# --- P3: cliente de Mercado Pago, preferencia, pantalla de pago y retorno ---
+
+import json  # noqa: E402
+import re  # noqa: E402
+from datetime import datetime, timedelta, timezone as dt_timezone  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import requests  # noqa: E402
+from django.urls import reverse  # noqa: E402
+from django.utils import timezone  # noqa: E402
+from mercadopago.errors import MercadoPagoError, MPServerError  # noqa: E402
+
+from . import mp  # noqa: E402
+from .services import (  # noqa: E402
+    DETALLE_PREFERENCIA_CREADA,
+    MAX_EDAD_TOKEN_PAGAR,
+    MENSAJE_PAGO_EN_PROCESO,
+    MENSAJE_RESERVA_VENCIDA,
+    TITULO_SENA,
+    TITULO_TOTAL,
+    PagoNoIniciable,
+    datos_preferencia,
+    generar_token_pago,
+    iniciar_pago,
+    init_point_confiable,
+    token_pago_valido,
+    url_pagar,
+)
+
+# Un token falso que se nota: si aparece en un mensaje o un log, el test falla.
+TOKEN_QUE_SE_NOTA = "TOKEN-SECRETISIMO-NO-DEBE-VERSE-0123456789"
+INIT_POINT = "https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=123-abc"
+# La función real, guardada antes de que los tests la parcheen.
+CREAR_PREFERENCIA_REAL = mp.crear_preferencia
+RE_FECHA_MP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$")
+
+
+def _respuesta(status, cuerpo):
+    return {"status": status, "response": cuerpo}
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA)
+class ClienteMPTests(SimpleTestCase):
+    """``pagos.mp`` with the SDK mocked (never a real call)."""
+
+    def setUp(self):
+        parche = mock.patch("pagos.mp._sdk")
+        self.sdk = parche.start()()
+        self.addCleanup(parche.stop)
+
+    def _assert_sin_token(self, exc, logs=()):
+        self.assertNotIn(TOKEN_QUE_SE_NOTA, str(exc))
+        self.assertNotIn(TOKEN_QUE_SE_NOTA, repr(exc))
+        self.assertIsNone(exc.__cause__)
+        for linea in logs:
+            self.assertNotIn(TOKEN_QUE_SE_NOTA, linea)
+
+    def test_crear_preferencia_devuelve_id_e_init_point_con_idempotencia(self):
+        self.sdk.preference.return_value.create.return_value = _respuesta(201, {
+            "id": "123-abc",
+            "init_point": INIT_POINT,
+            "sandbox_init_point": "https://sandbox.mercadopago.com.ar/checkout/v1/redirect?pref_id=123-abc",
+        })
+        self.assertEqual(
+            mp.crear_preferencia({"items": []}, "pref-7"), ("123-abc", INIT_POINT)
+        )
+        datos, opciones = self.sdk.preference.return_value.create.call_args.args
+        self.assertEqual(datos, {"items": []})
+        self.assertEqual(opciones.custom_headers, {"x-idempotency-key": "pref-7"})
+        self.assertEqual(opciones.connection_timeout, mp.TIMEOUT_SEGUNDOS)
+
+    def test_crear_preferencia_sin_init_point_es_error(self):
+        self.sdk.preference.return_value.create.return_value = _respuesta(201, {"id": "1"})
+        with self.assertRaises(mp.ErrorMPTransitorio):
+            mp.crear_preferencia({}, "pref-1")
+
+    def test_clasificacion_por_status(self):
+        casos = {
+            400: mp.ErrorMPPermanente, 401: mp.ErrorMPPermanente,
+            403: mp.ErrorMPPermanente, 404: mp.ErrorMPPermanente,
+            429: mp.ErrorMPTransitorio, 500: mp.ErrorMPTransitorio,
+            503: mp.ErrorMPTransitorio,
+        }
+        for status, clase in casos.items():
+            with self.subTest(status=status):
+                self.sdk.preference.return_value.create.return_value = _respuesta(
+                    status, {"message": f"fallo con Bearer {TOKEN_QUE_SE_NOTA}", "status": status}
+                )
+                with self.assertLogs("pagos", "WARNING") as logs:
+                    with self.assertRaises(clase) as ctx:
+                        mp.crear_preferencia({}, "pref-1")
+                self.assertEqual(ctx.exception.status, status)
+                self.assertIn(str(status), str(ctx.exception))
+                self._assert_sin_token(ctx.exception, logs.output)
+
+    def test_errores_de_red_y_del_sdk(self):
+        casos = (
+            (requests.Timeout(f"timeout Authorization: Bearer {TOKEN_QUE_SE_NOTA}"), mp.ErrorMPTransitorio),
+            (requests.ConnectionError(f"sin red {TOKEN_QUE_SE_NOTA}"), mp.ErrorMPTransitorio),
+            (MPServerError(502, {"message": TOKEN_QUE_SE_NOTA}), mp.ErrorMPTransitorio),
+            (MercadoPagoError(400, {"message": TOKEN_QUE_SE_NOTA}), mp.ErrorMPPermanente),
+            (ValueError(f"raro {TOKEN_QUE_SE_NOTA}"), mp.ErrorMPTransitorio),
+        )
+        for error, clase in casos:
+            with self.subTest(error=type(error).__name__):
+                self.sdk.payment.return_value.get.side_effect = error
+                with self.assertLogs("pagos", "WARNING") as logs:
+                    with self.assertRaises(clase) as ctx:
+                        mp.obtener_pago("99")
+                self._assert_sin_token(ctx.exception, logs.output)
+
+    def test_mensaje_de_mp_truncado(self):
+        self.sdk.payment.return_value.get.return_value = _respuesta(400, {"error": "x" * 500})
+        with self.assertLogs("pagos", "WARNING"):
+            with self.assertRaises(mp.ErrorMPPermanente) as ctx:
+                mp.obtener_pago("99")
+        self.assertLess(len(str(ctx.exception)), 200)
+
+    def test_obtener_pago_devuelve_solo_los_campos_reducidos(self):
+        self.sdk.payment.return_value.get.return_value = _respuesta(200, {
+            "id": 99, "status": "approved", "status_detail": "accredited",
+            "transaction_amount": 5000, "currency_id": "ARS",
+            "external_reference": "uuid", "date_last_updated": "2026-12-12T10:00:00.000-03:00",
+            "date_approved": "2026-12-12T10:00:00.000-03:00",
+            "transaction_amount_refunded": 0,
+            "payer": {"email": "alguien@example.com"}, "card": {"last_four_digits": "1234"},
+        })
+        datos = mp.obtener_pago("99")
+        self.assertEqual(set(datos), set(mp.CAMPOS_PAGO))
+        self.assertEqual(datos["status"], "approved")
+        self.assertNotIn("alguien@example.com", json.dumps(datos))
+
+    def test_obtener_pago_404_es_permanente(self):
+        self.sdk.payment.return_value.get.return_value = _respuesta(404, {"message": "not found"})
+        with self.assertLogs("pagos", "WARNING"):
+            with self.assertRaises(mp.ErrorMPPermanente):
+                mp.obtener_pago("99")
+
+    def test_reembolso_total_y_parcial(self):
+        crear = self.sdk.refund.return_value.create
+        crear.return_value = _respuesta(201, {"id": 5, "amount": 5000, "status": "approved", "source": {}})
+        self.assertEqual(
+            mp.reembolsar("99", clave_idempotencia="dev-1"),
+            {"id": 5, "amount": 5000, "status": "approved"},
+        )
+        payment_id, datos, opciones = crear.call_args.args
+        self.assertEqual((payment_id, datos), ("99", None))
+        self.assertEqual(opciones.custom_headers, {"x-idempotency-key": "dev-1"})
+
+        mp.reembolsar("99", Decimal("1234.565"), clave_idempotencia="dev-2")
+        self.assertEqual(crear.call_args.args[1], {"amount": 1234.57})
+
+    @override_settings(MP_HABILITADO=False)
+    def test_deshabilitado_no_llama_al_sdk(self):
+        for llamada in (
+            lambda: mp.crear_preferencia({}, "pref-1"),
+            lambda: mp.obtener_pago("1"),
+            lambda: mp.reembolsar("1", clave_idempotencia="x"),
+        ):
+            with self.assertRaises(mp.ErrorMPPermanente) as ctx:
+                llamada()
+            self.assertEqual(str(ctx.exception), "Cobros deshabilitados")
+        self.assertFalse(self.sdk.mock_calls)
+
+
+class _PagoPendienteMixin(_ActoresMixin):
+    """A "pendiente_pago" appointment with its "pendiente" 5000 deposit."""
+
+    def _crear_reserva_pendiente(self, minutos=20, **extra_pago):
+        self._crear_actores()
+        self.turno = self._crear_turno(
+            estado=Turno.ESTADO_PENDIENTE_PAGO,
+            retenido_hasta=timezone.now() + timedelta(minutes=minutos),
+        )
+        datos = {"monto": Decimal("5000.00"), **extra_pago}
+        self.pago = Pago.objects.create(turno=self.turno, psicologo=self.psicologo, **datos)
+
+
+@override_settings(SITE_URL="https://psiquito.example.com", MP_STATEMENT_DESCRIPTOR="PSIQUITO")
+class DatosPreferenciaTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+        # Nombres que se notan, para buscarlos en toda la preferencia.
+        self.paciente.first_name, self.paciente.last_name = "Zoilo", "Quintanilla"
+        self.paciente.save()
+        self.psicologo.first_name, self.psicologo.last_name = "Ximena", "Urquiza"
+        self.psicologo.save()
+        self.turno.refresh_from_db()
+
+    def test_referencia_titulo_y_sin_datos_personales(self):
+        datos = datos_preferencia(self.pago)
+        self.assertEqual(datos["external_reference"], str(self.turno.uuid))
+        self.assertEqual(datos["items"], [{
+            "id": "turno", "title": TITULO_SENA, "quantity": 1,
+            "unit_price": 5000.0, "currency_id": "ARS",
+        }])
+        self.assertIsInstance(datos["items"][0]["unit_price"], float)
+        self.assertNotIn("payer", datos)
+        texto = json.dumps(datos, ensure_ascii=False)
+        for dato in (
+            "Zoilo", "Quintanilla", "Ximena", "Urquiza", self.paciente.email,
+            self.psicologo.email, "irtual", self.paciente.telefono,
+        ):
+            self.assertNotIn(dato, texto)
+        self.assertEqual(datos["metadata"], {"pago_id": self.pago.pk})
+
+    def test_titulo_total_cuando_cubre_el_precio(self):
+        self.pago.monto = self.turno.precio
+        self.assertEqual(datos_preferencia(self.pago)["items"][0]["title"], TITULO_TOTAL)
+
+    def test_expiracion_igual_a_la_retencion_con_formato_de_mp(self):
+        self.turno.retenido_hasta = datetime(2026, 12, 12, 13, 0, tzinfo=dt_timezone.utc)
+        self.turno.save()
+        creado = datetime(2026, 12, 12, 12, 40, 30, 123456, tzinfo=dt_timezone.utc)
+        Pago.objects.filter(pk=self.pago.pk).update(creado_en=creado)
+        self.pago.refresh_from_db()
+        datos = datos_preferencia(self.pago)
+        self.assertTrue(datos["expires"])
+        self.assertEqual(datos["expiration_date_to"], "2026-12-12T10:00:00.000-03:00")
+        self.assertRegex(datos["expiration_date_from"], RE_FECHA_MP)
+        # Sale de cuándo se creó el pago (menos el margen), no de "ahora".
+        self.assertEqual(datos["expiration_date_from"], "2026-12-12T09:39:30.123-03:00")
+
+    def test_el_cuerpo_no_depende_de_la_hora_actual(self):
+        datos = datos_preferencia(self.pago)
+        mas_tarde = timezone.now() + timedelta(minutes=10)
+        with mock.patch("django.utils.timezone.now", return_value=mas_tarde):
+            self.assertEqual(datos_preferencia(self.pago), datos)
+
+    def test_tipos_excluidos_cuotas_y_binary_mode(self):
+        datos = datos_preferencia(self.pago)
+        self.assertTrue(datos["binary_mode"])
+        self.assertEqual(
+            datos["payment_methods"],
+            {"excluded_payment_types": [{"id": "ticket"}, {"id": "atm"}], "installments": 1},
+        )
+        self.assertEqual(datos["statement_descriptor"], "PSIQUITO")
+
+    def test_con_https_auto_return_y_notification_url(self):
+        datos = datos_preferencia(self.pago)
+        self.assertEqual(datos["auto_return"], "approved")
+        self.assertEqual(
+            datos["notification_url"],
+            "https://psiquito.example.com/pagos/webhook/?source_news=webhooks",
+        )
+        self.assertEqual(datos["back_urls"], {
+            "success": "https://psiquito.example.com/pagos/retorno/exito/",
+            "failure": "https://psiquito.example.com/pagos/retorno/fallo/",
+            "pending": "https://psiquito.example.com/pagos/retorno/pendiente/",
+        })
+
+    @override_settings(SITE_URL="http://127.0.0.1:8000")
+    def test_sin_https_no_hay_auto_return_ni_notification_url(self):
+        with self.assertLogs("pagos", "WARNING"):
+            datos = datos_preferencia(self.pago)
+        self.assertNotIn("auto_return", datos)
+        self.assertNotIn("notification_url", datos)
+        self.assertTrue(datos["back_urls"]["success"].startswith("http://127.0.0.1:8000/"))
+
+
+@override_settings(MP_HABILITADO=True, SITE_URL="https://psiquito.example.com")
+class IniciarPagoTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+        parche = mock.patch(
+            "pagos.services.mp.crear_preferencia", return_value=("123-abc", INIT_POINT)
+        )
+        self.crear = parche.start()
+        self.addCleanup(parche.stop)
+
+    def test_crea_la_preferencia_una_vez_y_la_reutiliza(self):
+        self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        self.crear.assert_called_once()
+        datos, clave = self.crear.call_args.args
+        self.assertEqual(clave, f"pref-{self.pago.pk}")
+        self.assertEqual(datos["external_reference"], str(self.turno.uuid))
+        self.pago.refresh_from_db()
+        self.assertEqual(
+            (self.pago.mp_preference_id, self.pago.mp_init_point, self.pago.estado),
+            ("123-abc", INIT_POINT, Pago.ESTADO_PENDIENTE),
+        )
+        evento = EventoPago.objects.get(pago=self.pago)
+        self.assertEqual(
+            (evento.estado_anterior, evento.estado_nuevo, evento.origen, evento.detalle),
+            (Pago.ESTADO_PENDIENTE, Pago.ESTADO_PENDIENTE, EventoPago.ORIGEN_SISTEMA,
+             DETALLE_PREFERENCIA_CREADA),
+        )
+
+    def test_error_de_mp_no_cambia_nada(self):
+        for error in (mp.ErrorMPTransitorio("x"), mp.ErrorMPPermanente("y")):
+            self.crear.side_effect = error
+            with self.assertRaises(type(error)):
+                iniciar_pago(self.pago)
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual((self.pago.mp_preference_id, self.pago.mp_init_point), ("", ""))
+        self.assertFalse(EventoPago.objects.exists())
+
+    def test_reintento_tras_error_transitorio_manda_la_misma_clave_y_cuerpo(self):
+        self.crear.side_effect = [mp.ErrorMPTransitorio("x"), ("123-abc", INIT_POINT)]
+        with self.assertRaises(mp.ErrorMPTransitorio):
+            iniciar_pago(self.pago)
+        mas_tarde = timezone.now() + timedelta(minutes=2)
+        with mock.patch("django.utils.timezone.now", return_value=mas_tarde):
+            self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        self.assertEqual(self.crear.call_count, 2)
+        primero, segundo = self.crear.call_args_list
+        self.assertEqual(primero.args[1], f"pref-{self.pago.pk}")
+        self.assertEqual(primero.args, segundo.args)
+
+    def test_retencion_vencida_no_se_puede(self):
+        self.turno.retenido_hasta = timezone.now() - timedelta(seconds=1)
+        self.turno.save()
+        with self.assertRaises(PagoNoIniciable):
+            iniciar_pago(self.pago)
+        self.crear.assert_not_called()
+
+    def test_con_preferencia_guardada_y_retencion_vencida_no_la_reutiliza(self):
+        Pago.objects.filter(pk=self.pago.pk).update(
+            mp_preference_id="123-abc", mp_init_point=INIT_POINT
+        )
+        self.turno.retenido_hasta = timezone.now() - timedelta(seconds=1)
+        self.turno.save()
+        with self.assertRaises(PagoNoIniciable):
+            iniciar_pago(self.pago)
+
+    def test_pago_aprobado_o_en_proceso_no_se_puede(self):
+        for estado in (Pago.ESTADO_APROBADO, Pago.ESTADO_EN_PROCESO, Pago.ESTADO_VENCIDO):
+            Pago.objects.filter(pk=self.pago.pk).update(estado=estado)
+            with self.subTest(estado=estado), self.assertRaises(PagoNoIniciable):
+                iniciar_pago(self.pago)
+        self.crear.assert_not_called()
+
+    def test_turno_que_ya_no_esta_pendiente_de_pago(self):
+        self.turno.estado = Turno.ESTADO_CANCELADO
+        self.turno.save()
+        with self.assertRaises(PagoNoIniciable):
+            iniciar_pago(self.pago)
+        self.crear.assert_not_called()
+
+    def test_rechazado_se_puede_reintentar(self):
+        Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_RECHAZADO)
+        self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_RECHAZADO)
+
+    def test_si_la_retencion_vence_durante_la_llamada_no_guarda(self):
+        def vencer(*_args):
+            Turno.objects.filter(pk=self.turno.pk).update(
+                retenido_hasta=timezone.now() - timedelta(seconds=1)
+            )
+            return "123-abc", INIT_POINT
+
+        self.crear.side_effect = vencer
+        with self.assertRaises(PagoNoIniciable):
+            iniciar_pago(self.pago)
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.mp_preference_id, "")
+        self.assertFalse(EventoPago.objects.exists())
+
+
+class InitPointConfiableTests(SimpleTestCase):
+    def test_hosts(self):
+        for url in (
+            INIT_POINT,
+            "https://mercadopago.com.ar/checkout",
+            "https://sandbox.mercadopago.com.ar/checkout/v1/redirect?pref_id=1",
+            "https://www.mercadopago.com/checkout",
+            "https://www.mercadolibre.com/checkout",
+        ):
+            self.assertTrue(init_point_confiable(url), url)
+        for url in (
+            "http://www.mercadopago.com.ar/checkout",
+            "https://mercadopago.com.ar.evil.example/checkout",
+            "https://evilmercadopago.com.ar/checkout",
+            "https://www.mercadopago.com.ar@evil.example/",
+            "javascript:alert(1)",
+            "//www.mercadopago.com.ar/",
+            "",
+            None,
+        ):
+            self.assertFalse(init_point_confiable(url), url)
+
+
+@override_settings(MP_HABILITADO=True, SITE_URL="https://psiquito.example.com")
+class PantallaPagarTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+        self.url = reverse("pagos:pagar", args=[self.turno.uuid])
+        parche = mock.patch(
+            "pagos.services.mp.crear_preferencia", return_value=("123-abc", INIT_POINT)
+        )
+        self.crear = parche.start()
+        self.addCleanup(parche.stop)
+
+    def _otro_paciente(self):
+        return Paciente.objects.create_user(
+            username="otro_paciente_pagos", email="otro.pagos@example.com",
+            password="ClaveSegura123!", dni="61000009",
+        )
+
+    def test_dueno_logueado_ve_la_pantalla(self):
+        self.client.force_login(self.paciente)
+        respuesta = self.client.get(self.url)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, str(self.psicologo))
+        self.assertContains(respuesta, "Seña a pagar")
+        self.assertContains(respuesta, "Leí y acepto la política de cancelación")
+        hora = timezone.localtime(self.turno.retenido_hasta).strftime("%H:%M")
+        self.assertContains(respuesta, f"Tenés hasta las {hora}")
+        self.assertContains(respuesta, "consultala con el profesional")  # política por defecto
+        self.crear.assert_not_called()
+
+    def test_muestra_la_politica_del_profesional(self):
+        ConfiguracionCobro.objects.create(
+            psicologo=self.psicologo, modo="sena_fija", monto_fijo=Decimal("5000"),
+            politica_cancelacion="Reintegro total hasta 24 hs antes.",
+        )
+        self.client.force_login(self.paciente)
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "Reintegro total hasta 24 hs antes.")
+        self.assertNotContains(respuesta, "consultala con el profesional")
+
+    def test_sin_acceso_es_404(self):
+        self.assertEqual(self.client.get(self.url).status_code, 404)  # anónimo
+        self.client.force_login(self._otro_paciente())
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.assertEqual(self.client.post(self.url, {"acepta_politica": "on"}).status_code, 404)
+        self.client.force_login(self.psicologo)
+        self.assertEqual(self.client.get(self.url).status_code, 404)
+        self.client.force_login(self.paciente)
+        inexistente = reverse("pagos:pagar", args=[uuid.uuid4()])
+        self.assertEqual(self.client.get(inexistente).status_code, 404)
+        self.crear.assert_not_called()
+
+    def test_token_valido_da_acceso_sin_login(self):
+        url = url_pagar(self.turno, con_token=True)
+        self.assertNotEqual(url, self.url)
+        self.assertEqual(self.client.get(url).status_code, 200)
+        respuesta = self.client.post(url, {"acepta_politica": "on"})
+        self.assertRedirects(respuesta, INIT_POINT, fetch_redirect_response=False)
+
+    def test_token_adulterado_o_de_otro_turno_es_404(self):
+        token = generar_token_pago(self.turno)
+        adulterado = reverse("pagos:pagar_con_token", args=[self.turno.uuid, token[:-2] + "xx"])
+        self.assertEqual(self.client.get(adulterado).status_code, 404)
+
+        otro = self._crear_turno(
+            hora=time(11, 0), estado=Turno.ESTADO_PENDIENTE_PAGO,
+            retenido_hasta=timezone.now() + timedelta(minutes=20),
+        )
+        Pago.objects.create(turno=otro, psicologo=self.psicologo, monto=Decimal("5000"))
+        token_otro = generar_token_pago(otro)
+        cruzado = reverse("pagos:pagar_con_token", args=[self.turno.uuid, token_otro])
+        self.assertEqual(self.client.get(cruzado).status_code, 404)
+        self.assertFalse(token_pago_valido(token_otro, self.turno))
+        self.assertTrue(token_pago_valido(token, self.turno))
+
+    def test_token_vencido_por_antiguedad_es_404(self):
+        viejo = timezone.now() - MAX_EDAD_TOKEN_PAGAR - timedelta(seconds=5)
+        with mock.patch("django.core.signing.time.time", return_value=viejo.timestamp()):
+            token = generar_token_pago(self.turno)
+        url = reverse("pagos:pagar_con_token", args=[self.turno.uuid, token])
+        self.assertFalse(token_pago_valido(token, self.turno))
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.post(url, {"acepta_politica": "on"}).status_code, 404)
+        self.crear.assert_not_called()
+
+    def test_token_con_retencion_vencida_muestra_reserva_vencida(self):
+        url = url_pagar(self.turno, con_token=True)
+        Turno.objects.filter(pk=self.turno.pk).update(
+            retenido_hasta=timezone.now() - timedelta(seconds=1)
+        )
+        respuesta = self.client.get(url)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, MENSAJE_RESERVA_VENCIDA)
+        self.assertNotContains(respuesta, "Leí y acepto")
+        respuesta = self.client.post(url, {"acepta_politica": "on"})
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, MENSAJE_RESERVA_VENCIDA)
+        self.crear.assert_not_called()
+
+    def test_token_con_pago_en_proceso_pasada_la_retencion(self):
+        # La retención se sostiene con un pago en proceso aunque haya pasado
+        # retenido_hasta: el link muestra que se está procesando, no un 404.
+        url = url_pagar(self.turno, con_token=True)
+        Turno.objects.filter(pk=self.turno.pk).update(
+            retenido_hasta=timezone.now() - timedelta(minutes=5)
+        )
+        Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_EN_PROCESO)
+        respuesta = self.client.get(url)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, MENSAJE_PAGO_EN_PROCESO)
+        self.assertNotContains(respuesta, "Leí y acepto")
+        self.assertNotContains(respuesta, MENSAJE_RESERVA_VENCIDA)
+
+    def test_sin_checkbox_muestra_el_error_y_no_llama_a_mp(self):
+        self.client.force_login(self.paciente)
+        respuesta = self.client.post(self.url, {})
+        self.assertEqual(respuesta.status_code, 200)
+        # Una sola vez, ligado al checkbox, que recibe el foco.
+        self.assertContains(respuesta, "tenés que aceptar la política de cancelación", count=1)
+        self.assertNotContains(respuesta, "form-errors")
+        self.assertContains(respuesta, 'aria-invalid="true"')
+        self.assertContains(respuesta, 'aria-describedby="id_acepta_politica-error" autofocus')
+        self.assertContains(respuesta, 'id="id_acepta_politica-error"')
+        self.crear.assert_not_called()
+
+    def test_sin_error_el_checkbox_no_tiene_autofocus(self):
+        self.client.force_login(self.paciente)
+        self.assertNotContains(self.client.get(self.url), "autofocus")
+
+    def test_post_ok_redirige_al_init_point(self):
+        self.client.force_login(self.paciente)
+        respuesta = self.client.post(self.url, {"acepta_politica": "on"})
+        self.assertRedirects(respuesta, INIT_POINT, fetch_redirect_response=False)
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.mp_init_point, INIT_POINT)
+
+    def test_init_point_con_host_raro_no_redirige(self):
+        self.crear.return_value = ("123-abc", "https://evil.example.com/checkout")
+        self.client.force_login(self.paciente)
+        with self.assertLogs("pagos", "ERROR"):
+            respuesta = self.client.post(self.url, {"acepta_politica": "on"})
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, "No pudimos iniciar el pago")
+        self.assertNotContains(respuesta, "evil.example.com")
+
+    def test_init_point_guardado_no_confiable_no_redirige(self):
+        Pago.objects.filter(pk=self.pago.pk).update(
+            mp_preference_id="123-abc", mp_init_point="https://evil.example.com/checkout"
+        )
+        self.client.force_login(self.paciente)
+        with self.assertLogs("pagos", "ERROR"):
+            respuesta = self.client.post(self.url, {"acepta_politica": "on"})
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, "No pudimos iniciar el pago")
+        self.assertNotContains(respuesta, "evil.example.com")
+        self.crear.assert_not_called()
+
+    def test_mp_no_responde_muestra_el_aviso_con_200(self):
+        self.client.force_login(self.paciente)
+        self.crear.side_effect = mp.ErrorMPTransitorio("x")
+        respuesta = self.client.post(self.url, {"acepta_politica": "on"})
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, 'role="alert"')
+        self.assertContains(respuesta, "Mercado Pago no responde")
+        # Se puede reintentar desde la misma pantalla.
+        self.assertContains(respuesta, "con Mercado Pago</button>")
+
+    def test_error_permanente_de_mp_muestra_mensaje_sin_500(self):
+        self.client.force_login(self.paciente)
+        self.crear.side_effect = mp.ErrorMPPermanente("Mercado Pago respondió 400")
+        respuesta = self.client.post(self.url, {"acepta_politica": "on"})
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, 'role="alert"')
+        self.assertContains(respuesta, "No pudimos iniciar el pago")
+        self.assertNotContains(respuesta, "respondió 400")
+
+    @override_settings(MP_HABILITADO=False)
+    def test_con_cobros_deshabilitados_muestra_mensaje_y_no_llama_al_sdk(self):
+        self.crear.side_effect = CREAR_PREFERENCIA_REAL
+        self.client.force_login(self.paciente)
+        with mock.patch("pagos.mp._sdk") as sdk:
+            respuesta = self.client.post(self.url, {"acepta_politica": "on"})
+        sdk.assert_not_called()
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, "No pudimos iniciar el pago")
+        self.assertNotContains(respuesta, "Cobros deshabilitados")
+        self.pago.refresh_from_db()
+        self.assertEqual((self.pago.estado, self.pago.mp_init_point), (Pago.ESTADO_PENDIENTE, ""))
+
+    def test_retencion_vencida_en_el_post_muestra_el_motivo(self):
+        self.client.force_login(self.paciente)
+        Turno.objects.filter(pk=self.turno.pk).update(
+            retenido_hasta=timezone.now() - timedelta(seconds=1)
+        )
+        respuesta = self.client.post(self.url, {"acepta_politica": "on"})
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, "La reserva venció")
+        self.assertNotContains(respuesta, "con Mercado Pago</button>")
+        self.crear.assert_not_called()
+
+    def test_en_proceso_aprobado_o_vencido_muestra_el_estado_sin_boton(self):
+        self.client.force_login(self.paciente)
+        for estado, texto in (
+            (Pago.ESTADO_EN_PROCESO, "Mercado Pago está procesando tu pago"),
+            (Pago.ESTADO_APROBADO, "Este pago ya está acreditado"),
+        ):
+            Pago.objects.filter(pk=self.pago.pk).update(estado=estado)
+            with self.subTest(estado=estado):
+                respuesta = self.client.get(self.url)
+                self.assertContains(respuesta, texto)
+                self.assertNotContains(respuesta, "Leí y acepto")
+        Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_PENDIENTE)
+        Turno.objects.filter(pk=self.turno.pk).update(
+            retenido_hasta=timezone.now() - timedelta(seconds=1)
+        )
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "La reserva venció")
+        self.assertNotContains(respuesta, "Leí y acepto")
+
+    def test_mis_turnos_tiene_el_boton_pagar_sin_token(self):
+        self.client.force_login(self.paciente)
+        respuesta = self.client.get(reverse("turnos:agenda"))
+        self.assertContains(respuesta, "Pagar ahora")
+        self.assertContains(respuesta, f'href="{self.url}"')
+
+
+class RetornoTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+
+    def test_solo_muestran_un_mensaje_sin_tocar_la_base(self):
+        textos = {
+            "exito": "Si el pago se acreditó, te vamos a confirmar el turno por mail",
+            "fallo": "Si es así, podés volver a intentarlo",
+            "pendiente": "Si el pago quedó pendiente de acreditación",
+        }
+        parametros = {
+            "payment_id": "987654", "status": "approved",
+            "external_reference": str(self.turno.uuid), "preference_id": "123-abc",
+            "merchant_order_id": "555",
+        }
+        antes = (Pago.objects.count(), EventoPago.objects.count(), Turno.objects.count())
+        with mock.patch("pagos.mp._sdk") as sdk:
+            for estado, texto in textos.items():
+                with self.subTest(estado=estado):
+                    url = reverse("pagos:retorno", args=[estado])
+                    with self.assertNumQueries(0):
+                        respuesta = self.client.get(url, parametros)
+                    self.assertContains(respuesta, texto)
+                    # Nada afirma que el pago llegó: la URL es falsificable.
+                    self.assertNotContains(respuesta, "Recibimos tu pago")
+                    self.assertNotContains(respuesta, "Pago recibido")
+                    self.assertNotContains(respuesta, "987654")
+                    self.assertNotContains(respuesta, str(self.turno.uuid))
+            sdk.assert_not_called()
+        self.assertEqual(
+            antes, (Pago.objects.count(), EventoPago.objects.count(), Turno.objects.count())
+        )
+        self.pago.refresh_from_db()
+        self.turno.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+
+    def test_fallo_con_paciente_logueado_ofrece_mis_turnos(self):
+        self.client.force_login(self.paciente)
+        respuesta = self.client.get(reverse("pagos:retorno", args=["fallo"]))
+        self.assertContains(respuesta, reverse("turnos:agenda"))
+        self.client.logout()
+        respuesta = self.client.get(reverse("pagos:retorno", args=["fallo"]))
+        self.assertNotContains(respuesta, "Ir a Mis turnos")
+
+    def test_estado_desconocido_es_404(self):
+        self.assertEqual(self.client.get("/pagos/retorno/otro/").status_code, 404)
+
+
+class WebhookProvisorioTests(SimpleTestCase):
+    def test_post_responde_503_sin_csrf_y_get_405(self):
+        cliente = self.client_class(enforce_csrf_checks=True)
+        self.assertEqual(cliente.post("/pagos/webhook/?source_news=webhooks").status_code, 503)
+        self.assertEqual(cliente.get(reverse("pagos:webhook")).status_code, 405)

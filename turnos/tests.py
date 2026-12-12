@@ -8857,6 +8857,7 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
         self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
         self.assertTrue(self.psicologo.pacientes.filter(pk=turno.paciente_id).exists())
         self.assertFalse(Pago.objects.exists())
+        self.assertNotContains(respuesta, "Pagar ahora")
         self.assertEqual(len(mail.outbox), 2)
 
     def test_sin_configuracion_el_flujo_no_cambia(self):
@@ -8899,6 +8900,19 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
         self.config.save()
         pago.refresh_from_db()
         self.assertEqual(pago.monto, Decimal("5000.00"))
+
+    def test_verificar_ofrece_el_link_de_pago_con_token(self):
+        respuesta, turno = self._reservar_con_pago()
+        self.assertContains(respuesta, "Pagar ahora")
+        base = reverse("pagos:pagar", args=[turno.uuid])
+        link = re.search(r'href="(%s[^"/]+/)"' % re.escape(base), respuesta.content.decode())
+        self.assertIsNotNone(link)
+        # Quien reservó sin cuenta no tiene sesión: el link firmado alcanza.
+        self.client.logout()
+        with self._en(timedelta(minutes=2)):
+            self.assertEqual(self.client.get(link.group(1)).status_code, 200)
+        # Sin el token, a un anónimo no se le muestra nada.
+        self.assertEqual(self.client.get(base).status_code, 404)
 
     def test_segundo_post_y_get_del_link_no_duplican_el_pago(self):
         self._pedir_reserva()

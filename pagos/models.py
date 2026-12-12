@@ -177,6 +177,9 @@ class Pago(models.Model):
         "turnos.Psicologo", on_delete=models.PROTECT, related_name="pagos"
     )
     mp_preference_id = models.CharField(max_length=64, blank=True, db_index=True)
+    # Link de Checkout Pro de esa preferencia: se reutiliza mientras la
+    # retención siga vigente (no se crea otra preferencia en cada intento).
+    mp_init_point = models.URLField(max_length=500, blank=True)
     # NULL hasta que MP informa un pago; UNIQUE para no procesarlo dos veces.
     mp_payment_id = models.CharField(max_length=32, null=True, blank=True, unique=True)
     estado = models.CharField(

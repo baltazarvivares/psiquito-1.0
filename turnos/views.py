@@ -15,6 +15,8 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
+from pagos.services import url_pagar
+
 from . import analisis
 from . import calendario as cal
 from .forms import (
@@ -1365,7 +1367,8 @@ def _ip_cliente(request):
 
 def _render_reserva_confirmada(request, psicologo, turno, paciente_nuevo):
     request.session.pop(RESERVA_PUBLICA_SESSION_KEY, None)
-    if turno.estado == Turno.ESTADO_PENDIENTE_PAGO:
+    pendiente_pago = turno.estado == Turno.ESTADO_PENDIENTE_PAGO
+    if pendiente_pago:
         anotar_pago_en_proceso(turno)
     return render(
         request,
@@ -1374,7 +1377,9 @@ def _render_reserva_confirmada(request, psicologo, turno, paciente_nuevo):
             "turno": turno,
             "psicologo": psicologo,
             "paciente_nuevo": paciente_nuevo,
-            "pendiente_pago": turno.estado == Turno.ESTADO_PENDIENTE_PAGO,
+            "pendiente_pago": pendiente_pago,
+            # Link firmado: sirve aunque la sesión se cierre antes de pagar.
+            "url_pagar": url_pagar(turno, con_token=True) if pendiente_pago else "",
             "paso": 3,
         },
     )
@@ -1555,6 +1560,9 @@ def verificar_reserva(request, id_turno, token):
             "resultado": resultado,
             "pendiente": resultado == VERIFICACION_PENDIENTE,
             "pendiente_pago": pendiente_pago,
+            # Quien reservó sin cuenta todavía no puede loguearse: el botón
+            # de pago lleva el link firmado.
+            "url_pagar": url_pagar(turno_final, con_token=True) if pendiente_pago else "",
             "exito": resultado in VERIFICACIONES_EXITOSAS,
             "mensaje": MENSAJES_VERIFICACION.get(resultado, ""),
             "url_agenda": _url_agenda_por_id(psicologo_id),
