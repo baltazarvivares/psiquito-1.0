@@ -678,8 +678,11 @@ class Turno(models.Model):
     # Solo en reservas que pasaron por verificación por email: hasta cuándo se
     # retiene el horario. Una retención vencida cuenta como libre sin
     # necesitar un job (la disponibilidad la compara con la hora actual) y se
-    # borra bajo el lock del psicólogo antes de insertar otro turno. Se
+    # borra (por verificar) o se cancela (pendiente de pago, porque tiene un
+    # Pago) bajo el lock del psicólogo antes de insertar otro turno. Se
     # conserva al confirmarse (marca que la reserva pasó por verificación).
+    # Al pasar a "pendiente_pago" se renueva con los minutos de retención de
+    # la configuración de cobro.
     retenido_hasta = models.DateTimeField(null=True, blank=True)
     # Datos de la reserva pública mientras está por verificar: el email al
     # que se mandó el link (todas las retenciones; los límites anti-abuso
@@ -693,6 +696,12 @@ class Turno(models.Model):
     # Clave del límite por IP (services.clave_ip_reserva): la IPv4 tal cual
     # o la red /64 de una IPv6 ("2001:db8:1:2::/64").
     reserva_ip = models.CharField(max_length=45, null=True, blank=True)
+    # Una reserva pendiente de pago que nunca llegó a ser turno: venció sin
+    # pago o la canceló el paciente antes de pagar. Queda "cancelado" (libera
+    # el horario) pero no se puede borrar porque tiene pagos (PROTECT), así
+    # que esta marca la saca de ``services.turnos_reales``: no aparece en las
+    # listas, el resumen, el análisis ni "Mis turnos".
+    retencion_liberada = models.BooleanField(default=False)
     # Sesión generada por una serie recurrente. Editar el turno lo cambia
     # solo a él (queda como excepción, sigue perteneciendo a la serie).
     serie = models.ForeignKey(
@@ -701,9 +710,10 @@ class Turno(models.Model):
     )
 
     class Meta:
-        # La retención por verificar también ocupa el UNIQUE del horario: dos
-        # reservas simultáneas no pueden retener el mismo turno. Las vencidas
-        # se borran antes de insertar (services.borrar_retenciones_vencidas).
+        # Las retenciones (por verificar y pendiente de pago) también ocupan el
+        # UNIQUE del horario: dos reservas simultáneas no pueden retener el
+        # mismo turno. Las vencidas se borran o se cancelan antes de insertar
+        # (services.borrar_retenciones_vencidas).
         constraints = [
             models.UniqueConstraint(
                 fields=("psicologo", "fecha", "hora"),
@@ -766,8 +776,9 @@ class Turno(models.Model):
         (editing never re-adds them).
         """
         super().clean()
-        if self.estado == self.ESTADO_POR_VERIFICAR:
-            # Retention: the patient joins the roster only when confirming.
+        if self.estado in (self.ESTADO_POR_VERIFICAR, self.ESTADO_PENDIENTE_PAGO):
+            # Holds: the patient joins the roster only when confirming (by
+            # email, or once the payment is approved).
             return
         if self._paciente_sin_cambios():
             return

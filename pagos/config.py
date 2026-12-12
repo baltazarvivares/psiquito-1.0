@@ -28,14 +28,16 @@ def validar_config_mp(entorno, token, secret, permitir_app_usr=False):
     """Validate the Mercado Pago environment and credentials.
 
     Returns whether payments are enabled (``token`` and ``secret`` both
-    set). An empty token skips the prefix check: payments are just
-    disabled. Raises ``ImproperlyConfigured`` (never echoing the token or
+    set). In "prueba" an empty token skips the prefix check: payments are
+    just disabled. Raises ``ImproperlyConfigured`` (never echoing the token or
     the secret) when:
 
     - ``entorno`` is not "prueba" or "produccion";
     - in "prueba", the token is not a ``TEST-`` one (``APP_USR-`` is also
       accepted, for test-user credentials, only with ``permitir_app_usr``);
-    - in "produccion", the token is a ``TEST-`` one.
+    - in "produccion", the token is a ``TEST-`` one, or the token or the
+      secret is missing (production must never fall back silently to "no
+      payments").
     """
     if entorno not in MP_ENTORNOS:
         raise ImproperlyConfigured(
@@ -57,6 +59,11 @@ def validar_config_mp(entorno, token, secret, permitir_app_usr=False):
                 'Con MP_ENTORNO="produccion", MP_ACCESS_TOKEN no puede ser una '
                 "credencial de prueba (TEST-). Usá las credenciales de producción."
             )
+    if entorno == MP_ENTORNO_PRODUCCION and not (token and secret):
+        raise ImproperlyConfigured(
+            'Con MP_ENTORNO="produccion" hay que definir MP_ACCESS_TOKEN y '
+            "MP_WEBHOOK_SECRET."
+        )
     return bool(token and secret)
 
 
@@ -82,6 +89,14 @@ def validar_entero(nombre, valor, minimo=None, maximo=None):
     if maximo is not None and numero > maximo:
         raise ImproperlyConfigured(f"{nombre} debe ser {maximo} o menos.")
     return numero
+
+
+def validar_site_url_sin_debug(debug, site_url):
+    """With DEBUG off, SITE_URL must be https (emails, Mercado Pago return URLs)."""
+    if not debug and not site_url.startswith("https://"):
+        raise ImproperlyConfigured(
+            "Con DEBUG desactivado, SITE_URL tiene que empezar con https://."
+        )
 
 
 def validar_site_url_produccion(entorno, site_url):

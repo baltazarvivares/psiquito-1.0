@@ -1,0 +1,7 @@
+{# Aviso de una reserva pendiente de pago. Recibe `turno` (con `pago_en_proceso` opcional). #}
+{% if turno.pago_en_proceso %}
+  <p>Mercado Pago está procesando tu pago. Cuando se acredite, el turno queda reservado y te avisamos por mail.</p>
+{% else %}
+  <p>Completá el pago antes de las {{ turno.retenido_hasta|time:"H:i" }} o el horario se libera.</p>
+  {# P3: acá va el botón "Pagar" (Checkout Pro de Mercado Pago). #}
+{% endif %}

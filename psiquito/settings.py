@@ -23,6 +23,7 @@ from pagos.config import (
     validar_config_mp,
     validar_entero,
     validar_site_url_produccion,
+    validar_site_url_sin_debug,
     validar_statement_descriptor,
 )
 
@@ -262,7 +263,9 @@ PAGO_RETENCION_MINUTOS_DEFAULT = validar_entero(
     maximo=RETENCION_MINUTOS_MAX,
 )
 if not EJECUTANDO_TESTS:
-    # Mercado Pago redirige y notifica a SITE_URL: en producción, https.
+    # Mercado Pago redirige y notifica a SITE_URL, y los mails llevan links a
+    # SITE_URL: sin DEBUG (producción) y con MP en producción, https.
+    validar_site_url_sin_debug(DEBUG, SITE_URL)
     validar_site_url_produccion(MP_ENTORNO, SITE_URL)
 
 if not 1 <= EMAIL_PORT <= 65535:
@@ -307,23 +310,55 @@ if not DEBUG and not EJECUTANDO_TESTS:
     if env_bool("SECURE_PROXY_SSL_HEADER_HTTP_X_FORWARDED_PROTO", False):
         SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
-# Logging: además de la configuración por defecto de Django (que se
-# conserva), el logger "pagos" escribe en consola pasando por un filtro que
-# oculta el token y el secret de Mercado Pago (pagos/logging_filters.py).
-# Durante los tests solo muestra advertencias, para no ensuciar la salida.
+# Logging: se conserva la configuración por defecto de Django, pero todos los
+# handlers que escriben (consola de "pagos", consola del logger raíz, consola
+# y mails de "django") pasan por un filtro que oculta el token y el secret de
+# Mercado Pago (pagos/logging_filters.py).
+# - "pagos": consola propia (sin propagar). Durante los tests solo muestra
+#   advertencias, para no ensuciar la salida.
+# - raíz: consola desde WARNING (lo mismo que mostraba Python sin handlers).
+# - "django": los mismos handlers que trae Django ("console" solo con DEBUG,
+#   "mail_admins" solo sin DEBUG), con el filtro; no propaga a la raíz para
+#   no duplicar la salida.
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
     "filters": {
         "ocultar_secretos_mp": {"()": "pagos.logging_filters.OcultarSecretosMP"},
+        "require_debug_true": {"()": "django.utils.log.RequireDebugTrue"},
+        "require_debug_false": {"()": "django.utils.log.RequireDebugFalse"},
     },
     "handlers": {
         "consola_pagos": {
             "class": "logging.StreamHandler",
             "filters": ["ocultar_secretos_mp"],
         },
+        "consola": {
+            "class": "logging.StreamHandler",
+            "level": "WARNING",
+            "filters": ["ocultar_secretos_mp"],
+        },
+        "console": {
+            "class": "logging.StreamHandler",
+            "level": "INFO",
+            "filters": ["require_debug_true", "ocultar_secretos_mp"],
+        },
+        "mail_admins": {
+            "class": "django.utils.log.AdminEmailHandler",
+            "level": "ERROR",
+            "filters": ["require_debug_false", "ocultar_secretos_mp"],
+        },
+    },
+    "root": {
+        "handlers": ["consola"],
+        "level": "WARNING",
     },
     "loggers": {
+        "django": {
+            "handlers": ["console", "mail_admins"],
+            "level": "INFO",
+            "propagate": False,
+        },
         "pagos": {
             "handlers": ["consola_pagos"],
             "level": "WARNING" if EJECUTANDO_TESTS else "INFO",

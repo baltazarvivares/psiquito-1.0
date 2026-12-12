@@ -179,6 +179,30 @@ def avisar_reserva_publica(turno, cuenta_nueva=False):
     )
 
 
+def avisar_cuenta_creada(turno):
+    """Email only the link to create the password of an account just created.
+
+    For a public booking of a new email that is waiting for the payment: the
+    booking created the account (without a password) but nothing is booked
+    yet, so the email has no appointment data. The "turno reservado" email
+    is sent once the payment is approved (see
+    ``services.confirmar_turno_pagado``).
+    """
+    paciente = turno.paciente
+    _programar(
+        "Creá tu contraseña de Psiquito",
+        "cuenta_creada_paciente",
+        {
+            "paciente": paciente,
+            "url_definir_contrasena": url_definir_contrasena(paciente),
+            "url_recuperar": url_absoluta(reverse("usuarios:password_reset")),
+            "url_mis_turnos": url_mis_turnos(),
+        },
+        paciente.email,
+        turno.pk,
+    )
+
+
 def avisar_verificacion_reserva(turno, tipo):
     """Email the address typed in a public booking held for verification.
 

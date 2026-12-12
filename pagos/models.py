@@ -206,6 +206,18 @@ class Pago(models.Model):
     def __str__(self):
         return f"Pago {self.pk} · turno {self.turno_id} · {self.get_estado_display()}"
 
+    def clean(self):
+        """The denormalized psychologist must be the appointment's one."""
+        super().clean()
+        if (
+            self.turno_id is not None
+            and self.psicologo_id is not None
+            and self.turno.psicologo_id != self.psicologo_id
+        ):
+            raise ValidationError(
+                {"psicologo": "El pago tiene que ser del mismo profesional que el turno."}
+            )
+
 
 class EventoPago(models.Model):
     """Audit trail of a payment's status changes (append-only).

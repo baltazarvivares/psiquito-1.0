@@ -8798,3 +8798,584 @@ class InterfazRedisenoL3Tests(_CambiosPacienteMixin, TestCase):
         self.assertContains(
             r, f'data-confirm="¿Quitar el bloqueo {bloqueo.rango_legible} (Congreso)?'
         )
+
+
+# --- Tanda P2: reserva con pago y retención del horario ----------------------
+
+from pagos.models import ConfiguracionCobro, EventoPago, Pago  # noqa: E402
+from pagos.services import (  # noqa: E402
+    TransicionPagoInvalida,
+    cambiar_estado_pago,
+    crear_pago,
+)
+
+from django.template.loader import render_to_string  # noqa: E402
+
+from .calendario import turnos_en_rango  # noqa: E402
+
+
+class _ReservaConPagoMixin(_AgendaPublicaMixin):
+    """Psychologist who charges a 5000 deposit online (20' hold)."""
+
+    def setUp(self):
+        self._configurar_agenda()
+        self.psicologo.precio_turno = Decimal("20000.00")
+        self.psicologo.save(update_fields=["precio_turno"])
+        self.config = ConfiguracionCobro.objects.create(
+            psicologo=self.psicologo,
+            modo=ConfiguracionCobro.MODO_SENA_FIJA,
+            monto_fijo=Decimal("5000"),
+            minutos_retencion=20,
+        )
+        self.ahora = timezone.now()
+
+    def _en(self, delta):
+        return mock.patch("django.utils.timezone.now", return_value=self.ahora + delta)
+
+    def _reservar_con_pago(self, hora="09:00", **datos):
+        """Request the booking and verify the email at ``self.ahora``."""
+        respuesta = self._pedir_reserva(hora, **datos)
+        self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
+        with self._en(timedelta(minutes=1)):
+            respuesta = self._confirmar_desde_el_mail()
+        turno = Turno.objects.get(psicologo=self.psicologo, hora=time.fromisoformat(hora))
+        return respuesta, turno
+
+
+@override_settings(MP_HABILITADO=True)
+class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
+    """Public booking of a psychologist who charges a deposit online."""
+
+    # -- creación ----------------------------------------------------------
+
+    def test_sin_pago_el_flujo_no_cambia(self):
+        self.config.modo = ConfiguracionCobro.MODO_SIN_PAGO
+        self.config.save()
+        respuesta = self._reservar()
+        self.assertContains(respuesta, "Tu turno quedó reservado")
+        turno = Turno.objects.get(psicologo=self.psicologo)
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertTrue(self.psicologo.pacientes.filter(pk=turno.paciente_id).exists())
+        self.assertFalse(Pago.objects.exists())
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_sin_configuracion_el_flujo_no_cambia(self):
+        self.config.delete()
+        self._reservar()
+        turno = Turno.objects.get(psicologo=self.psicologo)
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertFalse(Pago.objects.exists())
+
+    def test_con_sena_verificar_deja_pendiente_pago_con_su_pago(self):
+        respuesta, turno = self._reservar_con_pago()
+
+        self.assertContains(respuesta, "falta el pago")
+        hora_limite = timezone.localtime(self.ahora + timedelta(minutes=21)).strftime("%H:%M")
+        self.assertContains(respuesta, f"Completá el pago antes de las {hora_limite}")
+        self.assertNotContains(respuesta, "Elegir otro horario")
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertEqual(turno.retenido_hasta, self.ahora + timedelta(minutes=21))
+        # La cuenta se crea, pero no entra en la cartera hasta que pague.
+        paciente = Paciente.objects.get(email="nueva.paciente@example.com")
+        self.assertEqual(turno.paciente_id, paciente.pk)
+        self.assertFalse(self.psicologo.pacientes.filter(pk=paciente.pk).exists())
+        self.assertEqual(
+            (turno.reserva_email, turno.reserva_nombre, turno.reserva_apellido,
+             turno.reserva_telefono, turno.reserva_ip),
+            ("", "", "", "", None),
+        )
+        pago = Pago.objects.get(turno=turno)
+        self.assertEqual(pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual(pago.monto, Decimal("5000.00"))
+        self.assertEqual(pago.moneda, "ARS")
+        self.assertEqual(pago.psicologo_id, self.psicologo.pk)
+        # Nadie recibe "turno reservado" todavía: solo el link de contraseña
+        # de la cuenta recién creada (ver test de cuenta nueva).
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertNotIn("quedó reservado", mail.outbox[0].subject)
+
+        # Cambiar la configuración después no toca este pago.
+        self.config.monto_fijo = Decimal("8000")
+        self.config.save()
+        pago.refresh_from_db()
+        self.assertEqual(pago.monto, Decimal("5000.00"))
+
+    def test_segundo_post_y_get_del_link_no_duplican_el_pago(self):
+        self._pedir_reserva()
+        link = RE_LINK_VERIFICAR.search(mail.outbox[-1].body).group(1)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(link)
+            segunda = self.client.post(link)
+        self.assertContains(segunda, "falta el pago")
+        self.assertContains(self.client.get(link), "falta el pago")
+        self.assertEqual(Pago.objects.count(), 1)
+        self.assertEqual(
+            Turno.objects.get(psicologo=self.psicologo).estado, Turno.ESTADO_PENDIENTE_PAGO
+        )
+
+    def test_porcentaje_calcula_el_monto_con_el_precio_del_turno(self):
+        self.config.modo = ConfiguracionCobro.MODO_SENA_PORCENTAJE
+        self.config.porcentaje = Decimal("30")
+        self.config.save()
+        _respuesta, turno = self._reservar_con_pago()
+        self.assertEqual(turno.pagos.get().monto, Decimal("6000.00"))
+
+    @override_settings(MP_HABILITADO=False)
+    def test_mp_deshabilitado_sigue_sin_pago_y_avisa_en_el_log(self):
+        with self.assertLogs("pagos", "WARNING") as logs:
+            self._reservar()
+        turno = Turno.objects.get(psicologo=self.psicologo)
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertFalse(Pago.objects.exists())
+        texto = "\n".join(logs.output)
+        self.assertIn("Mercado Pago no está habilitado", texto)
+        self.assertNotIn("nueva.paciente", texto)
+        self.assertNotIn("Lucía", texto)
+
+    def test_paciente_logueado_tambien_paga(self):
+        self.client.force_login(self.paciente)
+        self.assertRedirects(self._elegir("10:00"), self._url("reserva_confirmar"))
+        with self.captureOnCommitCallbacks(execute=True):
+            respuesta = self.client.post(self._url("reserva_confirmar"))
+        self.assertContains(respuesta, "Falta el pago para reservar el turno")
+        turno = Turno.objects.get(psicologo=self.psicologo, hora=time(10))
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertEqual(turno.pagos.get().monto, Decimal("5000.00"))
+        self.assertEqual(mail.outbox, [])
+
+    def test_turnos_del_profesional_nunca_piden_pago(self):
+        turno = guardar_turno_con_paciente(
+            self.psicologo,
+            {"fecha": self.fecha, "hora": time(9), "modalidad": Turno.MODALIDAD_VIRTUAL,
+             "estado": Turno.ESTADO_PENDIENTE, "precio": Decimal("20000")},
+            paciente=self.paciente,
+            paciente_de_cartera=True,
+        )
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertFalse(Pago.objects.exists())
+
+    # -- ocupación del horario ---------------------------------------------
+
+    def test_pendiente_pago_vigente_ocupa_el_horario_y_no_es_turno_del_profesional(self):
+        _respuesta, turno = self._reservar_con_pago()
+        with self._en(timedelta(minutes=5)):
+            self.assertNotIn(time(9), horarios_disponibles(self.psicologo, self.fecha))
+            with self.assertRaises(services_mod.TurnoNoDisponible):
+                services_mod.reservar_turno_publico(
+                    self.psicologo,
+                    {"fecha": self.fecha, "hora": time(9), "modalidad": Turno.MODALIDAD_VIRTUAL},
+                    {"email": "otra@example.com", "nombre": "Otra", "apellido": "Persona"},
+                )
+            with self.assertRaises(services_mod.TurnoNoDisponible):
+                guardar_turno_con_paciente(
+                    self.psicologo,
+                    {"fecha": self.fecha, "hora": time(9), "modalidad": Turno.MODALIDAD_VIRTUAL,
+                     "estado": Turno.ESTADO_PENDIENTE, "precio": Decimal("1")},
+                    paciente=self.paciente,
+                    paciente_de_cartera=True,
+                )
+            filas = services_mod.previsualizar_serie(self.psicologo, [self.fecha], time(9))
+            self.assertEqual(filas[0]["conflicto"], services_mod.CONFLICTO_RETENCION)
+            turnos, retenciones = turnos_en_rango(self.psicologo, self.fecha, self.fecha)
+            self.assertEqual([t.pk for t in retenciones], [turno.pk])
+            self.assertEqual(turnos, [])
+
+        datos = services_mod.filtrar_turnos_psicologo(self.psicologo)
+        self.assertNotIn(turno, list(datos["turnos"]))
+        self.assertEqual(datos["resumen"]["total"], 0)
+        self.assertNotIn(turno.paciente, services_mod.pacientes_del_psicologo(self.psicologo))
+        Turno.objects.filter(pk=turno.pk).update(creado_en=self.ahora - timedelta(days=2))
+        self.assertNotIn(turno, list(services_mod.turnos_para_reconfirmar(self.fecha)))
+        self.client.force_login(self.psicologo)
+        self.assertNotContains(self.client.get(reverse("turnos:agenda")), "Lucía")
+
+    # -- vencimiento -------------------------------------------------------
+
+    def test_vencido_se_libera_al_reservar_otro(self):
+        _respuesta, turno = self._reservar_con_pago()
+        pago = turno.pagos.get()
+        with self._en(timedelta(minutes=22)):
+            self.assertIn(time(9), horarios_disponibles(self.psicologo, self.fecha))
+            nueva, _tipo = services_mod.reservar_turno_publico(
+                self.psicologo,
+                {"fecha": self.fecha, "hora": time(9), "modalidad": Turno.MODALIDAD_VIRTUAL},
+                {"email": "otra@example.com", "nombre": "Otra", "apellido": "Persona"},
+            )
+        self.assertEqual(nueva.estado, Turno.ESTADO_POR_VERIFICAR)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_CANCELADO)
+        self.assertTrue(turno.retencion_liberada)
+        pago.refresh_from_db()
+        self.assertEqual(pago.estado, Pago.ESTADO_VENCIDO)
+        evento = pago.eventos.get()
+        self.assertEqual(
+            (evento.estado_anterior, evento.estado_nuevo, evento.origen),
+            (Pago.ESTADO_PENDIENTE, Pago.ESTADO_VENCIDO, EventoPago.ORIGEN_VENCIMIENTO),
+        )
+        # Nunca fue un turno: ni el profesional ni el paciente lo ven.
+        self.assertNotIn(turno, list(services_mod.filtrar_turnos_psicologo(self.psicologo)["turnos"]))
+        self.assertNotIn(turno.paciente, services_mod.pacientes_del_psicologo(self.psicologo))
+        datos_paciente = services_mod.datos_agenda_paciente(turno.paciente)
+        self.assertEqual(datos_paciente["turnos"], [])
+        self.assertEqual(datos_paciente["pendientes_pago"], [])
+        turnos, retenciones = turnos_en_rango(self.psicologo, self.fecha, self.fecha)
+        self.assertNotIn(turno.pk, [t.pk for t in [*turnos, *retenciones]])
+
+    def test_vencido_se_libera_al_crear_turno_el_profesional(self):
+        _respuesta, turno = self._reservar_con_pago()
+        with self._en(timedelta(minutes=22)):
+            nuevo = guardar_turno_con_paciente(
+                self.psicologo,
+                {"fecha": self.fecha, "hora": time(9), "modalidad": Turno.MODALIDAD_VIRTUAL,
+                 "estado": Turno.ESTADO_PENDIENTE, "precio": Decimal("1")},
+                paciente=self.paciente,
+                paciente_de_cartera=True,
+            )
+        self.assertEqual(nuevo.estado, Turno.ESTADO_PENDIENTE)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_CANCELADO)
+
+    def test_comando_libera_vencidos_con_y_sin_dry_run(self):
+        _respuesta, turno = self._reservar_con_pago()
+        with self._en(timedelta(minutes=22)):
+            salida = StringIO()
+            call_command("limpiar_retenciones", "--dry-run", stdout=salida)
+            self.assertIn("se liberarían 1 reserva(s) pendiente(s) de pago", salida.getvalue())
+            turno.refresh_from_db()
+            self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+            self.assertEqual(turno.pagos.get().estado, Pago.ESTADO_PENDIENTE)
+
+            salida = StringIO()
+            call_command("limpiar_retenciones", stdout=salida)
+            self.assertIn("Liberadas 1 reserva(s) pendiente(s) de pago", salida.getvalue())
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_CANCELADO)
+        self.assertEqual(turno.pagos.get().estado, Pago.ESTADO_VENCIDO)
+
+    def test_comando_no_toca_los_vigentes(self):
+        _respuesta, turno = self._reservar_con_pago()
+        with self._en(timedelta(minutes=10)):
+            salida = StringIO()
+            call_command("limpiar_retenciones", stdout=salida)
+            self.assertIn("Liberadas 0 reserva(s)", salida.getvalue())
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+
+    def test_pago_en_proceso_no_se_vence_y_sigue_ocupando(self):
+        _respuesta, turno = self._reservar_con_pago()
+        pago = turno.pagos.get()
+        cambiar_estado_pago(pago, Pago.ESTADO_EN_PROCESO, EventoPago.ORIGEN_WEBHOOK)
+        with self._en(timedelta(minutes=40)):
+            self.assertEqual(services_mod.liberar_pagos_vencidos(), 0)
+            self.assertNotIn(time(9), horarios_disponibles(self.psicologo, self.fecha))
+        turno.refresh_from_db()
+        pago.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertEqual(pago.estado, Pago.ESTADO_EN_PROCESO)
+
+    def test_pago_rechazado_vencido_libera_el_turno_y_deja_el_pago(self):
+        _respuesta, turno = self._reservar_con_pago()
+        pago = turno.pagos.get()
+        cambiar_estado_pago(pago, Pago.ESTADO_RECHAZADO, EventoPago.ORIGEN_WEBHOOK)
+        with self._en(timedelta(minutes=22)):
+            self.assertEqual(services_mod.liberar_pagos_vencidos(), 1)
+        turno.refresh_from_db()
+        pago.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_CANCELADO)
+        self.assertEqual(pago.estado, Pago.ESTADO_RECHAZADO)
+
+    # -- confirmar_turno_pagado --------------------------------------------
+
+    def test_confirmar_turno_pagado_feliz_e_idempotente(self):
+        _respuesta, turno = self._reservar_con_pago()
+        with self._en(timedelta(minutes=5)):
+            resultado, confirmado = services_mod.confirmar_turno_pagado(turno)
+            self.assertEqual(resultado, services_mod.PAGO_TURNO_CONFIRMADO)
+            self.assertEqual(confirmado.estado, Turno.ESTADO_PENDIENTE)
+            self.assertTrue(self.psicologo.pacientes.filter(pk=turno.paciente_id).exists())
+            resultado, _turno = services_mod.confirmar_turno_pagado(turno)
+            self.assertEqual(resultado, services_mod.PAGO_TURNO_YA_CONFIRMADO)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertIn(turno, list(services_mod.filtrar_turnos_psicologo(self.psicologo)["turnos"]))
+
+    def test_confirmar_turno_pagado_vencido_con_el_horario_tomado(self):
+        _respuesta, turno = self._reservar_con_pago()
+        with self._en(timedelta(minutes=22)):
+            services_mod.reservar_turno_publico(
+                self.psicologo,
+                {"fecha": self.fecha, "hora": time(9), "modalidad": Turno.MODALIDAD_VIRTUAL},
+                {"email": "otra@example.com", "nombre": "Otra", "apellido": "Persona"},
+            )
+            resultado, _turno = services_mod.confirmar_turno_pagado(turno)
+        self.assertEqual(resultado, services_mod.PAGO_TURNO_NO_DISPONIBLE)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_CANCELADO)
+        self.assertFalse(self.psicologo.pacientes.filter(pk=turno.paciente_id).exists())
+
+    def test_confirmar_turno_pagado_vencido_sin_liberar_con_superposicion(self):
+        _respuesta, turno = self._reservar_con_pago()
+        # Otro turno que se superpone (09:30) ocupó el horario mientras tanto.
+        self._turno(self.fecha, time(9, 30), estado=Turno.ESTADO_PENDIENTE)
+        with self._en(timedelta(minutes=22)):
+            resultado, _turno = services_mod.confirmar_turno_pagado(turno)
+        self.assertEqual(resultado, services_mod.PAGO_TURNO_NO_DISPONIBLE)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+
+    def test_confirmar_turno_pagado_vencido_con_el_horario_libre_confirma(self):
+        _respuesta, turno = self._reservar_con_pago()
+        with self._en(timedelta(minutes=22)):
+            resultado, _turno = services_mod.confirmar_turno_pagado(turno)
+        self.assertEqual(resultado, services_mod.PAGO_TURNO_CONFIRMADO)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+
+    # -- el paciente --------------------------------------------------------
+
+    def _pendiente_del_paciente_logueado(self):
+        self.client.force_login(self.paciente)
+        self._elegir("10:00")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(self._url("reserva_confirmar"))
+        return Turno.objects.get(psicologo=self.psicologo, hora=time(10))
+
+    def test_paciente_ve_el_pendiente_de_pago_en_mis_turnos(self):
+        turno = self._pendiente_del_paciente_logueado()
+        r = self.client.get(reverse("turnos:agenda"))
+        self.assertContains(r, "Reservas pendientes de pago")
+        self.assertContains(r, "Pendiente de pago")
+        hora_limite = timezone.localtime(turno.retenido_hasta).strftime("%H:%M")
+        self.assertContains(r, f"Completá el pago antes de las {hora_limite} o el horario se libera")
+        self.assertContains(r, reverse("turnos:cancelar_turno_paciente", args=[turno.pk]))
+        self.assertNotContains(r, reverse("turnos:reprogramar_turno_paciente", args=[turno.pk]))
+        # Reprogramarlo no está permitido (no es un turno todavía).
+        self.assertEqual(
+            self.client.get(reverse("turnos:reprogramar_turno_paciente", args=[turno.pk])).status_code,
+            404,
+        )
+
+    def test_paciente_con_pago_en_proceso_no_ve_cancelar(self):
+        turno = self._pendiente_del_paciente_logueado()
+        cambiar_estado_pago(turno.pagos.get(), Pago.ESTADO_EN_PROCESO, EventoPago.ORIGEN_WEBHOOK)
+        r = self.client.get(reverse("turnos:agenda"))
+        self.assertContains(r, "Mercado Pago está procesando tu pago")
+        self.assertNotContains(r, reverse("turnos:cancelar_turno_paciente", args=[turno.pk]))
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(reverse("turnos:cancelar_turno_paciente", args=[turno.pk]))
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+
+    def test_vencido_no_aparece_en_mis_turnos(self):
+        self._pendiente_del_paciente_logueado()
+        with self._en(timedelta(minutes=25)):
+            r = self.client.get(reverse("turnos:agenda"))
+        self.assertNotContains(r, "Reservas pendientes de pago")
+
+    def test_paciente_cancela_el_pendiente_de_pago(self):
+        turno = self._pendiente_del_paciente_logueado()
+        url = reverse("turnos:cancelar_turno_paciente", args=[turno.pk])
+        self.assertContains(self.client.get(url), "Sí, cancelar la reserva")
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(url)
+        self.assertRedirects(r, reverse("turnos:agenda"), fetch_redirect_response=False)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_CANCELADO)
+        self.assertTrue(turno.retencion_liberada)
+        pago = turno.pagos.get()
+        self.assertEqual(pago.estado, Pago.ESTADO_CANCELADO)
+        evento = pago.eventos.get()
+        self.assertEqual(evento.origen, EventoPago.ORIGEN_SISTEMA)
+        self.assertEqual(evento.actor_id, self.paciente.pk)
+        self.assertIn(time(10), horarios_disponibles(self.psicologo, self.fecha))
+        # El profesional nunca se enteró de la reserva: no se le avisa.
+        self.assertEqual(mail.outbox, [])
+
+    def test_otro_paciente_no_puede_cancelar_el_pendiente(self):
+        turno = self._pendiente_del_paciente_logueado()
+        self.client.force_login(self.paciente_ajeno)
+        url = reverse("turnos:cancelar_turno_paciente", args=[turno.pk])
+        self.assertEqual(self.client.post(url).status_code, 404)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+
+    # -- borrado -------------------------------------------------------------
+
+    def test_eliminar_turno_con_pagos_no_da_500_y_no_lo_borra(self):
+        _respuesta, turno = self._reservar_con_pago()
+        services_mod.confirmar_turno_pagado(turno)
+        self.client.force_login(self.psicologo)
+        r = self.client.post(reverse("turnos:eliminar_turno", args=[turno.pk]), follow=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "Este turno tiene pagos registrados: cancelalo en lugar de eliminarlo")
+        self.assertTrue(Turno.objects.filter(pk=turno.pk).exists())
+
+    def test_clean_no_exige_cartera_en_pendiente_pago(self):
+        turno = Turno(
+            psicologo=self.psicologo, paciente=self.paciente_ajeno, fecha=self.fecha,
+            hora=time(9), modalidad=Turno.MODALIDAD_VIRTUAL, precio=Decimal("1"),
+            estado=Turno.ESTADO_PENDIENTE_PAGO,
+            retenido_hasta=self.ahora + timedelta(minutes=20),
+        )
+        turno.full_clean()
+        turno.save()
+
+
+@override_settings(MP_HABILITADO=True)
+class ReservaConPagoRevisionTests(_ReservaConPagoMixin, TestCase):
+    """Revisión de P2: cuenta nueva, orden de locks y carreras con el Pago."""
+
+    def _retencion_directa(self, hora, paciente=None):
+        turno = Turno.objects.create(
+            psicologo=self.psicologo, paciente=paciente or self.paciente,
+            fecha=self.fecha, hora=hora, modalidad=Turno.MODALIDAD_VIRTUAL,
+            precio=Decimal("20000"), estado=Turno.ESTADO_PENDIENTE_PAGO,
+            retenido_hasta=self.ahora + timedelta(minutes=20),
+        )
+        crear_pago(turno, Decimal("5000"), "ARS")
+        return turno
+
+    # -- 1. cuenta nueva ----------------------------------------------------
+
+    def test_cuenta_nueva_con_pago_recibe_solo_el_link_de_contrasena(self):
+        respuesta, turno = self._reservar_con_pago()
+        self.assertContains(respuesta, "crear tu contraseña")
+        paciente = turno.paciente
+        self.assertFalse(paciente.has_usable_password())
+        self.assertEqual(len(mail.outbox), 1)
+        aviso = mail.outbox[0]
+        self.assertEqual(aviso.to, [paciente.email])
+        self.assertEqual(aviso.subject, "Creá tu contraseña de Psiquito")
+        self.assertIsNotNone(RE_LINK_CONTRASENA.search(aviso.body))
+        # Sin datos del turno ni del profesional.
+        for dato in ("Ana Horarios", "09:00", "quedó reservado", "$"):
+            self.assertNotIn(dato, aviso.body)
+        # P4 sabe que tiene que mandar el link de nuevo con el aviso post-pago.
+        self.assertFalse(Paciente.objects.get(pk=paciente.pk).has_usable_password())
+
+    def test_paciente_existente_con_pago_no_recibe_mails(self):
+        self._pedir_reserva(email=self.paciente.email)
+        with self._en(timedelta(minutes=1)):
+            respuesta = self._confirmar_desde_el_mail()
+        self.assertContains(respuesta, "falta el pago")
+        self.assertNotContains(respuesta, "crear tu contraseña")
+        self.assertEqual(mail.outbox, [])
+        turno = Turno.objects.get(psicologo=self.psicologo, hora=time(9))
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+
+    # -- 2. carreras con el pago -------------------------------------------
+
+    def test_pago_aprobado_antes_del_barrido_no_se_vence(self):
+        turno = self._retencion_directa(time(9))
+        pago = turno.pagos.get()
+        cambiar_estado_pago(pago, Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK)
+        with self._en(timedelta(minutes=30)):
+            self.assertEqual(services_mod.liberar_pagos_vencidos(), 0)
+        turno.refresh_from_db()
+        pago.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertEqual(pago.estado, Pago.ESTADO_APROBADO)
+
+    def test_pago_que_cambia_despues_de_elegir_candidatos_no_se_libera(self):
+        # Simula la carrera: el turno ya fue elegido como vencido y, antes de
+        # bloquear sus pagos, el webhook lo aprobó.
+        turno = self._retencion_directa(time(9))
+        cambiar_estado_pago(turno.pagos.get(), Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK)
+        with transaction.atomic():
+            liberado = services_mod._liberar_pendiente_pago(
+                Turno.objects.select_for_update().get(pk=turno.pk),
+                Pago.ESTADO_VENCIDO, EventoPago.ORIGEN_VENCIMIENTO,
+            )
+        self.assertFalse(liberado)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertFalse(turno.retencion_liberada)
+
+    def test_paciente_no_cancela_con_pago_aprobado(self):
+        turno = self._retencion_directa(time(9))
+        cambiar_estado_pago(turno.pagos.get(), Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK)
+        with self.assertRaises(services_mod.CambioNoPermitido):
+            services_mod.cancelar_pendiente_pago_paciente(turno, self.paciente)
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+
+    def _cambiar_estado_que_falla_para(self, pago_fallido):
+        real = services_mod.cambiar_estado_pago
+
+        def falso(pago, nuevo_estado, *args, **kwargs):
+            if pago_fallido is None or pago.pk == pago_fallido.pk:
+                raise TransicionPagoInvalida(pago.estado, nuevo_estado)
+            return real(pago, nuevo_estado, *args, **kwargs)
+
+        return mock.patch.object(services_mod, "cambiar_estado_pago", side_effect=falso)
+
+    def test_transicion_invalida_en_un_turno_no_rompe_el_barrido(self):
+        conflictivo = self._retencion_directa(time(9))
+        normal = self._retencion_directa(time(10))
+        with self._cambiar_estado_que_falla_para(conflictivo.pagos.get()):
+            with self._en(timedelta(minutes=30)), self.assertLogs("pagos", "WARNING") as logs:
+                self.assertEqual(services_mod.liberar_pagos_vencidos(), 1)
+        conflictivo.refresh_from_db()
+        normal.refresh_from_db()
+        # El conflictivo queda como estaba (savepoint revertido), el otro se libera.
+        self.assertEqual(conflictivo.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertFalse(conflictivo.retencion_liberada)
+        self.assertEqual(conflictivo.pagos.get().estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual(normal.estado, Turno.ESTADO_CANCELADO)
+        self.assertEqual(normal.pagos.get().estado, Pago.ESTADO_VENCIDO)
+        texto = "\n".join(logs.output)
+        self.assertIn(f"turno {conflictivo.pk}", texto)
+        self.assertNotIn(self.paciente.email, texto)
+
+    def test_transicion_invalida_no_rompe_la_reserva_de_otra_persona(self):
+        self._retencion_directa(time(9))
+        with self._cambiar_estado_que_falla_para(None):
+            with self._en(timedelta(minutes=30)), self.assertLogs("pagos", "WARNING"):
+                nueva, _tipo = services_mod.reservar_turno_publico(
+                    self.psicologo,
+                    {"fecha": self.fecha, "hora": time(10), "modalidad": Turno.MODALIDAD_VIRTUAL},
+                    {"email": "otra@example.com", "nombre": "Otra", "apellido": "Persona"},
+                )
+        self.assertEqual(nueva.estado, Turno.ESTADO_POR_VERIFICAR)
+
+    def test_transicion_invalida_en_la_cancelacion_del_paciente_no_da_500(self):
+        turno = self._retencion_directa(time(9))
+        self.client.force_login(self.paciente)
+        url = reverse("turnos:cancelar_turno_paciente", args=[turno.pk])
+        with self._cambiar_estado_que_falla_para(None), self.assertLogs("pagos", "WARNING"):
+            r = self.client.post(url, follow=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "no pudimos cancelar la reserva")
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertEqual(turno.pagos.get().estado, Pago.ESTADO_PENDIENTE)
+
+    def test_confirmar_turno_pagado_bloquea_el_pago_del_turno(self):
+        turno = self._retencion_directa(time(9))
+        otro = self._retencion_directa(time(10))
+        resultado, _ = services_mod.confirmar_turno_pagado(turno, pago=otro.pagos.get())
+        self.assertEqual(resultado, services_mod.PAGO_TURNO_NO_DISPONIBLE)
+        resultado, _ = services_mod.confirmar_turno_pagado(turno, pago=turno.pagos.get())
+        self.assertEqual(resultado, services_mod.PAGO_TURNO_CONFIRMADO)
+
+    # -- 3. aviso con el pago en proceso -------------------------------------
+
+    def test_verificar_y_reserva_confirmada_respetan_pago_en_proceso(self):
+        self._pedir_reserva()
+        link = RE_LINK_VERIFICAR.search(mail.outbox[-1].body).group(1)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(link)
+        turno = Turno.objects.get(psicologo=self.psicologo, hora=time(9))
+        self.assertContains(self.client.get(link), "Completá el pago antes de las")
+        cambiar_estado_pago(turno.pagos.get(), Pago.ESTADO_EN_PROCESO, EventoPago.ORIGEN_WEBHOOK)
+        r = self.client.get(link)
+        self.assertContains(r, "Mercado Pago está procesando tu pago")
+        self.assertNotContains(r, "Completá el pago antes de las")
+
+        respuesta = render_to_string(
+            "turnos/reserva_confirmada.html",
+            {"turno": services_mod.anotar_pago_en_proceso(turno),
+             "psicologo": self.psicologo, "pendiente_pago": True},
+        )
+        self.assertIn("Mercado Pago está procesando tu pago", respuesta)
+        self.assertNotIn("Completá el pago antes de las", respuesta)

@@ -13,23 +13,36 @@ from .config import (
     validar_config_mp,
     validar_entero,
     validar_site_url_produccion,
+    validar_site_url_sin_debug,
     validar_statement_descriptor,
 )
 from .logging_filters import OCULTO, OcultarSecretosMP
 from .models import ConfiguracionCobro, EventoPago, Pago, configuracion_de
-from .services import cambiar_estado_pago
+from .services import (
+    TRANSICIONES_PAGO,
+    TransicionPagoInvalida,
+    cambiar_estado_pago,
+    crear_pago,
+    guardar_configuracion_cobro,
+)
 
 TOKEN_PRUEBA = "TEST-0000000000000000-000000-ejemplofalso00000000000000-000000000"
 TOKEN_APP_USR = "APP_USR-0000000000000000-000000-ejemplofalso00000000000000-000000000"
 
 
 class ValidarConfigMPTests(SimpleTestCase):
-    def test_sin_token_ni_secret_queda_deshabilitado(self):
+    def test_sin_token_ni_secret_queda_deshabilitado_en_prueba(self):
         self.assertFalse(validar_config_mp("prueba", "", ""))
-        self.assertFalse(validar_config_mp("produccion", "", ""))
 
-    def test_token_sin_secret_queda_deshabilitado(self):
+    def test_token_sin_secret_queda_deshabilitado_en_prueba(self):
         self.assertFalse(validar_config_mp("prueba", TOKEN_PRUEBA, ""))
+
+    def test_produccion_sin_token_o_sin_secret_es_error(self):
+        for token, secret in (("", ""), (TOKEN_APP_USR, ""), ("", "secreto")):
+            with self.assertRaises(ImproperlyConfigured) as ctx:
+                validar_config_mp("produccion", token, secret)
+            self.assertNotIn(TOKEN_APP_USR, str(ctx.exception))
+            self.assertNotIn("secreto", str(ctx.exception))
 
     def test_prueba_con_token_test_habilita(self):
         self.assertTrue(validar_config_mp("prueba", TOKEN_PRUEBA, "secreto"))
@@ -74,6 +87,12 @@ class ValidarConfigMPTests(SimpleTestCase):
         for valor in ("14", "61", "veinte", None):
             with self.assertRaises(ImproperlyConfigured):
                 validar_entero("N", valor, 15, 60)
+
+    def test_site_url_sin_debug_exige_https(self):
+        validar_site_url_sin_debug(False, "https://example.com")
+        validar_site_url_sin_debug(True, "http://127.0.0.1:8000")
+        with self.assertRaises(ImproperlyConfigured):
+            validar_site_url_sin_debug(False, "http://example.com")
 
     def test_site_url_en_produccion_exige_https(self):
         validar_site_url_produccion("produccion", "https://example.com")
@@ -280,12 +299,14 @@ class PagoTests(_ActoresMixin, TestCase):
         self.assertEqual(self.pago.eventos.count(), 1)
 
     def test_cambiar_estado_registra_actor(self):
+        cambiar_estado_pago(self.pago, Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK)
         evento = cambiar_estado_pago(
             self.pago, Pago.ESTADO_DEVUELTO, EventoPago.ORIGEN_DEVOLUCION_MANUAL,
             actor=self.psicologo, detalle="Devolución pedida por el profesional",
             monto_devuelto=Decimal("5000"),
         )
         self.assertEqual(evento.actor_id, self.psicologo.pk)
+        self.assertEqual(evento.estado_anterior, Pago.ESTADO_APROBADO)
         self.pago.refresh_from_db()
         self.assertEqual(self.pago.monto_devuelto, Decimal("5000"))
 
@@ -351,3 +372,127 @@ class TurnoUuidTests(_ActoresMixin, TestCase):
 
         self.assertEqual(etiqueta_estado("pendiente_pago"), "Pendiente de pago")
         self.assertEqual(etiqueta_estado("realizado"), "Asistió")
+
+
+class TransicionesPagoTests(_ActoresMixin, TestCase):
+    """Contract of ``cambiar_estado_pago``: only the allowed transitions."""
+
+    def setUp(self):
+        self._crear_actores()
+        self.turno = self._crear_turno()
+
+    def _pago_en(self, estado):
+        return Pago.objects.create(
+            turno=self.turno, psicologo=self.psicologo, monto=Decimal("5000"), estado=estado
+        )
+
+    def test_mapa_cubre_todos_los_estados(self):
+        self.assertEqual(set(TRANSICIONES_PAGO), {e for e, _ in Pago.ESTADO_CHOICES})
+
+    def test_transiciones_permitidas_y_prohibidas(self):
+        todos = [e for e, _ in Pago.ESTADO_CHOICES]
+        for anterior in todos:
+            for nuevo in todos:
+                if nuevo == anterior:
+                    continue
+                with self.subTest(anterior=anterior, nuevo=nuevo):
+                    pago = self._pago_en(anterior)
+                    if nuevo in TRANSICIONES_PAGO[anterior]:
+                        evento = cambiar_estado_pago(pago, nuevo, EventoPago.ORIGEN_SISTEMA)
+                        self.assertEqual(evento.estado_anterior, anterior)
+                        pago.refresh_from_db()
+                        self.assertEqual(pago.estado, nuevo)
+                    else:
+                        with self.assertRaises(TransicionPagoInvalida):
+                            cambiar_estado_pago(pago, nuevo, EventoPago.ORIGEN_SISTEMA)
+                        pago.refresh_from_db()
+                        self.assertEqual(pago.estado, anterior)
+                        self.assertFalse(pago.eventos.exists())
+
+    def test_ejemplos_del_contrato(self):
+        permitido = TRANSICIONES_PAGO
+        self.assertIn(Pago.ESTADO_APROBADO, permitido[Pago.ESTADO_RECHAZADO])
+        self.assertIn(Pago.ESTADO_A_DEVOLVER, permitido[Pago.ESTADO_VENCIDO])
+        self.assertIn(Pago.ESTADO_APROBADO, permitido[Pago.ESTADO_CANCELADO])
+        self.assertEqual(permitido[Pago.ESTADO_DEVUELTO], frozenset())
+        self.assertNotIn(Pago.ESTADO_VENCIDO, permitido[Pago.ESTADO_RECHAZADO])
+
+    def test_aprobado_no_vuelve_a_pendiente(self):
+        pago = self._pago_en(Pago.ESTADO_PENDIENTE)
+        cambiar_estado_pago(pago, Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK)
+        with self.assertRaises(TransicionPagoInvalida):
+            cambiar_estado_pago(pago, Pago.ESTADO_PENDIENTE, EventoPago.ORIGEN_WEBHOOK)
+        pago.refresh_from_db()
+        self.assertEqual(pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(pago.eventos.count(), 1)
+
+    def test_valida_contra_el_estado_guardado_no_la_copia_vieja(self):
+        pago = self._pago_en(Pago.ESTADO_PENDIENTE)
+        copia_vieja = Pago.objects.get(pk=pago.pk)
+        cambiar_estado_pago(pago, Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK)
+        # La copia todavía dice "pendiente", pero en la base está aprobado.
+        self.assertEqual(copia_vieja.estado, Pago.ESTADO_PENDIENTE)
+        with self.assertRaises(TransicionPagoInvalida):
+            cambiar_estado_pago(copia_vieja, Pago.ESTADO_VENCIDO, EventoPago.ORIGEN_VENCIMIENTO)
+        evento = cambiar_estado_pago(
+            copia_vieja, Pago.ESTADO_DEVUELTO, EventoPago.ORIGEN_DEVOLUCION_MANUAL
+        )
+        self.assertEqual(evento.estado_anterior, Pago.ESTADO_APROBADO)
+
+    def test_mismo_estado_con_campos_actualiza_sin_validar_transicion(self):
+        pago = self._pago_en(Pago.ESTADO_DEVUELTO)
+        evento = cambiar_estado_pago(
+            pago, Pago.ESTADO_DEVUELTO, EventoPago.ORIGEN_WEBHOOK, detalle_estado="refunded"
+        )
+        self.assertIsNotNone(evento)
+        pago.refresh_from_db()
+        self.assertEqual(pago.detalle_estado, "refunded")
+
+
+class CrearPagoTests(_ActoresMixin, TestCase):
+    def setUp(self):
+        self._crear_actores()
+        self.turno = self._crear_turno()
+        self.otro_psicologo = Psicologo.objects.create_user(
+            username="dr_otro_pagos",
+            email="dr_otro_pagos@example.com",
+            password="ClaveSegura123!",
+            dni="61000003",
+            matricula="MN-6002",
+        )
+
+    def test_clean_exige_el_psicologo_del_turno(self):
+        pago = Pago(turno=self.turno, psicologo=self.otro_psicologo, monto=Decimal("1"))
+        with self.assertRaises(ValidationError) as ctx:
+            pago.full_clean()
+        self.assertIn("psicologo", ctx.exception.message_dict)
+        Pago(turno=self.turno, psicologo=self.psicologo, monto=Decimal("1")).full_clean()
+
+    def test_crear_pago_usa_el_psicologo_del_turno(self):
+        pago = crear_pago(self.turno, Decimal("5000.00"), "ARS")
+        self.assertEqual(pago.psicologo_id, self.turno.psicologo_id)
+        self.assertEqual(pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual(pago.monto, Decimal("5000.00"))
+
+    def test_guardar_configuracion_valida(self):
+        config = ConfiguracionCobro(psicologo=self.psicologo, modo="sena_fija")
+        with self.assertRaises(ValidationError):
+            guardar_configuracion_cobro(config)
+        self.assertFalse(ConfiguracionCobro.objects.exists())
+        config.monto_fijo = Decimal("3000")
+        guardar_configuracion_cobro(config)
+        self.assertTrue(ConfiguracionCobro.objects.filter(pk=config.pk).exists())
+
+
+class LoggingConFiltroTests(SimpleTestCase):
+    def test_handlers_de_raiz_y_django_ocultan_secretos(self):
+        for nombre in ("", "django", "pagos"):
+            logger = logging.getLogger(nombre)
+            with self.subTest(logger=nombre or "root"):
+                self.assertTrue(logger.handlers)
+                for handler in logger.handlers:
+                    self.assertTrue(
+                        any(isinstance(f, OcultarSecretosMP) for f in handler.filters),
+                        handler,
+                    )
+        self.assertFalse(logging.getLogger("django").propagate)
