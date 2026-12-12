@@ -1,0 +1,27 @@
+{# Gráfico de barras como tabla: la barra es decorativa, el número va en texto. #}
+{# Recibe: filas (etiqueta, barra en %, cantidad), vacio y, opcional, titulo. #}
+{% if filas %}
+  <table class="analisis-barras">
+    {% if titulo %}<caption class="visually-hidden">{{ titulo }}</caption>{% endif %}
+    <thead class="visually-hidden">
+      <tr>
+        <th scope="col">{{ columna|default:"Opción" }}</th>
+        <th scope="col">Gráfico</th>
+        <th scope="col">Turnos</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for fila in filas %}
+        <tr>
+          <th scope="row">{{ fila.etiqueta }}</th>
+          <td class="analisis-barras__celda" aria-hidden="true">
+            <span class="analisis-barras__barra" style="width: {{ fila.barra }}%"></span>
+          </td>
+          <td class="analisis-barras__cantidad">{{ fila.cantidad }} turno{{ fila.cantidad|pluralize }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <div class="empty-state"><p>{{ vacio }}</p></div>
+{% endif %}

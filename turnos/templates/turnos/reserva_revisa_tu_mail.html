@@ -1,0 +1,28 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Revisá tu mail · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Reserva online · Falta confirmar</span>
+{% endblock %}
+
+{% block user_info %}Revisá tu mail{% endblock %}
+
+{% block content %}
+  <section class="card highlight-card" aria-labelledby="titulo-mail">
+    <div class="empty-state">
+      <p class="pasos__actual">Último paso: confirmar desde tu mail</p>
+      <h1 id="titulo-mail"><span aria-hidden="true">✉</span> Revisá tu mail</h1>
+      <p>
+        Te enviamos un mail a <strong>{{ email_enmascarado }}</strong> para confirmar la reserva.
+        Tenés {{ minutos }} minutos.
+      </p>
+      <p class="secondary-cell">
+        Mientras tanto guardamos el horario. El turno queda reservado recién cuando tocás "Confirmar reserva" en el link del mail;
+        si no lo confirmás a tiempo, se libera y vas a tener que elegir otro.
+        Si no te llega, revisá la carpeta de spam.
+      </p>
+      <a href="{% url 'turnos:agenda_publica' psicologo.slug %}" class="btn btn-secondary">Volver a la agenda</a>
+    </div>
+  </section>
+{% endblock %}

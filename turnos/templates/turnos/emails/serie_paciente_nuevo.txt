@@ -1,0 +1,22 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+{{ psicologo }} te agendó {{ cantidad }} sesiones ({{ serie.descripcion }}) a partir del {{ primera|date:"d/m" }}.
+
+Modalidad: {{ serie.get_modalidad_display }}
+Duración: {{ serie.duracion_minutos }} minutos{% if serie.fecha_fin %}
+Última sesión prevista: {{ serie.fecha_fin|date:"d/m/Y" }}{% else %}
+La serie no tiene fecha de fin: las próximas sesiones se van agendando solas.{% endif %}
+
+Fechas agendadas:
+{% for fecha in fechas %}- {{ fecha|date:"l d/m/Y" }} a las {{ serie.hora|time:"H:i" }} hs
+{% endfor %}
+Para ver y gestionar tus turnos, creá tu contraseña:
+{{ url_definir_contrasena }}
+
+Después vas a poder ingresar a Psiquito con este email ({{ paciente.email }}) y la contraseña que elijas.
+
+Si el link ya no funciona, pedí uno nuevo desde "Olvidé mi contraseña":
+{{ url_recuperar }}
+
+Psiquito
+{% endautoescape %}

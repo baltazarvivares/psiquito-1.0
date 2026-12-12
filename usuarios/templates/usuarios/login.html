@@ -1,0 +1,43 @@
+{% extends "usuarios/base_cuenta.html" %}
+
+{% block title %}Ingresar · Psiquito{% endblock %}
+
+{% block content %}
+  <h1>Ingresar a Psiquito</h1>
+  <p class="page-subtitle">Escribí el mail y la contraseña de tu cuenta.</p>
+
+  <form method="post" action="{% url 'usuarios:login' %}" class="cuenta__form">
+    {% csrf_token %}
+    {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+
+    {% if form.non_field_errors %}
+      <div class="form-errors" role="alert" id="login-error">{{ form.non_field_errors }}</div>
+    {% endif %}
+
+    <div class="field">
+      <label for="email">Mail</label>
+      <input type="email" id="email" name="email" autocomplete="email" value="{{ form.email.value|default_if_none:'' }}" maxlength="254" required autofocus{% if form.non_field_errors %} aria-invalid="true" aria-describedby="login-error"{% endif %}>
+      {% if form.email.errors %}
+        <div class="field-error" id="email-error" data-para="email">{{ form.email.errors|striptags }}</div>
+      {% endif %}
+    </div>
+
+    <div class="field">
+      <label for="password">Contraseña</label>
+      <div class="password-input">
+        <input type="password" id="password" name="password" autocomplete="current-password" required{% if form.non_field_errors %} aria-invalid="true" aria-describedby="login-error"{% endif %}>
+        {% include "usuarios/_ojo_contrasena.html" with para="password" %}
+      </div>
+      {% if form.password.errors %}
+        <div class="field-error" id="password-error" data-para="password">{{ form.password.errors|striptags }}</div>
+      {% endif %}
+    </div>
+
+    <button type="submit" class="btn btn-primary btn-lg">Ingresar</button>
+  </form>
+
+  <ul class="cuenta__links">
+    <li><a href="{% url 'usuarios:password_reset' %}">¿Olvidaste tu contraseña?</a></li>
+    <li>¿Sos profesional y no tenés cuenta? <a href="{% url 'usuarios:register' %}">Creá tu cuenta</a></li>
+  </ul>
+{% endblock %}

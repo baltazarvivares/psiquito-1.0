@@ -1,0 +1,46 @@
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Confirmá tu reserva · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Confirmación de reserva</span>
+{% endblock %}
+
+{% block user_info %}{% if request.user.is_authenticated %}{{ request.user }}{% endif %}{% endblock %}
+
+{% block content %}
+  <section class="card highlight-card" aria-labelledby="titulo-reserva">
+    <div class="empty-state">
+      {% if error %}
+        <h1 id="titulo-reserva"><span aria-hidden="true">⚠</span> No pudimos procesar el link</h1>
+        <p>{{ error }}</p>
+      {% else %}
+        <h1 id="titulo-reserva">{% if pendiente %}Confirmá tu reserva{% else %}Tu reserva{% endif %}</h1>
+        {% if turno %}
+          <p>
+            <strong>{{ turno.fecha|date:"l d/m/Y"|capfirst }} a las {{ turno.hora|time:"H:i" }} hs con {{ turno.psicologo }}</strong>
+            · {{ turno.get_modalidad_display }} · {{ turno.precio|pesos }}
+          </p>
+        {% endif %}
+
+        {% if pendiente %}
+          <form method="post" class="inline-form">
+            {% csrf_token %}
+            <p>Tocá el botón para que el turno quede a tu nombre. El horario se guarda {{ minutos }} minutos desde que lo pediste.</p>
+            <button type="submit" class="btn btn-primary btn-lg">Confirmar reserva</button>
+          </form>
+        {% else %}
+          <div class="alert {% if exito %}alert--success{% else %}alert--info{% endif %}">
+            <span class="alert__icono" aria-hidden="true">{% if exito %}✓{% else %}ℹ{% endif %}</span>
+            <span>{{ mensaje }}</span>
+          </div>
+        {% endif %}
+      {% endif %}
+
+      {% if url_agenda and not pendiente and not exito %}
+        <p><a href="{{ url_agenda }}" class="btn btn-primary">Elegir otro horario</a></p>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

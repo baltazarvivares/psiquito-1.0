@@ -1,0 +1,228 @@
+{% extends "base_panel.html" %}
+{% load analisis_formato %}
+
+{% block title %}Análisis · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Análisis</h1>
+      <p class="page-subtitle">Ingresos y estadísticas de tu agenda del {{ a.desde|date:"d/m/Y" }} al {{ a.hasta|date:"d/m/Y" }} ({{ a.dias }} día{{ a.dias|pluralize }}). Solo vos ves estos datos.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  <section class="card" aria-labelledby="titulo-periodo">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-periodo">Elegí qué período ver</h2>
+    </div>
+    <form method="get" action="{% url 'turnos:analisis' %}" class="filters-bar">
+      <div class="field">
+        <label for="analisis-periodo">Período</label>
+        <select id="analisis-periodo" name="periodo" aria-describedby="analisis-periodo-ayuda">
+          {% for valor, etiqueta in periodos %}
+            <option value="{{ valor }}"{% if periodo.periodo == valor %} selected{% endif %}>{{ etiqueta }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="field">
+        <label for="analisis-desde">Desde el día</label>
+        <input type="date" id="analisis-desde" name="desde" value="{{ a.desde|date:'Y-m-d' }}" aria-describedby="analisis-periodo-ayuda">
+      </div>
+      <div class="field">
+        <label for="analisis-hasta">Hasta el día (inclusive)</label>
+        <input type="date" id="analisis-hasta" name="hasta" value="{{ a.hasta|date:'Y-m-d' }}" aria-describedby="analisis-periodo-ayuda">
+      </div>
+      <div class="form-actions form-actions--en-linea">
+        <button type="submit" class="btn btn-primary">Ver período</button>
+        {% if periodo.periodo != 'mes' %}
+          <a href="{% url 'turnos:analisis' %}" class="btn btn-secondary">Volver al mes actual</a>
+        {% endif %}
+      </div>
+    </form>
+    <p class="secondary-cell analisis-ayuda" id="analisis-periodo-ayuda">Para un rango elegí "Rango de fechas" y completá desde y hasta (hasta {{ max_dias }} días). Con "Mes actual" las fechas se ignoran.</p>
+  </section>
+
+  <h2 class="analisis-seccion">Finanzas</h2>
+
+  <section class="stats-grid" aria-label="Ingresos del período">
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Ingresos (según turnos atendidos)</div>
+      <div class="stat-card__value" data-metrica="ingresos">{{ a.ingresos.total|pesos }}</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Ticket promedio</div>
+      <div class="stat-card__value" data-metrica="ticket">{{ a.ingresos.ticket_promedio|pesos }}</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Período anterior ({{ a.comparacion.desde|date:"d/m" }} al {{ a.comparacion.hasta|date:"d/m/Y" }})</div>
+      <div class="stat-card__value" data-metrica="ingresos-anteriores">{{ a.comparacion.anterior|pesos }}</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Variación</div>
+      <div class="stat-card__value" data-metrica="variacion">{{ a.comparacion.diferencia|pesos }}</div>
+      <div class="secondary-cell" data-metrica="variacion-porcentaje">{{ a.comparacion.variacion_porcentaje|porcentaje }}</div>
+    </div>
+  </section>
+  <p class="secondary-cell analisis-ayuda">Los ingresos suman el precio de los <strong>turnos atendidos</strong> (los que marcaste como "Asistió") con fecha en el período ({{ a.ingresos.realizados }} turno{{ a.ingresos.realizados|pluralize }}). No incluyen pendientes, confirmados, ausentes ni cancelados.</p>
+
+  <section class="card">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-ingresos-agrupados">Ingresos por {% if a.ingresos_agrupados.por_dia %}día{% else %}mes{% endif %}</h2>
+    </div>
+    {% if a.ingresos_agrupados.filas %}
+      {# Con scroll horizontal en celular: enfocable y con nombre (axe scrollable-region-focusable). #}
+      <div class="table-wrap" role="region" tabindex="0" aria-labelledby="titulo-ingresos-agrupados">
+        <table class="tabla-analisis">
+          <thead>
+            <tr>
+              <th scope="col">{% if a.ingresos_agrupados.por_dia %}Día{% else %}Mes{% endif %}</th>
+              <th scope="col" class="tabla-analisis__numero">Turnos atendidos</th>
+              <th scope="col" class="tabla-analisis__numero">Ingresos</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for fila in a.ingresos_agrupados.filas %}
+              <tr>
+                <td>{{ fila.etiqueta }}</td>
+                <td class="tabla-analisis__numero">{{ fila.cantidad }}</td>
+                <td class="primary-cell tabla-analisis__numero">{{ fila.total|pesos }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>No hay turnos atendidos en el período.</strong>
+        <p>Los ingresos se calculan con los turnos que marcaste como "Asistió". Probá con otro período o marcá la asistencia desde <a href="{% url 'turnos:agenda' %}">Inicio</a>.</p>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-turnos-atendidos">Turnos atendidos</h2>
+      <a href="{{ url_exportar }}" class="btn btn-secondary" download>Descargar planilla (CSV)</a>
+    </div>
+    <p class="secondary-cell analisis-ayuda">La planilla tiene estos turnos atendidos y se abre con Excel u otra hoja de cálculo.</p>
+    {% if a.turnos_atendidos %}
+      <div class="table-wrap" role="region" tabindex="0" aria-labelledby="titulo-turnos-atendidos">
+        <table class="tabla-analisis">
+          <thead>
+            <tr>
+              <th scope="col">Fecha</th>
+              <th scope="col">Hora</th>
+              <th scope="col">Paciente</th>
+              <th scope="col" class="tabla-analisis__numero">Precio</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for turno in a.turnos_atendidos %}
+              <tr>
+                <td>{{ turno.fecha|date:"d/m/Y" }}</td>
+                <td>{{ turno.hora|time:"H:i" }} hs</td>
+                <td>{{ turno.paciente }}</td>
+                <td class="primary-cell tabla-analisis__numero">{{ turno.precio|pesos }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>No hay turnos atendidos en el período.</strong>
+        <p>Cuando marques un turno como "Asistió", va a aparecer acá.</p>
+      </div>
+    {% endif %}
+  </section>
+
+  <h2 class="analisis-seccion">Estadísticas</h2>
+
+  <section class="stats-grid" aria-label="Reservas del período por estado">
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Reservas</div>
+      <div class="stat-card__value" data-metrica="reservas">{{ a.reservas.total }}</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Sin confirmar</div>
+      <div class="stat-card__value">{{ a.reservas.pendiente }}</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Confirmados</div>
+      <div class="stat-card__value">{{ a.reservas.confirmado }}</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Cancelados</div>
+      <div class="stat-card__value">{{ a.reservas.cancelado }}</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Asistió</div>
+      <div class="stat-card__value">{{ a.reservas.realizado }}</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Ausente</div>
+      <div class="stat-card__value">{{ a.reservas.ausente }}</div>
+    </div>
+  </section>
+
+  <section class="stats-grid" aria-label="Indicadores del período">
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Ausentismo</div>
+      <div class="stat-card__value" data-metrica="ausentismo">{{ a.ausentismo|porcentaje }}</div>
+      <div class="secondary-cell">Ausentes sobre los turnos marcados como "Asistió" o "Ausente".</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Cancelación</div>
+      <div class="stat-card__value" data-metrica="cancelacion">{{ a.cancelacion|porcentaje }}</div>
+      <div class="secondary-cell">Cancelados sobre el total de reservas.</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Ocupación</div>
+      <div class="stat-card__value" data-metrica="ocupacion">{{ a.ocupacion.porcentaje|porcentaje }}</div>
+      <div class="secondary-cell">{{ a.ocupacion.reservados }} de {{ a.ocupacion.disponibles }} minutos de tus horarios (sin bloqueos).</div>
+    </div>
+    <div class="stat-card stat-card--estatica">
+      <div class="stat-card__label">Pacientes atendidos</div>
+      <div class="stat-card__value" data-metrica="pacientes">{{ a.pacientes.total }}</div>
+      <div class="secondary-cell" data-metrica="nuevos-recurrentes">{{ a.pacientes.nuevos }} nuevo{{ a.pacientes.nuevos|pluralize }} · {{ a.pacientes.recurrentes }} recurrente{{ a.pacientes.recurrentes|pluralize }}</div>
+    </div>
+  </section>
+  <p class="secondary-cell analisis-ayuda">Días, horarios y pacientes cuentan los turnos no cancelados. Un paciente es nuevo si su primer turno con vos cae en este período.</p>
+
+  <div class="analisis-grid">
+    <section class="card">
+      <div class="card__header">
+        <h2 class="card__title">Días más pedidos</h2>
+      </div>
+      {% include "turnos/_analisis_barras.html" with filas=a.pedidos.dias vacio="No hay turnos en el período." titulo="Turnos por día de la semana" columna="Día" %}
+    </section>
+
+    <section class="card">
+      <div class="card__header">
+        <h2 class="card__title">Horarios más pedidos</h2>
+      </div>
+      {% include "turnos/_analisis_barras.html" with filas=a.pedidos.horas vacio="No hay turnos en el período." titulo="Turnos por horario" columna="Horario" %}
+    </section>
+
+    <section class="card">
+      <div class="card__header">
+        <h2 class="card__title">Pacientes con más turnos</h2>
+      </div>
+      {% if a.top_pacientes %}
+        <ol class="analisis-top">
+          {% for fila in a.top_pacientes %}
+            <li><span>{{ fila.nombre }}</span> <strong>{{ fila.cantidad }} turno{{ fila.cantidad|pluralize }}</strong></li>
+          {% endfor %}
+        </ol>
+      {% else %}
+        <div class="empty-state"><p>No hay turnos en el período.</p></div>
+      {% endif %}
+    </section>
+  </div>
+{% endblock %}

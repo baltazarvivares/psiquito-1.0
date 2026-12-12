@@ -1,0 +1,2893 @@
+"""Business rules and queries for appointment scheduling."""
+
+import calendar
+import ipaddress
+import logging
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+
+from django.core import signing
+from django.db import IntegrityError, transaction
+from django.db.models import Count, Exists, F, OuterRef, Q, Subquery
+from django.utils.crypto import get_random_string
+from django.utils.text import slugify
+from django.utils import timezone
+
+from .models import (
+    SLUG_ALFABETO_SUFIJO,
+    SLUG_MAX_LENGTH,
+    SLUG_REINTENTOS,
+    Bloqueo,
+    EnvioVerificacionReserva,
+    FichaPaciente,
+    Horario,
+    ObraSocialProfesional,
+    Paciente,
+    Persona,
+    Psicologo,
+    Serie,
+    Turno,
+    clave_matricula,
+    clave_obra_social,
+    generar_slug_psicologo,
+    normalizar_dni,
+    normalizar_email,
+    normalizar_matricula,
+    normalizar_nombre_obra_social,
+    slug_disponible,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+# Turnos reales que ocupan su horario. Las retenciones por verificar lo
+# ocupan solo mientras están vigentes (ver ``q_ocupa_horario``).
+ESTADOS_QUE_RESERVAN_CUPO = tuple(
+    estado for estado in Turno.ESTADOS_TURNO if estado != Turno.ESTADO_CANCELADO
+)
+
+
+def q_ocupa_horario(ahora=None):
+    """Filter of the rows that take their slot right now.
+
+    Active appointments, plus email-verification holds not yet expired.
+    """
+    ahora = ahora or timezone.now()
+    return Q(estado__in=ESTADOS_QUE_RESERVAN_CUPO) | Q(
+        estado=Turno.ESTADO_POR_VERIFICAR, retenido_hasta__gt=ahora
+    )
+
+
+def turnos_reales():
+    """Appointments without the pending email-verification holds."""
+    return Turno.objects.exclude(estado=Turno.ESTADO_POR_VERIFICAR)
+
+
+class PacienteEmailAmbiguo(Exception):
+    """Raised when an email matches multiple patient accounts."""
+
+
+class TurnoNoDisponible(Exception):
+    """Raised when a requested appointment slot can no longer be booked."""
+
+
+class TurnoEnElPasado(Exception):
+    """Raised when a new or rescheduled appointment is in the past."""
+
+
+class CuentaExistente(Exception):
+    """Raised when a new account would reuse an existing email or DNI."""
+
+
+class PacienteFueraDeCartera(Exception):
+    """Raised when the chosen patient is no longer in the psychologist's roster."""
+
+
+def buscar_paciente_en_cartera(email, psicologo):
+    """Find one patient by email only inside the psychologist's roster."""
+    email = normalizar_email(email)
+    propios = list(psicologo.pacientes.filter(email__iexact=email).order_by("pk")[:2])
+    if len(propios) > 1:
+        raise PacienteEmailAmbiguo(
+            "Hay más de un paciente con ese mail en tu cartera."
+        )
+    return propios[0] if propios else None
+
+
+def buscar_paciente_por_email(email):
+    """Find one patient by email among all registered patients."""
+    email = normalizar_email(email)
+    pacientes = list(
+        Paciente.objects.filter(email__iexact=email).order_by("pk")[:2]
+    )
+    if len(pacientes) > 1:
+        raise PacienteEmailAmbiguo(
+            "Hay más de un paciente registrado con ese mail. Contactá al consultorio."
+        )
+    return pacientes[0] if pacientes else None
+
+
+def existe_cuenta_con_email(email):
+    """Return whether any account (patient or professional) uses the email."""
+    return Persona.objects.filter(email__iexact=normalizar_email(email)).exists()
+
+
+def resumen_estados(turnos):
+    """Return appointment totals grouped by status for a queryset."""
+    return turnos.aggregate(
+        total=Count("idTurno"),
+        pendiente=Count("idTurno", filter=Q(estado=Turno.ESTADO_PENDIENTE)),
+        confirmado=Count("idTurno", filter=Q(estado=Turno.ESTADO_CONFIRMADO)),
+        cancelado=Count("idTurno", filter=Q(estado=Turno.ESTADO_CANCELADO)),
+        realizado=Count("idTurno", filter=Q(estado=Turno.ESTADO_REALIZADO)),
+        ausente=Count("idTurno", filter=Q(estado=Turno.ESTADO_AUSENTE)),
+    )
+
+
+def filtrar_turnos_psicologo(psicologo, estado="", fecha="", busqueda=""):
+    """Build the psychologist's private appointment list and its filters."""
+    base_qs = (
+        turnos_reales()
+        .filter(psicologo=psicologo)
+        .select_related("paciente", "serie")
+        .order_by("fecha", "hora")
+    )
+    turnos = base_qs
+    estados_validos = set(Turno.ESTADOS_TURNO)
+    if estado in estados_validos:
+        turnos = turnos.filter(estado=estado)
+    else:
+        estado = ""
+
+    if fecha:
+        turnos = turnos.filter(fecha=fecha)
+
+    if busqueda:
+        turnos = turnos.filter(
+            Q(paciente__first_name__icontains=busqueda)
+            | Q(paciente__last_name__icontains=busqueda)
+            | Q(paciente__username__icontains=busqueda)
+            | Q(paciente__dni__icontains=busqueda)
+            | Q(paciente__email__icontains=busqueda)
+        )
+
+    # Etiqueta que el propio profesional le puso al paciente (sin N+1).
+    turnos = turnos.annotate(
+        obra_social_paciente=Subquery(
+            FichaPaciente.objects.filter(
+                psicologo_id=psicologo.pk, paciente_id=OuterRef("paciente_id")
+            ).values("obra_social__nombre")[:1]
+        )
+    )
+
+    return {
+        "turnos": turnos,
+        "resumen": resumen_estados(base_qs),
+        "estado_filtro": estado,
+    }
+
+
+def datos_agenda_paciente(paciente, estado="", busqueda=""):
+    """Return all of a patient's appointments across their psychologists.
+
+    ``turnos`` is a list annotated by ``anotar_cambios_paciente``.
+    """
+    base_qs = (
+        turnos_reales()
+        .filter(paciente=paciente)
+        .select_related("psicologo", "serie")
+        .order_by("fecha", "hora")
+    )
+    proximo_turno = base_qs.filter(
+        fecha__gte=timezone.localdate(),
+        estado__in=(Turno.ESTADO_PENDIENTE, Turno.ESTADO_CONFIRMADO),
+    ).first()
+
+    turnos = base_qs
+    estados_validos = set(Turno.ESTADOS_TURNO)
+    if estado in estados_validos:
+        turnos = turnos.filter(estado=estado)
+    else:
+        estado = ""
+
+    if busqueda:
+        turnos = turnos.filter(
+            Q(psicologo__first_name__icontains=busqueda)
+            | Q(psicologo__last_name__icontains=busqueda)
+            | Q(psicologo__username__icontains=busqueda)
+            | Q(psicologo__matricula__icontains=busqueda)
+        )
+
+    # Each appointment says whether the patient can cancel/move it online.
+    ahora = timezone.now()
+    turnos = list(turnos)
+    for turno in turnos:
+        anotar_cambios_paciente(turno, ahora)
+
+    return {
+        "turnos": turnos,
+        "resumen": resumen_estados(base_qs),
+        "proximo_turno": proximo_turno,
+        "estado_filtro": estado,
+        "busqueda": busqueda,
+    }
+
+
+# Días hacia adelante (incluido hoy) que muestra la agenda pública.
+DIAS_AGENDA_PUBLICA = 21
+
+
+def _minutos(hora):
+    return hora.hour * 60 + hora.minute
+
+
+def _se_superpone(inicio, fin, intervalos):
+    """Return whether [inicio, fin) overlaps any half-open interval."""
+    return any(
+        inicio < fin_ocupado and inicio_ocupado < fin
+        for inicio_ocupado, fin_ocupado in intervalos
+    )
+
+
+def intervalos_ocupados(psicologo, desde, hasta, excluir_turno_id=None):
+    """Map each date to the (start, end) minutes of its active appointments.
+
+    One query for the whole range. Cancelled appointments and expired
+    email-verification holds free their slot; current holds take it.
+    """
+    turnos = Turno.objects.filter(
+        q_ocupa_horario(),
+        psicologo=psicologo,
+        fecha__range=(desde, hasta),
+    )
+    if excluir_turno_id is not None:
+        turnos = turnos.exclude(pk=excluir_turno_id)
+    ocupados = defaultdict(list)
+    for fecha, hora, duracion in turnos.values_list("fecha", "hora", "duracion_minutos"):
+        inicio = _minutos(hora)
+        ocupados[fecha].append((inicio, inicio + duracion))
+    return ocupados
+
+
+MINUTOS_DIA = 24 * 60
+
+
+def inicio_del_dia(fecha):
+    """Aware datetime of 00:00 (local time) of ``fecha``."""
+    return timezone.make_aware(datetime.combine(fecha, time.min))
+
+
+def intervalo_turno(fecha, hora, duracion_minutos):
+    """Aware ``(inicio, fin)`` of an appointment stored as local date + time."""
+    inicio = timezone.make_aware(datetime.combine(fecha, hora))
+    return inicio, inicio + timedelta(minutes=duracion_minutos)
+
+
+def tramos_diarios(inicio, fin, desde=None, hasta=None):
+    """Split the aware range ``[inicio, fin)`` into per-day local minutes.
+
+    Yields ``(fecha, inicio_min, fin_min)`` with ``0 <= inicio_min < fin_min
+    <= 1440`` for every local date it touches, optionally clipped to
+    ``[desde, hasta]``. A range crossing midnight yields one piece per day; a
+    range ending exactly at 00:00 does not touch that last day.
+    """
+    inicio, fin = timezone.localtime(inicio), timezone.localtime(fin)
+    fecha = inicio.date() if desde is None else max(inicio.date(), desde)
+    ultima = fin.date() if hasta is None else min(fin.date(), hasta)
+    while fecha <= ultima:
+        desde_min = _minutos(inicio) if fecha == inicio.date() else 0
+        hasta_min = _minutos(fin) if fecha == fin.date() else MINUTOS_DIA
+        if desde_min < hasta_min:
+            yield fecha, desde_min, hasta_min
+        fecha += timedelta(days=1)
+
+
+def _bloqueos_que_tocan(psicologo, desde, hasta):
+    """Blocks of the psychologist overlapping the local dates [desde, hasta]."""
+    return Bloqueo.objects.filter(
+        psicologo=psicologo,
+        inicio__lt=inicio_del_dia(hasta + timedelta(days=1)),
+        fin__gt=inicio_del_dia(desde),
+    )
+
+
+def bloqueos_del_rango(psicologo, desde, hasta):
+    """Block objects overlapping the local dates [desde, hasta] (one query)."""
+    return list(_bloqueos_que_tocan(psicologo, desde, hasta).order_by("inicio", "pk"))
+
+
+def bloqueos_en_rango(psicologo, desde, hasta):
+    """Map each date to the (start, end) minutes the professional is NOT available.
+
+    One query. A whole day is ``(0, 1440)``; blocks spanning several days or
+    crossing midnight are split per day. Overlapping blocks are simply listed
+    together: ``_se_superpone`` treats the list as their union.
+    """
+    bloqueos = defaultdict(list)
+    for inicio, fin in _bloqueos_que_tocan(psicologo, desde, hasta).values_list(
+        "inicio", "fin"
+    ):
+        for fecha, desde_min, hasta_min in tramos_diarios(inicio, fin, desde, hasta):
+            bloqueos[fecha].append((desde_min, hasta_min))
+    return bloqueos
+
+
+def bloqueo_en_horario(psicologo, fecha, hora, duracion_minutos):
+    """Return a block overlapping the appointment ``[fecha hora, +duración)``.
+
+    Compared as aware datetimes, so an appointment crossing midnight is also
+    checked against the next day's blocks. ``None`` when the time is free.
+    """
+    inicio, fin = intervalo_turno(fecha, hora, duracion_minutos)
+    return (
+        Bloqueo.objects.filter(psicologo=psicologo, inicio__lt=fin, fin__gt=inicio)
+        .order_by("inicio", "pk")
+        .first()
+    )
+
+
+def mensaje_horario_bloqueado(bloqueo):
+    """Error shown to the psychologist when a time falls inside a block."""
+    motivo = f" ({bloqueo.motivo})" if bloqueo.motivo else ""
+    return (
+        f"Ese horario está bloqueado en tu agenda{motivo}: "
+        f"{bloqueo.rango_legible}. Elegí otro horario o modificá el bloqueo."
+    )
+
+
+ESTADOS_ACTIVOS = (Turno.ESTADO_PENDIENTE, Turno.ESTADO_CONFIRMADO)
+
+
+def turno_en_conflicto(turno, bloqueos):
+    """Whether an active appointment overlaps any of the given blocks."""
+    if turno.estado not in ESTADOS_ACTIVOS:
+        return False
+    inicio, fin = intervalo_turno(turno.fecha, turno.hora, turno.duracion_minutos)
+    return any(b.inicio < fin and inicio < b.fin for b in bloqueos)
+
+
+def turnos_afectados_por_bloqueo(psicologo, inicio, fin):
+    """Active (pending/confirmed) appointments overlapping ``[inicio, fin)``.
+
+    One query: candidates are fetched by date (from the day before, for
+    appointments crossing midnight) and compared exactly in memory.
+    """
+    candidatos = (
+        Turno.objects.filter(
+            psicologo=psicologo,
+            estado__in=ESTADOS_ACTIVOS,
+            fecha__range=(
+                timezone.localtime(inicio).date() - timedelta(days=1),
+                timezone.localtime(fin).date(),
+            ),
+        )
+        .select_related("paciente")
+        .order_by("fecha", "hora", "idTurno")
+    )
+    afectados = []
+    for turno in candidatos:
+        t_inicio, t_fin = intervalo_turno(turno.fecha, turno.hora, turno.duracion_minutos)
+        if t_inicio < fin and inicio < t_fin:
+            afectados.append(turno)
+    return afectados
+
+
+def turnos_nuevos_afectados(psicologo, inicio, fin, bloqueo_actual=None):
+    """Active appointments ``[inicio, fin)`` overlaps that need confirmation.
+
+    For a new block, all the overlapped ones. When editing (``bloqueo_actual``
+    with its stored range) the ones it already overlapped were confirmed when
+    it was saved, so only the appointments the new range adds are returned.
+    """
+    afectados = turnos_afectados_por_bloqueo(psicologo, inicio, fin)
+    if bloqueo_actual is None or bloqueo_actual.pk is None:
+        return afectados
+    previos = {
+        turno.pk
+        for turno in turnos_afectados_por_bloqueo(
+            psicologo, bloqueo_actual.inicio, bloqueo_actual.fin
+        )
+    }
+    return [turno for turno in afectados if turno.pk not in previos]
+
+
+def hay_conflicto_horario(
+    psicologo,
+    fecha,
+    hora,
+    excluir_turno_id=None,
+    estado=Turno.ESTADO_PENDIENTE,
+    duracion_minutos=None,
+):
+    """Check overlap using half-open appointment ranges [start, end)."""
+    if estado == Turno.ESTADO_CANCELADO:
+        return False
+
+    duracion_minutos = (
+        duracion_minutos or psicologo.duracion_turno_minutos
+    )
+    if not 1 <= duracion_minutos <= 1440:
+        raise ValueError("La duración del turno debe estar entre 1 y 1440 minutos.")
+    inicio_solicitado = _minutos(hora)
+    ocupados = intervalos_ocupados(
+        psicologo, fecha, fecha, excluir_turno_id=excluir_turno_id
+    )
+    return _se_superpone(
+        inicio_solicitado, inicio_solicitado + duracion_minutos, ocupados[fecha]
+    )
+
+
+def fecha_hora_esta_en_pasado(fecha, hora):
+    """Return whether a local appointment date and time has already passed."""
+    hoy = timezone.localdate()
+    ahora = timezone.localtime().time().replace(tzinfo=None)
+    return fecha < hoy or (fecha == hoy and hora < ahora)
+
+
+def disponibilidad_en_rango(
+    psicologo, desde, hasta, excluir_turno_id=None, duracion_minutos=None
+):
+    """Return ``{fecha: [free start times]}`` for every date in [desde, hasta].
+
+    Runs a constant number of queries (working blocks + active appointments
+    of the whole range) and compares in memory, with the same half-open
+    overlap rule as ``hay_conflicto_horario``. Past dates/times are never
+    offered. Ranges from ``bloqueos_en_rango`` are subtracted too.
+    ``excluir_turno_id``: appointment being edited, its own slot counts as free.
+    ``duracion_minutos``: slot length (default: the psychologist's current
+    one); a patient moving an appointment keeps its own duration.
+    """
+    hoy = timezone.localdate()
+    dias = {}
+    fecha = desde
+    while fecha <= hasta:
+        dias[fecha] = []
+        fecha += timedelta(days=1)
+
+    duracion = duracion_minutos or psicologo.duracion_turno_minutos
+    desde_efectivo = max(desde, hoy)
+    if not 1 <= duracion <= 1440 or desde_efectivo > hasta:
+        return dias
+
+    bloques_por_dia = defaultdict(list)
+    for dia_semana, inicio, fin in Horario.objects.filter(
+        psicologo=psicologo
+    ).values_list("dia_semana", "horaInicio", "horaFin"):
+        bloques_por_dia[dia_semana].append((_minutos(inicio), _minutos(fin)))
+    if not bloques_por_dia:
+        return dias
+
+    ocupados = intervalos_ocupados(
+        psicologo, desde_efectivo, hasta, excluir_turno_id=excluir_turno_id
+    )
+    bloqueos = bloqueos_en_rango(psicologo, desde_efectivo, hasta)
+    ahora = timezone.localtime().time().replace(tzinfo=None)
+
+    fecha = desde_efectivo
+    while fecha <= hasta:
+        no_disponibles = [*ocupados.get(fecha, ()), *bloqueos.get(fecha, ())]
+        libres = set()
+        for inicio_bloque, fin_bloque in bloques_por_dia.get(fecha.weekday(), ()):
+            inicio = inicio_bloque
+            while inicio + duracion <= fin_bloque:
+                hora_inicio = time(inicio // 60, inicio % 60)
+                en_pasado = fecha == hoy and hora_inicio < ahora
+                if not en_pasado and not _se_superpone(
+                    inicio, inicio + duracion, no_disponibles
+                ):
+                    libres.add(hora_inicio)
+                inicio += duracion
+        dias[fecha] = sorted(libres)
+        fecha += timedelta(days=1)
+    return dias
+
+
+def horarios_disponibles(psicologo, fecha):
+    """Generate free start times inside the psychologist's working blocks."""
+    if fecha < timezone.localdate():
+        return []
+    return disponibilidad_en_rango(psicologo, fecha, fecha)[fecha]
+
+
+def rango_del_mes(primer_dia):
+    """Return ``(first, last)`` dates of the month of ``primer_dia``."""
+    primer_dia = primer_dia.replace(day=1)
+    siguiente = (primer_dia + timedelta(days=32)).replace(day=1)
+    return primer_dia, siguiente - timedelta(days=1)
+
+
+# Meses que el selector de fecha del psicólogo puede consultar hacia atrás y
+# hacia adelante del mes actual (los meses pasados solo sirven para mostrar
+# turnos históricos en edición: no ofrecen horarios).
+MESES_SELECTOR_ATRAS = 12
+MESES_SELECTOR_ADELANTE = 24
+
+
+def _sumar_meses(primer_dia, meses):
+    indice = primer_dia.year * 12 + primer_dia.month - 1 + meses
+    return date(indice // 12, indice % 12 + 1, 1)
+
+
+def meses_permitidos_selector():
+    """Return the first day of the first and last month the selector may ask."""
+    actual = timezone.localdate().replace(day=1)
+    return (
+        _sumar_meses(actual, -MESES_SELECTOR_ATRAS),
+        _sumar_meses(actual, MESES_SELECTOR_ADELANTE),
+    )
+
+
+def disponibilidad_del_mes(psicologo, primer_dia, excluir_turno_id=None):
+    """Free slots of every day of a month as ``{"YYYY-MM-DD": ["HH:MM", ...]}``.
+
+    Same constant number of queries as ``disponibilidad_en_rango``.
+    """
+    desde, hasta = rango_del_mes(primer_dia)
+    dias = disponibilidad_en_rango(
+        psicologo, desde, hasta, excluir_turno_id=excluir_turno_id
+    )
+    return {
+        fecha.isoformat(): [hora.strftime("%H:%M") for hora in libres]
+        for fecha, libres in dias.items()
+    }
+
+
+def ventana_agenda_publica():
+    """Return the (first, last) dates offered by the public agenda."""
+    hoy = timezone.localdate()
+    return hoy, hoy + timedelta(days=DIAS_AGENDA_PUBLICA - 1)
+
+
+def username_para_email(email):
+    """Create an available internal username based on an email address.
+
+    Login is by email; the username only satisfies AbstractUser's unique
+    field, so it is derived from the email's local part.
+    """
+    base = slugify(normalizar_email(email).partition("@")[0])[:130] or "usuario"
+    username = base
+    suffix = 1
+    while Persona.objects.filter(username__iexact=username).exists():
+        username = f"{base[:140]}-{suffix}"
+        suffix += 1
+    return username
+
+
+MENSAJE_CUENTA_EXISTENTE = (
+    "Ya existe una cuenta con ese mail. Iniciá sesión para reservar con tu cuenta."
+)
+MENSAJE_DNI_EXISTENTE = "Ya existe una cuenta con ese DNI."
+# Staff: the email already has an account outside the psychologist's roster
+# (another psychologist's patient, a professional, an account without
+# profile...). One message for every case, so it never reveals the type of
+# account nor anything else about it.
+MENSAJE_EMAIL_YA_REGISTRADO = (
+    "Ese mail ya tiene una cuenta en Psiquito. Si es tu paciente, compartile "
+    "el link de tu agenda para que reserve y quede vinculado/a."
+)
+# Staff, "paciente nuevo": the email already belongs to a patient of the roster.
+MENSAJE_PACIENTE_YA_EN_CARTERA = (
+    "Ese mail ya es de un paciente de tu cartera. Elegilo en \"Paciente existente\"."
+)
+MENSAJE_PACIENTE_YA_NO_EN_CARTERA = (
+    "Ese paciente no está en tu cartera. Elegí otro o agendalo como paciente nuevo."
+)
+
+
+def _crear_paciente(
+    datos_paciente,
+    email,
+    mensaje_email_existente=MENSAJE_CUENTA_EXISTENTE,
+    con_contrasena=True,
+):
+    """Create a patient account from validated reservation details.
+
+    ``con_contrasena``: store the ``password_hash`` given in the data.
+    Otherwise (public and staff bookings) the account is created with an
+    unusable password and the patient defines it from the email they get.
+    The phone is optional here: the staff form makes it mandatory.
+
+    A concurrent request may create an account with the same email, DNI or
+    username between validation and save. The insert runs in a savepoint so
+    the outer transaction survives, and the IntegrityError is translated to
+    ``CuentaExistente`` (email/DNI) or retried with a new username.
+    """
+    # DNI, género y fecha de nacimiento son opcionales.
+    required_fields = ("nombre", "apellido")
+    if con_contrasena:
+        required_fields += ("password_hash",)
+    if any(not datos_paciente.get(field) for field in required_fields):
+        raise ValueError("Faltan datos obligatorios para crear la cuenta del paciente.")
+
+    fecha_nacimiento = datos_paciente.get("fechaNacimiento") or None
+    if isinstance(fecha_nacimiento, str):
+        fecha_nacimiento = date.fromisoformat(fecha_nacimiento)
+
+    email = normalizar_email(email)
+    dni = normalizar_dni(datos_paciente.get("dni"))
+    for _intento in range(3):
+        paciente = Paciente(
+            username=username_para_email(email),
+            email=email,
+            first_name=datos_paciente["nombre"].strip(),
+            last_name=datos_paciente["apellido"].strip(),
+            dni=dni,
+            genero=datos_paciente.get("genero") or "",
+            telefono=(datos_paciente.get("telefono") or "").strip(),
+            fechaNacimiento=fecha_nacimiento,
+        )
+        if con_contrasena:
+            paciente.password = datos_paciente["password_hash"]
+        else:
+            paciente.set_unusable_password()
+        try:
+            with transaction.atomic():
+                paciente.save()
+        except IntegrityError as exc:
+            if Persona.objects.filter(email__iexact=email).exists():
+                raise CuentaExistente(mensaje_email_existente) from exc
+            if dni and Persona.objects.filter(dni=dni).exists():
+                raise CuentaExistente(MENSAJE_DNI_EXISTENTE) from exc
+            if Persona.objects.filter(username__iexact=paciente.username).exists():
+                continue  # Username taken concurrently: generate another one.
+            raise
+        return paciente
+    raise CuentaExistente("No se pudo crear la cuenta. Intentá nuevamente.")
+
+
+def _crear_paciente_nuevo(psicologo, datos_paciente):
+    """Create the patient account of a staff appointment; never reuse one.
+
+    Existing patients are chosen explicitly (``paciente=``), never resolved
+    by email, so an email that already has an account is always rejected: a
+    patient of the roster -> ``MENSAJE_PACIENTE_YA_EN_CARTERA`` (pick them as
+    existing); any other account -> ``MENSAJE_EMAIL_YA_REGISTRADO`` (not
+    linked nor revealed). The account is created without a usable password
+    (see ``_crear_paciente``): the patient defines it from the email they get.
+    (Anonymous public bookings never create accounts here: see
+    ``reservar_turno_publico``.)
+    """
+    email = normalizar_email(datos_paciente["email"])
+    if psicologo.pacientes.filter(email__iexact=email).exists():
+        raise CuentaExistente(MENSAJE_PACIENTE_YA_EN_CARTERA)
+    if existe_cuenta_con_email(email):
+        raise CuentaExistente(MENSAJE_EMAIL_YA_REGISTRADO)
+    return _crear_paciente(
+        datos_paciente,
+        email,
+        mensaje_email_existente=MENSAJE_EMAIL_YA_REGISTRADO,
+        con_contrasena=False,
+    )
+
+
+def guardar_turno_con_paciente(
+    psicologo,
+    datos_turno,
+    datos_paciente=None,
+    instancia=None,
+    validar_horario=False,
+    paciente=None,
+    paciente_de_cartera=False,
+):
+    """Create the patient if needed and atomically save their appointment.
+
+    Two ways to say who the patient is:
+
+    - ``paciente``: an existing account (its data is never modified). With
+      ``paciente_de_cartera`` (staff choosing from their roster) it must
+      still be in the roster under the lock, else ``PacienteFueraDeCartera``;
+      otherwise (patient booking for themselves) it joins the roster.
+    - ``datos_paciente``: data of a NEW patient, whose account is created
+      (see ``_crear_paciente_nuevo``; staff only).
+
+    Editing (``instancia``) without any of them keeps the current patient.
+    An edited appointment is returned with ``estado_anterior``: its status
+    read under the lock, right before saving (it may differ from the one the
+    form was opened with, e.g. the patient cancelled it meanwhile).
+    """
+    if paciente is None and datos_paciente is None and instancia is None:
+        raise ValueError("Se requiere un paciente o sus datos.")
+    fecha = datos_turno["fecha"]
+    hora = datos_turno["hora"]
+    if isinstance(hora, str):
+        hora = time.fromisoformat(hora)
+    estado = datos_turno.get("estado", Turno.ESTADO_PENDIENTE)
+
+    if instancia is None or (fecha, hora) != (instancia.fecha, instancia.hora):
+        if fecha_hora_esta_en_pasado(fecha, hora):
+            raise TurnoEnElPasado(
+                "No se puede agendar un turno en una fecha u hora pasada."
+            )
+
+    psicologo_id = psicologo.pk
+    # Defined before the transaction: the outer IntegrityError handler uses it
+    # even when the error happens before the duration is resolved (None makes
+    # hay_conflicto_horario fall back to the psychologist's default).
+    duracion = None
+
+    try:
+        with transaction.atomic():
+            psicologo = Psicologo.objects.select_for_update().get(pk=psicologo_id)
+            borrar_retenciones_vencidas(psicologo)
+            if instancia is not None:
+                instancia = Turno.objects.select_for_update().get(
+                    pk=instancia.pk,
+                    psicologo=psicologo,
+                )
+                estado_anterior = instancia.estado
+            horario_igual = (
+                instancia is not None
+                and (fecha, hora) == (instancia.fecha, instancia.hora)
+            )
+            duracion = (
+                instancia.duracion_minutos
+                if horario_igual
+                else psicologo.duracion_turno_minutos
+            )
+            if validar_horario:
+                # Free slots already exclude appointments and blocks.
+                if hora not in horarios_disponibles(psicologo, fecha):
+                    raise TurnoNoDisponible(
+                        "Ese horario ya no está disponible en la agenda del profesional."
+                    )
+            elif estado != Turno.ESTADO_CANCELADO and not horario_igual:
+                # Staff booking by hand: anywhere except inside a block.
+                # Appointments that already were there keep their time.
+                bloqueo = bloqueo_en_horario(psicologo, fecha, hora, duracion)
+                if bloqueo is not None:
+                    raise TurnoNoDisponible(mensaje_horario_bloqueado(bloqueo))
+            # Editing keeps the appointment's patient: it is never (re)added
+            # to the roster (it may have been removed from it on purpose).
+            paciente_de_instancia = paciente is None and datos_paciente is None
+            if paciente_de_instancia:
+                paciente = instancia.paciente
+            elif paciente is None:
+                paciente = _crear_paciente_nuevo(psicologo, datos_paciente)
+
+            if (
+                not paciente_de_instancia
+                and not psicologo.pacientes.filter(pk=paciente.pk).exists()
+            ):
+                if paciente_de_cartera:
+                    # Removed from the roster after the form was validated.
+                    raise PacienteFueraDeCartera(MENSAJE_PACIENTE_YA_NO_EN_CARTERA)
+                psicologo.pacientes.add(paciente)
+
+            if estado != Turno.ESTADO_CANCELADO and hay_conflicto_horario(
+                psicologo,
+                fecha,
+                hora,
+                excluir_turno_id=instancia.pk if instancia else None,
+                estado=estado,
+                duracion_minutos=duracion,
+            ):
+                raise TurnoNoDisponible(
+                    "Ese horario se superpone con otro turno reservado."
+                )
+
+            turno = instancia or Turno()
+            if instancia is not None and not horario_igual:
+                # Moved to another day/time: the reminder must be sent again.
+                turno.reconfirmacion_enviada_en = None
+            turno.psicologo = psicologo
+            turno.paciente = paciente
+            turno.fecha = fecha
+            turno.hora = hora
+            turno.duracion_minutos = duracion
+            turno.modalidad = datos_turno["modalidad"]
+            turno.estado = estado
+            turno.precio = datos_turno.get(
+                "precio",
+                psicologo.precio_turno or Decimal("0.00"),
+            )
+            try:
+                with transaction.atomic():
+                    turno.save()
+            except IntegrityError as exc:
+                raise TurnoNoDisponible(
+                    "Ese horario acaba de ser reservado. Elegí otro horario disponible."
+                ) from exc
+
+            if instancia is not None:
+                turno.estado_anterior = estado_anterior
+            return turno
+    except IntegrityError as exc:
+        if estado != Turno.ESTADO_CANCELADO and hay_conflicto_horario(
+            psicologo,
+            fecha,
+            hora,
+            excluir_turno_id=instancia.pk if instancia else None,
+            estado=estado,
+            duracion_minutos=duracion,
+        ):
+            raise TurnoNoDisponible(
+                "Ese horario acaba de ser reservado. Elegí otro horario disponible."
+            ) from exc
+        raise
+
+
+def actualizar_estado_turno(turno, nuevo_estado):
+    """Change an appointment's status without double-booking its slot.
+
+    Reactivating a cancelled appointment must not overlap another active one;
+    otherwise ``TurnoNoDisponible`` is raised and the status is left unchanged.
+    The returned appointment carries ``estado_anterior`` (read under the
+    lock), so the caller knows whether it really was cancelled now.
+    """
+    mensaje = (
+        "No se puede reactivar el turno: su horario se superpone con otro "
+        "turno reservado."
+    )
+    try:
+        with transaction.atomic():
+            psicologo = Psicologo.objects.select_for_update().get(
+                pk=turno.psicologo_id
+            )
+            borrar_retenciones_vencidas(psicologo)
+            turno = Turno.objects.select_for_update().get(
+                pk=turno.pk,
+                psicologo=psicologo,
+            )
+            reactiva = (
+                turno.estado == Turno.ESTADO_CANCELADO
+                and nuevo_estado != Turno.ESTADO_CANCELADO
+            )
+            if reactiva and hay_conflicto_horario(
+                psicologo,
+                turno.fecha,
+                turno.hora,
+                excluir_turno_id=turno.pk,
+                estado=nuevo_estado,
+                duracion_minutos=turno.duracion_minutos,
+            ):
+                raise TurnoNoDisponible(mensaje)
+            estado_anterior = turno.estado
+            turno.estado = nuevo_estado
+            turno.save(update_fields=["estado"])
+            turno.estado_anterior = estado_anterior
+    except IntegrityError as exc:
+        raise TurnoNoDisponible(mensaje) from exc
+    return turno
+
+
+class TurnosAfectadosSinConfirmar(Exception):
+    """Raised when a block overlaps active appointments not yet confirmed."""
+
+    def __init__(self, turnos):
+        self.turnos = turnos
+        super().__init__(mensaje_turnos_afectados(len(turnos)))
+
+
+def mensaje_turnos_afectados(cantidad):
+    """Ask the psychologist to explicitly confirm saving over appointments."""
+    if cantidad == 1:
+        detalle = "1 turno activo"
+    else:
+        detalle = f"{cantidad} turnos activos"
+    return (
+        f"Este bloqueo se superpone con {detalle}. Revisalos y marcá "
+        "\"Guardar igual\" para confirmar: no se cancelan ni se avisa a los pacientes."
+    )
+
+
+def guardar_bloqueo(
+    psicologo, inicio, fin, motivo="", todo_el_dia=False, instancia=None,
+    turnos_confirmados=(),
+):
+    """Create or update a block, under the psychologist's row lock.
+
+    Overlapping active appointments are NOT cancelled; they must have been
+    shown to and confirmed by the psychologist (``turnos_confirmados`` = their
+    ids). The overlap is re-checked under the lock, so an appointment booked
+    after the form was validated raises ``TurnosAfectadosSinConfirmar``
+    instead of being silently left in conflict. Public bookings take the same
+    lock before checking availability, so they cannot slip into a new block.
+
+    When editing, appointments the block already overlapped (with its stored
+    range) were accepted before and do not need a new confirmation: only the
+    ones the new range adds do. ``Bloqueo.DoesNotExist`` is raised if the
+    block was deleted meanwhile (or belongs to another psychologist).
+    """
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=psicologo.pk)
+        if instancia is not None:
+            bloqueo = Bloqueo.objects.select_for_update().get(
+                pk=instancia.pk, psicologo=psicologo
+            )
+        else:
+            bloqueo = Bloqueo(psicologo=psicologo)
+        nuevos = turnos_nuevos_afectados(
+            psicologo,
+            inicio,
+            fin,
+            bloqueo_actual=bloqueo if instancia is not None else None,
+        )
+        if not {turno.pk for turno in nuevos} <= set(turnos_confirmados):
+            raise TurnosAfectadosSinConfirmar(nuevos)
+        bloqueo.inicio = inicio
+        bloqueo.fin = fin
+        bloqueo.motivo = (motivo or "").strip()
+        bloqueo.todo_el_dia = todo_el_dia
+        bloqueo.full_clean(exclude=("psicologo",))
+        bloqueo.save()
+    return bloqueo
+
+
+# Bloqueos ya terminados que se siguen mostrando en la lista.
+DIAS_BLOQUEOS_RECIENTES = 30
+
+
+def listar_bloqueos(psicologo, ahora=None):
+    """Upcoming/current blocks and the ones that ended in the last 30 days.
+
+    Each block gets ``turnos_en_conflicto`` (active appointments overlapping
+    it). Two queries: the blocks and the active appointments of their span.
+    """
+    ahora = ahora or timezone.now()
+    bloqueos = list(
+        Bloqueo.objects.filter(
+            psicologo=psicologo,
+            fin__gt=ahora - timedelta(days=DIAS_BLOQUEOS_RECIENTES),
+        ).order_by("inicio", "pk")
+    )
+    for bloqueo in bloqueos:
+        bloqueo.turnos_en_conflicto = []
+    if bloqueos:
+        desde = min(timezone.localtime(b.inicio).date() for b in bloqueos)
+        hasta = max(timezone.localtime(b.fin).date() for b in bloqueos)
+        turnos = Turno.objects.filter(
+            psicologo=psicologo,
+            estado__in=ESTADOS_ACTIVOS,
+            fecha__range=(desde - timedelta(days=1), hasta),
+        ).select_related("paciente").order_by("fecha", "hora", "idTurno")
+        for turno in turnos:
+            for bloqueo in bloqueos:
+                if turno_en_conflicto(turno, (bloqueo,)):
+                    bloqueo.turnos_en_conflicto.append(turno)
+    return {
+        "proximos": [b for b in bloqueos if b.fin > ahora],
+        "recientes": [b for b in bloqueos if b.fin <= ahora][::-1],
+    }
+
+
+def rutina_semanal(psicologo):
+    """Return the weekly routine: one entry per weekday (lunes..domingo).
+
+    Each entry has the weekday number, its name and its blocks ordered by
+    start time; an empty ``tramos`` list means the day is closed.
+    """
+    tramos = {dia: [] for dia, _ in Horario.DIA_SEMANA_CHOICES}
+    for horario in Horario.objects.filter(psicologo=psicologo).order_by(
+        "dia_semana", "horaInicio"
+    ):
+        tramos[horario.dia_semana].append(horario)
+    return [
+        {"dia_semana": dia, "nombre": nombre, "tramos": tramos[dia]}
+        for dia, nombre in Horario.DIA_SEMANA_CHOICES
+    ]
+
+
+def actualizar_configuracion_turnos(
+    psicologo, duracion_turno_minutos, precio_turno, horas_limite_cambios=None
+):
+    """Persist the default session duration and price and the change limit.
+
+    ``horas_limite_cambios`` (None keeps the current one): hours before an
+    appointment until which the patient can cancel or move it online.
+    """
+    psicologo.duracion_turno_minutos = duracion_turno_minutos
+    psicologo.precio_turno = precio_turno
+    campos = ["duracion_turno_minutos", "precio_turno"]
+    if horas_limite_cambios is not None:
+        psicologo.horas_limite_cambios = horas_limite_cambios
+        campos.append("horas_limite_cambios")
+    psicologo.save(update_fields=campos)
+    return psicologo
+
+
+def actualizar_slug_agenda(psicologo, slug):
+    """Change the public-agenda slug; ``ValueError`` if another one took it."""
+    psicologo.slug = slug
+    try:
+        with transaction.atomic():
+            psicologo.save(update_fields=("slug",))
+    except IntegrityError as exc:
+        psicologo.refresh_from_db(fields=("slug",))
+        raise ValueError("Ese link ya está en uso por otro profesional.") from exc
+    return psicologo
+
+
+def sugerir_slug_agenda(psicologo):
+    """Free slug built from the psychologist's current name (not saved).
+
+    ``None`` when the name gives no usable slug. The current slug counts as
+    free, so a link that already matches the name is suggested unchanged.
+    """
+    base = slugify(f"{psicologo.first_name} {psicologo.last_name}")
+    if len(base) < 3:
+        return None
+    return slug_disponible(base, excluir_pk=psicologo.pk)
+
+
+# --- Perfil del psicólogo ---
+
+PERFIL_YA_EXISTENTE = "Tu cuenta ya tiene un perfil asociado."
+
+
+class PerfilEnConflicto(Exception):
+    """Raised when profile data collides with another account.
+
+    ``campo`` is the form field to attach the message to (None: whole form).
+    """
+
+    def __init__(self, campo, mensaje):
+        self.campo = campo
+        super().__init__(mensaje)
+
+
+def _conflicto_de_perfil(persona_pk, matricula, dni=None):
+    """Translate an IntegrityError of a profile save to ``PerfilEnConflicto``."""
+    clave = clave_matricula(normalizar_matricula(matricula))
+    if Psicologo.objects.filter(matricula_clave=clave).exclude(pk=persona_pk).exists():
+        return PerfilEnConflicto("matricula", "Esa matrícula ya está registrada.")
+    if dni and Persona.objects.filter(dni=dni).exclude(pk=persona_pk).exists():
+        return PerfilEnConflicto("dni", MENSAJE_DNI_EXISTENTE)
+    return PerfilEnConflicto(None, "No se pudieron guardar los datos. Intentá nuevamente.")
+
+
+def actualizar_perfil_psicologo(psicologo, datos):
+    """Save the psychologist's editable profile data.
+
+    Only these columns are written (never email, password or slug): the
+    public link stays the same even if the name changes.
+    """
+    psicologo.first_name = datos["nombre"]
+    psicologo.last_name = datos["apellido"]
+    psicologo.telefono = datos["telefono"]
+    psicologo.matricula = normalizar_matricula(datos["matricula"])
+    psicologo.dni = normalizar_dni(datos.get("dni"))
+    psicologo.genero = datos.get("genero") or ""
+    try:
+        with transaction.atomic():
+            psicologo.save(
+                update_fields=(
+                    "first_name", "last_name", "telefono", "matricula", "dni", "genero",
+                )
+            )
+    except IntegrityError as exc:
+        raise _conflicto_de_perfil(psicologo.pk, psicologo.matricula, psicologo.dni) from exc
+    return psicologo
+
+
+def puede_completar_perfil(persona):
+    """Whether the account has neither a patient nor a psychologist profile."""
+    return not (
+        Paciente.objects.filter(pk=persona.pk).exists()
+        or Psicologo.objects.filter(pk=persona.pk).exists()
+    )
+
+
+def completar_perfil_psicologo(persona, datos):
+    """Create the psychologist profile of an existing account without one.
+
+    Runs under the account's row lock. Only name, surname and phone are
+    updated on the shared ``Persona`` row (never email nor password); the
+    ``Psicologo`` row is inserted alone with ``save_base(raw=True)``, which
+    skips re-saving the parent. Raises ``PerfilEnConflicto`` if the account
+    already has a profile or the license number is taken.
+    """
+    with transaction.atomic():
+        persona = Persona.objects.select_for_update().get(pk=persona.pk)
+        if not puede_completar_perfil(persona):
+            raise PerfilEnConflicto(None, PERFIL_YA_EXISTENTE)
+
+        persona.first_name = datos["nombre"]
+        persona.last_name = datos["apellido"]
+        persona.telefono = datos["telefono"]
+        persona.save(update_fields=("first_name", "last_name", "telefono"))
+
+        matricula = normalizar_matricula(datos["matricula"])
+        # save_base(raw=True) below skips Psicologo.save: set the key here.
+        psicologo = Psicologo(matricula=matricula, matricula_clave=clave_matricula(matricula))
+        for field in Persona._meta.concrete_fields:
+            setattr(psicologo, field.attname, getattr(persona, field.attname))
+        psicologo.persona_ptr_id = persona.pk
+        psicologo.slug = generar_slug_psicologo(psicologo)
+        base = psicologo.slug[: SLUG_MAX_LENGTH - 7].strip("-")
+        for intento in range(1, SLUG_REINTENTOS + 1):
+            try:
+                with transaction.atomic():
+                    psicologo.save_base(raw=True, force_insert=True)
+            except IntegrityError as exc:
+                if Psicologo.objects.filter(pk=persona.pk).exists():
+                    raise PerfilEnConflicto(None, PERFIL_YA_EXISTENTE) from exc
+                slug_tomado = Psicologo.objects.filter(slug=psicologo.slug).exists()
+                if not slug_tomado or intento == SLUG_REINTENTOS:
+                    raise _conflicto_de_perfil(persona.pk, psicologo.matricula) from exc
+                psicologo.slug = f"{base}-{get_random_string(6, SLUG_ALFABETO_SUFIJO)}"
+            else:
+                break
+        psicologo._state.adding = False
+    return psicologo
+
+
+# --- Links firmados para que el paciente responda la reconfirmación ---
+
+ACCION_CONFIRMAR = "confirmar"
+ACCION_CANCELAR = "cancelar"
+ACCIONES_TURNO = (ACCION_CONFIRMAR, ACCION_CANCELAR)
+SALT_ACCION_TURNO = "turnos.accion_turno"
+# Tope absoluto de validez de un link, además de vencer al empezar el turno.
+MAX_EDAD_TOKEN_SEGUNDOS = 60 * 24 * 60 * 60
+
+
+class TokenAccionInvalido(Exception):
+    """Raised when an action link is tampered, expired or no longer applies."""
+
+
+MENSAJE_TURNO_REPROGRAMADO = (
+    "El turno cambió de día u horario. Revisá el último mail que te enviamos."
+)
+
+
+def fecha_hora_firmada(turno):
+    """Return the ``(fecha ISO, "HH:MM")`` pair that action tokens sign."""
+    return turno.fecha.isoformat(), turno.hora.strftime("%H:%M")
+
+
+def generar_token_accion(turno, accion):
+    """Sign the appointment id, its date/time and the action for an email link.
+
+    Date and time are included so a link stops working if the appointment is
+    rescheduled (the patient would be answering for a time they never saw).
+    """
+    if accion not in ACCIONES_TURNO:
+        raise ValueError(f"Acción desconocida: {accion}")
+    fecha, hora = fecha_hora_firmada(turno)
+    return signing.dumps(
+        {"t": turno.pk, "a": accion, "f": fecha, "h": hora},
+        salt=SALT_ACCION_TURNO,
+        compress=True,
+    )
+
+
+def validar_token_accion(token, id_turno):
+    """Return ``(turno, accion, fecha_hora)`` or raise ``TokenAccionInvalido``.
+
+    The token must be authentic, not older than the absolute limit, belong to
+    ``id_turno`` and match the appointment's current date/time. ``fecha_hora``
+    is the signed ``(fecha ISO, "HH:MM")`` pair: pass it to
+    ``responder_reconfirmacion`` so it is checked again under the row lock.
+    """
+    try:
+        datos = signing.loads(
+            token, salt=SALT_ACCION_TURNO, max_age=MAX_EDAD_TOKEN_SEGUNDOS
+        )
+    except signing.SignatureExpired as exc:
+        raise TokenAccionInvalido("El link venció.") from exc
+    except signing.BadSignature as exc:
+        raise TokenAccionInvalido("El link no es válido.") from exc
+    if (
+        not isinstance(datos, dict)
+        or datos.get("t") != id_turno
+        or datos.get("a") not in ACCIONES_TURNO
+    ):
+        raise TokenAccionInvalido("El link no es válido.")
+    turno = (
+        Turno.objects.select_related("paciente", "psicologo")
+        .filter(pk=id_turno)
+        .first()
+    )
+    if turno is None:
+        raise TokenAccionInvalido("El turno ya no existe.")
+    fecha_hora = (datos.get("f"), datos.get("h"))
+    if fecha_hora_firmada(turno) != fecha_hora:
+        raise TokenAccionInvalido(MENSAJE_TURNO_REPROGRAMADO)
+    return turno, datos["a"], fecha_hora
+
+
+# Resultados de responder_reconfirmacion (la vista elige el mensaje).
+RESPUESTA_CONFIRMADO = "confirmado"
+RESPUESTA_YA_CONFIRMADO = "ya_confirmado"
+RESPUESTA_CANCELADO = "cancelado"
+RESPUESTA_YA_CANCELADO = "ya_cancelado"
+RESPUESTA_VENCIDO = "vencido"
+RESPUESTA_NO_APLICA = "no_aplica"
+
+
+def estado_respuesta_posible(turno, accion):
+    """Return None if ``accion`` can be applied now, else the result code."""
+    if turno.estado == Turno.ESTADO_CANCELADO:
+        return RESPUESTA_YA_CANCELADO
+    if fecha_hora_esta_en_pasado(turno.fecha, turno.hora):
+        return RESPUESTA_VENCIDO
+    if turno.estado in (*Turno.ESTADOS_CERRADOS, Turno.ESTADO_POR_VERIFICAR):
+        return RESPUESTA_NO_APLICA
+    if accion == ACCION_CONFIRMAR and turno.estado == Turno.ESTADO_CONFIRMADO:
+        return RESPUESTA_YA_CONFIRMADO
+    return None
+
+
+def responder_reconfirmacion(turno, accion, fecha_hora):
+    """Apply the patient's answer (confirm / cancel) idempotently.
+
+    ``fecha_hora`` is the ``(fecha ISO, "HH:MM")`` signed in the link. It is
+    compared again with the locked row, so an appointment rescheduled between
+    validating the link and applying the answer raises
+    ``TokenAccionInvalido`` instead of confirming/cancelling the new time.
+
+    Returns ``(resultado, turno)``. Cancelling frees the slot (cancelled
+    appointments do not reserve it). Repeating the same answer is harmless.
+    """
+    with transaction.atomic():
+        turno = (
+            Turno.objects.select_for_update()
+            .select_related("paciente", "psicologo")
+            .filter(pk=turno.pk)
+            .first()
+        )
+        if turno is None:
+            raise TokenAccionInvalido("El turno ya no existe.")
+        if fecha_hora_firmada(turno) != tuple(fecha_hora):
+            raise TokenAccionInvalido(MENSAJE_TURNO_REPROGRAMADO)
+        resultado = estado_respuesta_posible(turno, accion)
+        if resultado is not None:
+            return resultado, turno
+        if accion == ACCION_CONFIRMAR:
+            turno.estado = Turno.ESTADO_CONFIRMADO
+            resultado = RESPUESTA_CONFIRMADO
+        else:
+            turno.estado = Turno.ESTADO_CANCELADO
+            resultado = RESPUESTA_CANCELADO
+        turno.save(update_fields=["estado"])
+    return resultado, turno
+
+
+# Un turno reservado hace menos que esto no recibe el pedido de
+# reconfirmación: quien acaba de reservar no necesita confirmar de nuevo.
+ANTIGUEDAD_MINIMA_RECONFIRMACION = timedelta(hours=12)
+
+
+def turnos_para_reconfirmar(fecha, ahora=None):
+    """Pending appointments on ``fecha`` that have not been reminded yet.
+
+    Appointments created less than ``ANTIGUEDAD_MINIMA_RECONFIRMACION`` ago
+    are excluded.
+    """
+    ahora = ahora or timezone.now()
+    return (
+        Turno.objects.filter(
+            fecha=fecha,
+            estado=Turno.ESTADO_PENDIENTE,
+            reconfirmacion_enviada_en__isnull=True,
+            creado_en__lte=ahora - ANTIGUEDAD_MINIMA_RECONFIRMACION,
+        )
+        .select_related("paciente", "psicologo")
+        .order_by("hora", "pk")
+    )
+
+
+def marcar_reconfirmacion_enviada(turno, momento):
+    """Atomically claim the reminder; True only for the caller that claimed it.
+
+    The conditional UPDATE makes two concurrent runs of the command unable to
+    send the same reminder twice.
+    """
+    return (
+        Turno.objects.filter(
+            pk=turno.pk,
+            estado=Turno.ESTADO_PENDIENTE,
+            reconfirmacion_enviada_en__isnull=True,
+        ).update(reconfirmacion_enviada_en=momento)
+        == 1
+    )
+
+
+def desmarcar_reconfirmacion_enviada(turno, momento):
+    """Release a claimed reminder whose email failed, to retry next run."""
+    Turno.objects.filter(pk=turno.pk, reconfirmacion_enviada_en=momento).update(
+        reconfirmacion_enviada_en=None
+    )
+
+
+# --- Reserva pública solo con email ---
+#
+# Todo email pasa por la verificación: se retiene el horario (Turno en estado
+# "por_verificar" con ``retenido_hasta``) y se manda un mail al email
+# tipeado. Recién al confirmar desde el link pasa a turno pendiente.
+#
+# - Email sin cuenta: la retención no tiene paciente y guarda lo tipeado
+#   (nombre, apellido, teléfono); la cuenta se crea al confirmar.
+# - Email de un paciente activo: la retención es suya; sus datos no se tocan.
+# - Cualquier otra cuenta (profesional, inactiva, sin perfil...): se retiene
+#   igual y su dueño recibe un mail neutro, sin link para confirmar.
+#
+# Las tres ramas son indistinguibles para quien reserva: mismos límites,
+# misma pantalla y un mail en cada una (enviado tras el commit, así la
+# latencia del SMTP tampoco las diferencia).
+
+RETENCION_VERIFICACION = timedelta(minutes=30)
+# Retenciones vigentes por email y psicólogo, por sesión y por IP y psicólogo.
+MAX_RETENCIONES_POR_EMAIL = 3
+MAX_RETENCIONES_POR_SESION = 3
+MAX_RETENCIONES_POR_IP = 5
+# Intervalo mínimo entre dos retenciones sin confirmar del mismo email con el
+# mismo psicólogo.
+ESPERA_REENVIO_VERIFICACION = timedelta(minutes=2)
+# Tope de mails de verificación por email (todos los psicólogos).
+MAX_MAILS_VERIFICACION_POR_HORA = 5
+VENTANA_MAILS_VERIFICACION = timedelta(hours=1)
+SALT_VERIFICAR_RESERVA = "turnos.verificar_reserva"
+
+MENSAJE_EMAIL_NO_UTILIZABLE = (
+    "No pudimos usar ese mail para reservar. Probá con otro o contactá al profesional."
+)
+MENSAJE_LIMITE_RETENCIONES = (
+    "Ya tenés reservas esperando confirmación. Revisá tu mail y confirmalas "
+    "(o esperá a que venzan) antes de reservar otro horario."
+)
+MENSAJE_LIMITE_IP = (
+    "Hay demasiadas reservas esperando confirmación desde tu conexión. "
+    "Confirmalas desde el mail o esperá a que venzan (30 minutos) antes de "
+    "reservar otro horario."
+)
+MENSAJE_VERIFICACION_RECIENTE = (
+    "Hace menos de 2 minutos enviamos un mail a esa dirección para confirmar una "
+    "reserva con este profesional. Revisá tu casilla (y la carpeta de spam) o "
+    "esperá un momento para volver a intentarlo."
+)
+MENSAJE_LIMITE_MAILS_HORA = (
+    "Ya enviamos varios mails de confirmación a esa dirección en la última hora. "
+    "Revisá tu casilla (y la carpeta de spam) o volvé a intentarlo más tarde."
+)
+MENSAJE_HORARIO_NO_DISPONIBLE = (
+    "Ese horario ya no está disponible en la agenda del profesional."
+)
+
+# Tipo de email de una retención (decide qué mail se manda; la respuesta
+# de la reserva es la misma para los tres).
+RETENCION_EMAIL_NUEVO = "email_nuevo"
+RETENCION_PACIENTE = "paciente"
+RETENCION_EMAIL_NO_UTILIZABLE = "no_utilizable"
+
+# Estados de una verificación por link (la vista elige el mensaje).
+VERIFICACION_PENDIENTE = "pendiente"
+VERIFICACION_CONFIRMADA = "confirmada"
+VERIFICACION_CONFIRMADA_CUENTA_NUEVA = "confirmada_cuenta_nueva"
+VERIFICACION_YA_CONFIRMADA = "ya_confirmada"
+VERIFICACION_VENCIDA = "vencida"
+VERIFICACION_NO_DISPONIBLE = "no_disponible"
+VERIFICACION_EMAIL_NO_UTILIZABLE = "email_no_utilizable"
+VERIFICACION_PROFESIONAL_INACTIVO = "profesional_inactivo"
+VERIFICACIONES_EXITOSAS = (
+    VERIFICACION_CONFIRMADA,
+    VERIFICACION_CONFIRMADA_CUENTA_NUEVA,
+    VERIFICACION_YA_CONFIRMADA,
+)
+
+
+class EmailNoUtilizable(Exception):
+    """The email belongs to an account that cannot book as a patient."""
+
+
+class ReservaLimitada(Exception):
+    """Anti-abuse limit reached (holds per email/IP/session, resend, emails/hour)."""
+
+
+class VerificacionInvalida(Exception):
+    """A reservation-verification link is tampered or does not apply.
+
+    ``psicologo_id`` (when the signed data is readable) lets the page link
+    back to the agenda to pick another time.
+    """
+
+    def __init__(self, mensaje, psicologo_id=None):
+        self.psicologo_id = psicologo_id
+        super().__init__(mensaje)
+
+
+def enmascarar_email(email):
+    """``lucia@example.com`` -> ``l***@example.com`` (shown after booking)."""
+    local, _, dominio = normalizar_email(email).partition("@")
+    return f"{local[:1]}***@{dominio}"
+
+
+def paciente_para_reserva_publica(email):
+    """Resolve the email typed in the public booking.
+
+    ``None``: no account uses it. A ``Paciente``: an active patient account.
+    Any other account raises ``EmailNoUtilizable`` (generic message).
+    """
+    persona = (
+        Persona.objects.select_related("paciente")
+        .filter(email__iexact=normalizar_email(email))
+        .order_by("pk")
+        .first()
+    )
+    if persona is None:
+        return None
+    paciente = getattr(persona, "paciente", None)
+    if paciente is None or not persona.is_active:
+        raise EmailNoUtilizable(MENSAJE_EMAIL_NO_UTILIZABLE)
+    return paciente
+
+
+def clasificar_email_reserva(email):
+    """Return ``(tipo, paciente or None)`` of the email of a public booking."""
+    try:
+        paciente = paciente_para_reserva_publica(email)
+    except EmailNoUtilizable:
+        return RETENCION_EMAIL_NO_UTILIZABLE, None
+    if paciente is None:
+        return RETENCION_EMAIL_NUEVO, None
+    return RETENCION_PACIENTE, paciente
+
+
+def retenciones_vencidas(ahora=None):
+    """Expired email-verification holds of every psychologist."""
+    ahora = ahora or timezone.now()
+    return Turno.objects.filter(
+        Q(retenido_hasta__lte=ahora) | Q(retenido_hasta__isnull=True),
+        estado=Turno.ESTADO_POR_VERIFICAR,
+    )
+
+
+def borrar_retenciones_vencidas(psicologo, ahora=None):
+    """Delete the psychologist's expired email-verification holds.
+
+    Called under the psychologist's row lock before inserting an
+    appointment: an expired hold already counts as free for availability,
+    and must not keep the slot's UNIQUE taken either. Other psychologists'
+    expired holds are left to ``limpiar_datos_de_reservas`` (hourly
+    command): a booking only writes inside its own agenda.
+    """
+    retenciones_vencidas(ahora).filter(psicologo=psicologo).delete()
+
+
+def envios_verificacion_viejos(ahora=None):
+    """Verification-email log entries outside the hourly-cap window."""
+    ahora = ahora or timezone.now()
+    return EnvioVerificacionReserva.objects.filter(
+        creado_en__lte=ahora - VENTANA_MAILS_VERIFICACION
+    )
+
+
+def limpiar_datos_de_reservas(ahora=None, dry_run=False):
+    """Delete expired holds (all psychologists) and old verification logs.
+
+    Privacy: an expired hold still carries what a stranger typed (email,
+    name, surname, phone) and the IP; ``borrar_retenciones_vencidas`` only
+    runs when the same psychologist gets a new booking, so this sweep (the
+    ``limpiar_retenciones`` command) bounds how long that data is kept.
+
+    Safe without the psychologists' locks: an expired hold can no longer be
+    confirmed (``confirmar_retencion`` re-checks the expiration under its
+    row lock), and a hold confirmed meanwhile is no longer ``por_verificar``
+    so the filtered DELETE skips it.
+
+    Returns ``(holds, log entries)`` deleted (or that would be, with
+    ``dry_run``).
+    """
+    ahora = ahora or timezone.now()
+    retenciones = retenciones_vencidas(ahora)
+    envios = envios_verificacion_viejos(ahora)
+    if dry_run:
+        return retenciones.count(), envios.count()
+    with transaction.atomic():
+        _total, por_modelo = retenciones.delete()
+        cantidad_retenciones = por_modelo.get(Turno._meta.label, 0)
+        cantidad_envios, _ = envios.delete()
+    return cantidad_retenciones, cantidad_envios
+
+
+def retenciones_vigentes(ahora=None):
+    """Holds still waiting for the confirmation by email."""
+    return Turno.objects.filter(
+        estado=Turno.ESTADO_POR_VERIFICAR,
+        retenido_hasta__gt=ahora or timezone.now(),
+    )
+
+
+def clave_ip_reserva(valor):
+    """Per-IP limit key of an address, or ``None`` if it is not a valid IP.
+
+    IPv4 as is. IPv6: its /64 network (``"2001:db8:1:2::/64"``), since one
+    client usually gets a whole /64 and could rotate addresses inside it.
+    An IPv4-mapped IPv6 (``::ffff:1.2.3.4``) counts as its IPv4.
+    """
+    try:
+        ip = ipaddress.ip_address((valor or "").strip())
+    except ValueError:
+        return None
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 4:
+        return str(ip)
+    # int() drops a zone id ("fe80::1%eth0").
+    return str(ipaddress.IPv6Network((int(ip), 64), strict=False))
+
+
+def verificar_limites_reserva(psicologo, email, ip, ahora):
+    """Raise ``ReservaLimitada`` if a new hold would exceed an anti-abuse limit.
+
+    The same checks for every kind of email, so a limit never reveals
+    whether the email has an account. Only unconfirmed holds count for the
+    resend interval and the per-email/IP limits (a confirmed one is already
+    an appointment); the hourly cap counts every verification email sent.
+    """
+    sin_confirmar = retenciones_vigentes(ahora).filter(psicologo=psicologo)
+    del_email = sin_confirmar.filter(reserva_email=email)
+    if del_email.filter(creado_en__gt=ahora - ESPERA_REENVIO_VERIFICACION).exists():
+        raise ReservaLimitada(MENSAJE_VERIFICACION_RECIENTE)
+    if del_email.count() >= MAX_RETENCIONES_POR_EMAIL:
+        raise ReservaLimitada(MENSAJE_LIMITE_RETENCIONES)
+    if ip and sin_confirmar.filter(reserva_ip=ip).count() >= MAX_RETENCIONES_POR_IP:
+        raise ReservaLimitada(MENSAJE_LIMITE_IP)
+    if (
+        EnvioVerificacionReserva.objects.filter(
+            email=email, creado_en__gt=ahora - VENTANA_MAILS_VERIFICACION
+        ).count()
+        >= MAX_MAILS_VERIFICACION_POR_HORA
+    ):
+        raise ReservaLimitada(MENSAJE_LIMITE_MAILS_HORA)
+
+
+def registrar_envio_verificacion(email, ahora=None):
+    """Log one verification email and drop the entries outside the window."""
+    ahora = ahora or timezone.now()
+    envios_verificacion_viejos(ahora).delete()
+    EnvioVerificacionReserva.objects.create(email=email, creado_en=ahora)
+
+
+def reservar_turno_publico(psicologo, datos_turno, datos_paciente, ip=None):
+    """Anonymous public booking: hold the slot until the email confirms it.
+
+    ``datos_paciente``: email, name, surname and (optional) phone typed in
+    the form. ``ip``: per-IP limit key of the client (``clave_ip_reserva``;
+    None skips that limit).
+
+    Under the psychologist's lock: expired holds are deleted, the
+    anti-abuse limits are checked (``ReservaLimitada``), the slot must still
+    be free (``TurnoNoDisponible``) and the email is resolved (see the
+    section comment). No account is created nor modified, and nobody joins
+    the roster here: that happens when confirming (``confirmar_retencion``).
+
+    Returns ``(retencion, tipo)``; ``tipo`` (``RETENCION_*``) only picks the
+    email to send and must never change the response.
+    """
+    email = normalizar_email(datos_paciente.get("email"))
+    nombre = (datos_paciente.get("nombre") or "").strip()
+    apellido = (datos_paciente.get("apellido") or "").strip()
+    if not (email and nombre and apellido):
+        raise ValueError("Faltan datos obligatorios para la reserva.")
+    fecha = datos_turno["fecha"]
+    hora = datos_turno["hora"]
+    if fecha_hora_esta_en_pasado(fecha, hora):
+        raise TurnoEnElPasado("No se puede agendar un turno en una fecha u hora pasada.")
+    ahora = timezone.now()
+    try:
+        with transaction.atomic():
+            psicologo = Psicologo.objects.select_for_update().get(pk=psicologo.pk)
+            borrar_retenciones_vencidas(psicologo, ahora)
+            verificar_limites_reserva(psicologo, email, ip, ahora)
+            if hora not in horarios_disponibles(psicologo, fecha):
+                raise TurnoNoDisponible(MENSAJE_HORARIO_NO_DISPONIBLE)
+            # Only decides which email is sent: an account created after
+            # this point is resolved again when confirming.
+            tipo, paciente = clasificar_email_reserva(email)
+            turno = Turno(
+                psicologo=psicologo,
+                paciente=paciente,
+                fecha=fecha,
+                hora=hora,
+                duracion_minutos=psicologo.duracion_turno_minutos,
+                modalidad=datos_turno["modalidad"],
+                estado=Turno.ESTADO_POR_VERIFICAR,
+                precio=psicologo.precio_turno or Decimal("0.00"),
+                retenido_hasta=ahora + RETENCION_VERIFICACION,
+                reserva_email=email,
+                reserva_ip=ip or None,
+            )
+            if tipo == RETENCION_EMAIL_NUEVO:
+                # The account is created with this data when confirming.
+                turno.reserva_nombre = nombre
+                turno.reserva_apellido = apellido
+                turno.reserva_telefono = (datos_paciente.get("telefono") or "").strip()
+            turno.save()
+            registrar_envio_verificacion(email, ahora)
+    except IntegrityError as exc:
+        raise TurnoNoDisponible(
+            "Ese horario acaba de ser reservado. Elegí otro horario disponible."
+        ) from exc
+    return turno, tipo
+
+
+def generar_token_verificacion(turno):
+    """Signed link data of a hold: id, psychologist and date/time."""
+    fecha, hora = fecha_hora_firmada(turno)
+    return signing.dumps(
+        {"t": turno.pk, "p": turno.psicologo_id, "f": fecha, "h": hora},
+        salt=SALT_VERIFICAR_RESERVA,
+        compress=True,
+    )
+
+
+def validar_token_verificacion(token, id_turno):
+    """Return ``(turno or None, psicologo_id, fecha_hora)`` of a valid link.
+
+    The link expires with the hold (``RETENCION_VERIFICACION``); an expired
+    or not applicable link raises ``VerificacionInvalida`` carrying the
+    psychologist so the page can offer their agenda. ``turno`` is ``None``
+    when the hold no longer exists (it expired and was cleaned up).
+    """
+    try:
+        datos = signing.loads(
+            token,
+            salt=SALT_VERIFICAR_RESERVA,
+            max_age=RETENCION_VERIFICACION.total_seconds(),
+        )
+        vencido = False
+    except signing.SignatureExpired:
+        # Authentic but old: read it only to offer the agenda link.
+        datos = signing.loads(token, salt=SALT_VERIFICAR_RESERVA)
+        vencido = True
+    except signing.BadSignature as exc:
+        raise VerificacionInvalida("El link no es válido.") from exc
+    if not isinstance(datos, dict) or datos.get("t") != id_turno:
+        raise VerificacionInvalida("El link no es válido.")
+    psicologo_id = datos.get("p")
+    if vencido:
+        raise VerificacionInvalida(MENSAJES_VERIFICACION[VERIFICACION_VENCIDA], psicologo_id)
+    turno = (
+        Turno.objects.select_related("paciente", "psicologo")
+        .filter(pk=id_turno, psicologo_id=psicologo_id)
+        .first()
+    )
+    fecha_hora = (datos.get("f"), datos.get("h"))
+    if turno is not None and fecha_hora_firmada(turno) != fecha_hora:
+        raise VerificacionInvalida("El link no es válido.", psicologo_id)
+    return turno, psicologo_id, fecha_hora
+
+
+MENSAJES_VERIFICACION = {
+    VERIFICACION_CONFIRMADA: (
+        "¡Listo! Tu turno quedó reservado. Te enviamos un mail con el resumen."
+    ),
+    VERIFICACION_CONFIRMADA_CUENTA_NUEVA: (
+        "¡Listo! Tu turno quedó reservado. Te enviamos un mail con el resumen "
+        "y un link para crear tu contraseña."
+    ),
+    VERIFICACION_YA_CONFIRMADA: "Esta reserva ya estaba confirmada.",
+    VERIFICACION_VENCIDA: (
+        "La reserva venció: pasaron más de 30 minutos y el horario se liberó. "
+        "Elegí un horario nuevo en la agenda."
+    ),
+    VERIFICACION_NO_DISPONIBLE: (
+        "Ese horario ya no está disponible. Elegí otro en la agenda del profesional."
+    ),
+    VERIFICACION_EMAIL_NO_UTILIZABLE: MENSAJE_EMAIL_NO_UTILIZABLE,
+    VERIFICACION_PROFESIONAL_INACTIVO: (
+        "El profesional no está tomando reservas online en este momento, así que "
+        "la reserva no se pudo confirmar."
+    ),
+}
+
+
+def estado_verificacion(turno, ahora=None):
+    """What confirming the hold would do now (no writes).
+
+    Used by the GET page of the link and again, under the locks, by
+    ``confirmar_retencion``. A hold made for a patient must still resolve
+    to that same active patient (``_paciente_sigue_siendo_del_email``).
+    """
+    ahora = ahora or timezone.now()
+    if turno is None:
+        return VERIFICACION_VENCIDA
+    if turno.estado in (
+        Turno.ESTADO_PENDIENTE, Turno.ESTADO_CONFIRMADO, *Turno.ESTADOS_CERRADOS
+    ):
+        return VERIFICACION_YA_CONFIRMADA
+    if turno.estado != Turno.ESTADO_POR_VERIFICAR:
+        return VERIFICACION_NO_DISPONIBLE
+    if not turno.psicologo.is_active:
+        return VERIFICACION_PROFESIONAL_INACTIVO
+    if (
+        turno.retenido_hasta is None
+        or turno.retenido_hasta <= ahora
+        or fecha_hora_esta_en_pasado(turno.fecha, turno.hora)
+    ):
+        return VERIFICACION_VENCIDA
+    libres = disponibilidad_en_rango(
+        turno.psicologo, turno.fecha, turno.fecha, excluir_turno_id=turno.pk
+    )[turno.fecha]
+    if turno.hora not in libres:
+        return VERIFICACION_NO_DISPONIBLE
+    if turno.paciente_id is not None and not _paciente_sigue_siendo_del_email(turno):
+        # The account was deactivated or its email changed since the hold:
+        # the GET page already shows the generic message (no button).
+        return VERIFICACION_EMAIL_NO_UTILIZABLE
+    return VERIFICACION_PENDIENTE
+
+
+def _paciente_al_confirmar(turno):
+    """Patient of a hold made with an email that had no account.
+
+    Resolved again now (under the psychologist's and the hold's locks):
+
+    - still no account: it is created with the typed data, without a
+      usable password -> ``(paciente, True)``;
+    - a patient account was created meanwhile: it is used as is, its data
+      is never modified -> ``(paciente, False)``;
+    - any other account -> ``(None, False)``.
+
+    A concurrent signup between the lookup and the insert surfaces as
+    ``CuentaExistente``: the email is resolved once more with that account.
+    """
+    tipo, paciente = clasificar_email_reserva(turno.reserva_email)
+    if tipo != RETENCION_EMAIL_NUEVO:
+        return paciente, False
+    datos = {
+        "nombre": turno.reserva_nombre,
+        "apellido": turno.reserva_apellido,
+        "telefono": turno.reserva_telefono,
+    }
+    try:
+        return _crear_paciente(datos, turno.reserva_email, con_contrasena=False), True
+    except CuentaExistente:
+        _tipo, paciente = clasificar_email_reserva(turno.reserva_email)
+        return paciente, False
+
+
+def _paciente_sigue_siendo_del_email(turno):
+    """Whether a hold made for a patient can still be confirmed for them.
+
+    Between the request and the click the account may have been deactivated
+    or its email changed (and maybe reused by another account): the email
+    must still resolve to that same active patient.
+    """
+    tipo, paciente = clasificar_email_reserva(turno.reserva_email)
+    return (
+        tipo == RETENCION_PACIENTE
+        and paciente.pk == turno.paciente_id
+        and paciente.is_active
+        and normalizar_email(paciente.email) == normalizar_email(turno.reserva_email)
+    )
+
+
+def confirmar_retencion(turno, fecha_hora):
+    """Turn a valid hold into a pending appointment (POST of the link).
+
+    Under the psychologist's and the row's locks, re-checks the signed
+    date/time, the psychologist, the expiration and the availability. A
+    hold that cannot be confirmed is deleted (frees the slot right away).
+    A hold without patient gets it now (``_paciente_al_confirmar``); one
+    with patient must still match its email (``_paciente_sigue_siendo_del_email``,
+    checked by ``estado_verificacion``), otherwise it is deleted with the
+    generic not-usable message. On
+    success the patient joins the roster and the typed booking data is
+    cleared. Idempotent: a second POST returns ``VERIFICACION_YA_CONFIRMADA``.
+
+    Returns ``(resultado, turno or None)``; ``VERIFICACION_CONFIRMADA_CUENTA_NUEVA``
+    when the account was created now (its email carries the password link).
+    """
+    with transaction.atomic():
+        Psicologo.objects.select_for_update().get(pk=turno.psicologo_id)
+        turno = (
+            Turno.objects.select_for_update()
+            .select_related("paciente", "psicologo")
+            .filter(pk=turno.pk)
+            .first()
+        )
+        if turno is not None and fecha_hora_firmada(turno) != tuple(fecha_hora):
+            raise VerificacionInvalida("El link no es válido.", turno.psicologo_id)
+        resultado = estado_verificacion(turno)
+        if resultado != VERIFICACION_PENDIENTE:
+            if turno is not None and turno.estado == Turno.ESTADO_POR_VERIFICAR:
+                turno.delete()
+                turno = None
+            return resultado, turno
+
+        resultado = VERIFICACION_CONFIRMADA
+        if turno.paciente_id is None:
+            paciente, cuenta_nueva = _paciente_al_confirmar(turno)
+            if paciente is None:
+                turno.delete()
+                return VERIFICACION_EMAIL_NO_UTILIZABLE, None
+            turno.paciente = paciente
+            if cuenta_nueva:
+                resultado = VERIFICACION_CONFIRMADA_CUENTA_NUEVA
+        turno.psicologo.pacientes.add(turno.paciente)
+        turno.estado = Turno.ESTADO_PENDIENTE
+        turno.reserva_email = ""
+        turno.reserva_nombre = ""
+        turno.reserva_apellido = ""
+        turno.reserva_telefono = ""
+        turno.reserva_ip = None
+        turno.save(
+            update_fields=[
+                "estado", "paciente", "reserva_email", "reserva_nombre",
+                "reserva_apellido", "reserva_telefono", "reserva_ip",
+            ]
+        )
+    return resultado, turno
+
+
+# --- Series de sesiones recurrentes ---
+#
+# Una serie (``Serie``) genera turnos reales por adelantado: los finitos
+# ("termina en fecha X" / "después de N sesiones") se generan todos al
+# crearla; los "sin fin", hasta HORIZONTE_SERIES meses adelante, y el comando
+# ``extender_series`` (cada hora o cada día) los va extendiendo para mantener
+# ese horizonte. Las fechas que chocan con turnos, retenciones vigentes o
+# bloqueos se omiten (nunca se pisa nada); las que caen fuera del horario de
+# atención se generan igual (el psicólogo decide, con una advertencia).
+
+# Meses hacia adelante que se generan las series sin fin.
+HORIZONTE_SERIES = 6
+# Tope de sesiones de una serie (y de cada tanda de extensión).
+MAX_SESIONES_SERIE = 60
+# La primera y la última fecha de una serie no pueden pasar de hoy + N años
+# (evita fechas absurdas que desbordan los cálculos, p. ej. el año 9999).
+ANIOS_MAXIMOS_SERIE = 5
+
+TERMINA_FECHA = "fecha"
+TERMINA_SESIONES = "sesiones"
+TERMINA_NUNCA = "nunca"
+
+CONFLICTO_PASADO = "pasado"
+CONFLICTO_TURNO = "turno"
+CONFLICTO_RETENCION = "retencion"
+CONFLICTO_BLOQUEO = "bloqueo"
+
+
+class SerieDemasiadoLarga(ValueError):
+    """The series would have more than ``MAX_SESIONES_SERIE`` sessions."""
+
+
+class SerieInvalida(Exception):
+    """The series' dates cannot be planned (out of range, no sessions...)."""
+
+
+def fecha_maxima_serie(hoy=None):
+    """Latest first/last date a series may have (today + ANIOS_MAXIMOS_SERIE)."""
+    return sumar_meses_a_fecha(hoy or timezone.localdate(), 12 * ANIOS_MAXIMOS_SERIE)
+
+
+def mensaje_fecha_maxima_serie(hoy=None):
+    return (
+        f"Elegí una fecha hasta el {fecha_maxima_serie(hoy):%d/%m/%Y} "
+        f"(como máximo {ANIOS_MAXIMOS_SERIE} años adelante)."
+    )
+
+
+def sumar_meses_a_fecha(fecha, meses, dia=None):
+    """``fecha`` + ``meses`` keeping ``dia`` (default: fecha's day).
+
+    When the day does not exist in the target month, the last day of that
+    month is used (31/01 + 1 month -> 28/02 or 29/02).
+    """
+    dia = dia or fecha.day
+    anio, mes = divmod(fecha.year * 12 + fecha.month - 1 + meses, 12)
+    mes += 1
+    return date(anio, mes, min(dia, calendar.monthrange(anio, mes)[1]))
+
+
+def horizonte_series(hoy=None):
+    """Last date generated for series without end (today + HORIZONTE_SERIES months)."""
+    return sumar_meses_a_fecha(hoy or timezone.localdate(), HORIZONTE_SERIES)
+
+
+def ocurrencia_serie(frecuencia, fecha_inicio, indice):
+    """Date of the ``indice``-th session (0 = ``fecha_inicio``).
+
+    Monthly sessions always use ``fecha_inicio``'s day (clamped to the
+    month's last day), so they never drift after a short month.
+    """
+    if frecuencia == Serie.FRECUENCIA_SEMANAL:
+        return fecha_inicio + timedelta(weeks=indice)
+    if frecuencia == Serie.FRECUENCIA_QUINCENAL:
+        return fecha_inicio + timedelta(weeks=2 * indice)
+    if frecuencia == Serie.FRECUENCIA_MENSUAL:
+        return sumar_meses_a_fecha(fecha_inicio, indice)
+    raise ValueError(f"Frecuencia desconocida: {frecuencia}")
+
+
+def fechas_de_serie(frecuencia, fecha_inicio, hasta, desde=None, limite=None):
+    """Session dates in ``[desde or fecha_inicio, hasta]``, at most ``limite``."""
+    indice = 0
+    if desde is not None and desde > fecha_inicio:
+        # Start near ``desde`` instead of walking from the first session.
+        if frecuencia == Serie.FRECUENCIA_MENSUAL:
+            indice = max(
+                0,
+                (desde.year - fecha_inicio.year) * 12
+                + desde.month - fecha_inicio.month - 1,
+            )
+        else:
+            paso = 7 if frecuencia == Serie.FRECUENCIA_SEMANAL else 14
+            indice = (desde - fecha_inicio).days // paso
+    fechas = []
+    while True:
+        fecha = ocurrencia_serie(frecuencia, fecha_inicio, indice)
+        if fecha > hasta:
+            break
+        if desde is None or fecha >= desde:
+            fechas.append(fecha)
+            if limite is not None and len(fechas) >= limite:
+                break
+        indice += 1
+    return fechas
+
+
+def planificar_serie(frecuencia, fecha_inicio, termina, fecha_fin=None,
+                     sesiones=None, hoy=None):
+    """Dates of the first batch of a new series.
+
+    Returns ``(fechas, fecha_fin, generada_hasta)``:
+
+    - ``TERMINA_FECHA``: every session up to ``fecha_fin`` (inclusive).
+    - ``TERMINA_SESIONES``: ``sesiones`` sessions of the rule (dates that are
+      later omitted because of a conflict still count); ``fecha_fin`` is the
+      last one.
+    - ``TERMINA_NUNCA``: up to the horizon (at least the first session);
+      ``fecha_fin`` is ``None``.
+
+    More than ``MAX_SESIONES_SERIE`` sessions raise ``SerieDemasiadoLarga``.
+    ``fecha_inicio`` (and ``fecha_fin`` when given) later than
+    ``fecha_maxima_serie``, a date overflow or a plan without any session
+    raise ``ValueError`` (forms show it as an error; ``crear_serie``
+    translates it to ``SerieInvalida``).
+    """
+    maxima = fecha_maxima_serie(hoy)
+    if fecha_inicio > maxima or (
+        termina == TERMINA_FECHA and fecha_fin is not None and fecha_fin > maxima
+    ):
+        raise ValueError(mensaje_fecha_maxima_serie(hoy))
+    try:
+        if termina == TERMINA_SESIONES:
+            if not sesiones or sesiones > MAX_SESIONES_SERIE:
+                raise SerieDemasiadoLarga(mensaje_serie_demasiado_larga())
+            fecha_fin = ocurrencia_serie(frecuencia, fecha_inicio, sesiones - 1)
+            hasta = fecha_fin
+        elif termina == TERMINA_FECHA:
+            if fecha_fin is None:
+                raise ValueError("Falta la fecha de fin de la serie.")
+            hasta = fecha_fin
+        elif termina == TERMINA_NUNCA:
+            fecha_fin = None
+            hasta = max(horizonte_series(hoy), fecha_inicio)
+        else:
+            raise ValueError(f"Fin de serie desconocido: {termina}")
+        fechas = fechas_de_serie(
+            frecuencia, fecha_inicio, hasta, limite=MAX_SESIONES_SERIE + 1
+        )
+    except OverflowError as exc:
+        raise ValueError(mensaje_fecha_maxima_serie(hoy)) from exc
+    if not fechas:
+        raise ValueError("La serie no tiene ninguna sesión entre esas fechas.")
+    if len(fechas) > MAX_SESIONES_SERIE:
+        if termina != TERMINA_NUNCA:
+            raise SerieDemasiadoLarga(mensaje_serie_demasiado_larga())
+        fechas = fechas[:MAX_SESIONES_SERIE]
+        hasta = fechas[-1]
+    return fechas, fecha_fin, hasta
+
+
+def mensaje_serie_demasiado_larga():
+    return (
+        f"Una serie puede tener como máximo {MAX_SESIONES_SERIE} sesiones. "
+        "Elegí una fecha de fin anterior, menos sesiones o \"Sin fin\"."
+    )
+
+
+class AgendaEnMemoria:
+    """Appointments, holds, blocks and working hours of a date range.
+
+    Three queries in total, then every candidate date is checked in memory
+    (``evaluar``). Same rules as single bookings: appointments overlap on
+    the same date with half-open ``[inicio, fin)`` minutes (like
+    ``hay_conflicto_horario``), blocks are compared as aware datetimes
+    (like ``bloqueo_en_horario``), current email-verification holds take
+    their slot. ``ocupar`` adds a session just planned, so the next ones (of
+    the same or another series) see it.
+    """
+
+    def __init__(self, psicologo, desde, hasta, ahora=None):
+        ahora = ahora or timezone.now()
+        self.ocupados = defaultdict(list)
+        for fecha, hora, duracion, estado in Turno.objects.filter(
+            q_ocupa_horario(ahora),
+            psicologo=psicologo,
+            fecha__range=(desde, hasta),
+        ).values_list("fecha", "hora", "duracion_minutos", "estado"):
+            inicio = _minutos(hora)
+            self.ocupados[fecha].append(
+                (inicio, inicio + duracion, estado == Turno.ESTADO_POR_VERIFICAR)
+            )
+        # Sessions may cross midnight: blocks of the following day count too.
+        self.bloqueos = list(
+            _bloqueos_que_tocan(psicologo, desde, hasta + timedelta(days=1))
+            .order_by("inicio", "pk")
+            .values_list("inicio", "fin", "motivo")
+        )
+        self.tramos = defaultdict(list)
+        for dia, inicio, fin in Horario.objects.filter(psicologo=psicologo).values_list(
+            "dia_semana", "horaInicio", "horaFin"
+        ):
+            self.tramos[dia].append((_minutos(inicio), _minutos(fin)))
+
+    def evaluar(self, fecha, hora, duracion):
+        """Return ``(conflicto or None, detalle, fuera_de_horario)``."""
+        inicio = _minutos(hora)
+        fin = inicio + duracion
+        fuera = not any(
+            t_inicio <= inicio and fin <= t_fin
+            for t_inicio, t_fin in self.tramos.get(fecha.weekday(), ())
+        )
+        if fecha_hora_esta_en_pasado(fecha, hora):
+            return CONFLICTO_PASADO, "la fecha ya pasó", fuera
+        choques = [
+            es_retencion
+            for o_inicio, o_fin, es_retencion in self.ocupados.get(fecha, ())
+            if inicio < o_fin and o_inicio < fin
+        ]
+        if choques and not all(choques):
+            return CONFLICTO_TURNO, "se superpone con otro turno", fuera
+        if choques:
+            return (
+                CONFLICTO_RETENCION,
+                "está retenido por una reserva online sin confirmar",
+                fuera,
+            )
+        a_inicio, a_fin = intervalo_turno(fecha, hora, duracion)
+        for b_inicio, b_fin, motivo in self.bloqueos:
+            if b_inicio < a_fin and a_inicio < b_fin:
+                detalle = "cae en un bloqueo de tu agenda"
+                if motivo:
+                    detalle += f" ({motivo})"
+                return CONFLICTO_BLOQUEO, detalle, fuera
+        return None, "", fuera
+
+    def ocupar(self, fecha, hora, duracion):
+        inicio = _minutos(hora)
+        self.ocupados[fecha].append((inicio, inicio + duracion, False))
+
+
+def previsualizar_serie(psicologo, fechas, hora, duracion_minutos=None, ahora=None):
+    """What creating the series would do with each date (no writes).
+
+    Returns one dict per date: ``fecha``, ``hora``, ``conflicto`` (None or
+    ``CONFLICTO_*``), ``detalle``, ``fuera_de_horario`` and ``se_crea``.
+    Constant number of queries (``AgendaEnMemoria``), whatever the dates.
+    """
+    duracion = duracion_minutos or psicologo.duracion_turno_minutos
+    if not fechas:
+        return []
+    agenda = AgendaEnMemoria(psicologo, fechas[0], fechas[-1], ahora)
+    filas = []
+    for fecha in fechas:
+        conflicto, detalle, fuera = agenda.evaluar(fecha, hora, duracion)
+        if conflicto is None:
+            agenda.ocupar(fecha, hora, duracion)
+        filas.append(
+            {
+                "fecha": fecha,
+                "hora": hora,
+                "conflicto": conflicto,
+                "detalle": detalle,
+                "fuera_de_horario": fuera,
+                "se_crea": conflicto is None,
+            }
+        )
+    return filas
+
+
+class ResultadoSerie:
+    """Outcome of ``crear_serie``.
+
+    ``omitidas``: ``(fecha, detalle)`` of the dates skipped now because of a
+    conflict. ``cambiaron``: the subset that was free in the preview the
+    psychologist confirmed (the agenda changed in between).
+    """
+
+    def __init__(self, serie, turnos, omitidas, cambiaron, paciente_nuevo):
+        self.serie = serie
+        self.turnos = turnos
+        self.omitidas = omitidas
+        self.cambiaron = cambiaron
+        self.paciente_nuevo = paciente_nuevo
+
+
+def crear_serie(
+    psicologo,
+    datos,
+    paciente=None,
+    datos_paciente=None,
+    paciente_de_cartera=False,
+    fechas_confirmadas=None,
+):
+    """Create a series and its first batch of appointments atomically.
+
+    ``datos``: cleaned data of ``TurnoForm`` (``fecha``, ``hora``,
+    ``modalidad``, ``estado``, ``precio``, ``repetir``, ``termina``,
+    ``fecha_fin``, ``sesiones``). The patient is resolved as in
+    ``guardar_turno_con_paciente`` (roster patient re-checked under the
+    lock, or a NEW account from ``datos_paciente``).
+
+    Everything runs under the psychologist's row lock and every date is
+    re-checked there. ``fechas_confirmadas`` (the dates the preview said
+    would be created): only those are created; any of them that is no longer
+    free is skipped and reported in ``ResultadoSerie.cambiaron``. Past dates
+    are never generated. If no date is left, nothing is created and
+    ``TurnoNoDisponible`` is raised. Dates that cannot be planned
+    (``planificar_serie``'s ``ValueError``) raise ``SerieInvalida``. No
+    email is sent here (see ``notificaciones.avisar_serie_agendada``).
+    """
+    if paciente is None and datos_paciente is None:
+        raise ValueError("Se requiere un paciente o sus datos.")
+    estado = datos.get("estado") or Turno.ESTADO_PENDIENTE
+    if estado not in ESTADOS_ACTIVOS:
+        raise ValueError("Una serie solo puede crear turnos pendientes o confirmados.")
+    frecuencia = datos["repetir"]
+    hora = datos["hora"]
+    try:
+        fechas, fecha_fin, generada_hasta = planificar_serie(
+            frecuencia,
+            datos["fecha"],
+            datos["termina"],
+            fecha_fin=datos.get("fecha_fin"),
+            sesiones=datos.get("sesiones"),
+        )
+    except SerieDemasiadoLarga:
+        raise
+    except (ValueError, OverflowError) as exc:
+        raise SerieInvalida(str(exc)) from exc
+    confirmadas = set(fechas_confirmadas) if fechas_confirmadas is not None else None
+
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=psicologo.pk)
+        ahora = timezone.now()
+        borrar_retenciones_vencidas(psicologo, ahora)
+        paciente_nuevo = paciente is None
+        if paciente_nuevo:
+            paciente = _crear_paciente_nuevo(psicologo, datos_paciente)
+            psicologo.pacientes.add(paciente)
+        elif not psicologo.pacientes.filter(pk=paciente.pk).exists():
+            if paciente_de_cartera:
+                raise PacienteFueraDeCartera(MENSAJE_PACIENTE_YA_NO_EN_CARTERA)
+            psicologo.pacientes.add(paciente)
+
+        duracion = psicologo.duracion_turno_minutos
+        agenda = AgendaEnMemoria(psicologo, fechas[0], fechas[-1], ahora)
+        a_crear, omitidas, cambiaron = [], [], []
+        for fecha in fechas:
+            if confirmadas is not None and fecha not in confirmadas:
+                continue  # Shown as omitted in the preview.
+            conflicto, detalle, _fuera = agenda.evaluar(fecha, hora, duracion)
+            if conflicto is not None:
+                omitidas.append((fecha, detalle))
+                if confirmadas is not None:
+                    cambiaron.append((fecha, detalle))
+                continue
+            agenda.ocupar(fecha, hora, duracion)
+            a_crear.append(fecha)
+        if not a_crear:
+            raise TurnoNoDisponible(
+                "Ninguna de las fechas de la serie está disponible: no se creó la serie."
+            )
+
+        precio = datos.get("precio")
+        if precio is None:
+            precio = psicologo.precio_turno or Decimal("0.00")
+        serie = Serie.objects.create(
+            psicologo=psicologo,
+            paciente=paciente,
+            frecuencia=frecuencia,
+            fecha_inicio=datos["fecha"],
+            hora=hora,
+            duracion_minutos=duracion,
+            modalidad=datos["modalidad"],
+            precio=precio,
+            fecha_fin=fecha_fin,
+            generada_hasta=generada_hasta,
+        )
+        turnos = [
+            Turno(
+                psicologo=psicologo,
+                paciente=paciente,
+                serie=serie,
+                fecha=fecha,
+                hora=hora,
+                duracion_minutos=duracion,
+                modalidad=serie.modalidad,
+                estado=estado,
+                precio=precio,
+            )
+            for fecha in a_crear
+        ]
+        try:
+            with transaction.atomic():
+                # One INSERT; the roster was already checked above.
+                Turno.objects.bulk_create(turnos)
+        except IntegrityError as exc:
+            raise TurnoNoDisponible(
+                "Uno de los horarios acaba de ser reservado. Revisá las fechas e intentá de nuevo."
+            ) from exc
+    return ResultadoSerie(serie, turnos, omitidas, cambiaron, paciente_nuevo)
+
+
+def series_para_extender(hoy=None):
+    """Active series whose generated range is behind the horizon.
+
+    Skipped (not extended): inactive series, series already generated up to
+    their ``fecha_fin``, inactive psychologists or patients, and patients
+    no longer in the psychologist's roster.
+    """
+    horizonte = horizonte_series(hoy)
+    en_cartera = Psicologo.pacientes.through.objects.filter(
+        psicologo_id=OuterRef("psicologo_id"), paciente_id=OuterRef("paciente_id")
+    )
+    return Serie.objects.filter(
+        Q(fecha_fin__isnull=True) | Q(fecha_fin__gt=F("generada_hasta")),
+        Exists(en_cartera),
+        activa=True,
+        generada_hasta__lt=horizonte,
+        psicologo__is_active=True,
+        paciente__is_active=True,
+    )
+
+
+class ResumenExtension:
+    def __init__(self):
+        self.series = 0
+        self.creados = 0
+        self.omitidos = []  # (serie_id, fecha, detalle)
+        self.errores = 0
+
+
+def extender_series(hoy=None):
+    """Generate the sessions of active series up to the horizon. Idempotent.
+
+    One transaction per psychologist, under their row lock: the series are
+    re-read locked there (two concurrent runs cannot both extend one),
+    conflicting dates are omitted and logged, and ``generada_hasta``
+    advances so they are never retried. Queries are per psychologist (not
+    per date): agenda in 3 queries, one bulk INSERT, one bulk UPDATE.
+    Extended sessions are created pending (the day-before reconfirmation
+    applies to them as to any appointment).
+    """
+    hoy = hoy or timezone.localdate()
+    resumen = ResumenExtension()
+    psicologo_ids = sorted(
+        set(series_para_extender(hoy).values_list("psicologo_id", flat=True))
+    )
+    for psicologo_id in psicologo_ids:
+        try:
+            _extender_series_de(psicologo_id, hoy, resumen)
+        except Exception:
+            resumen.errores += 1
+            logger.exception(
+                "No se pudieron extender las series del psicólogo %s.", psicologo_id
+            )
+    return resumen
+
+
+def _extender_series_de(psicologo_id, hoy, resumen):
+    horizonte = horizonte_series(hoy)
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=psicologo_id)
+        ahora = timezone.now()
+        borrar_retenciones_vencidas(psicologo, ahora)
+        series = list(
+            series_para_extender(hoy)
+            .filter(psicologo=psicologo)
+            .select_for_update()
+            .order_by("pk")
+        )
+        planes = []
+        for serie in series:
+            hasta = horizonte if serie.fecha_fin is None else min(serie.fecha_fin, horizonte)
+            desde = max(serie.generada_hasta + timedelta(days=1), hoy)
+            fechas = fechas_de_serie(
+                serie.frecuencia, serie.fecha_inicio, hasta, desde=desde,
+                limite=MAX_SESIONES_SERIE,
+            )
+            if len(fechas) == MAX_SESIONES_SERIE:
+                hasta = fechas[-1]
+            planes.append((serie, fechas, hasta))
+        todas = [fecha for _, fechas, _ in planes for fecha in fechas]
+        nuevos = []
+        if todas:
+            agenda = AgendaEnMemoria(psicologo, min(todas), max(todas), ahora)
+            for serie, fechas, _hasta in planes:
+                for fecha in fechas:
+                    conflicto, detalle, _fuera = agenda.evaluar(
+                        fecha, serie.hora, serie.duracion_minutos
+                    )
+                    if conflicto is not None:
+                        resumen.omitidos.append((serie.pk, fecha, detalle))
+                        logger.info(
+                            "Serie %s: se omitió la sesión del %s %s (%s).",
+                            serie.pk, fecha, serie.hora, detalle,
+                        )
+                        continue
+                    agenda.ocupar(fecha, serie.hora, serie.duracion_minutos)
+                    nuevos.append(
+                        Turno(
+                            psicologo=psicologo,
+                            paciente_id=serie.paciente_id,
+                            serie=serie,
+                            fecha=fecha,
+                            hora=serie.hora,
+                            duracion_minutos=serie.duracion_minutos,
+                            modalidad=serie.modalidad,
+                            estado=Turno.ESTADO_PENDIENTE,
+                            precio=serie.precio,
+                        )
+                    )
+        for serie, _fechas, hasta in planes:
+            serie.generada_hasta = max(serie.generada_hasta, hasta)
+        if nuevos:
+            Turno.objects.bulk_create(nuevos)
+        if series:
+            Serie.objects.bulk_update(series, ["generada_hasta"])
+    resumen.series += len(series)
+    resumen.creados += len(nuevos)
+
+
+def turnos_cancelables_de_serie(serie, desde=None):
+    """Future pending/confirmed appointments of the series (from ``desde``).
+
+    Past appointments (date/time already passed) and done or cancelled ones
+    are never touched.
+    """
+    ahora = timezone.localtime()
+    hoy, hora_actual = ahora.date(), ahora.time().replace(tzinfo=None)
+    turnos = Turno.objects.filter(serie=serie, estado__in=ESTADOS_ACTIVOS).filter(
+        Q(fecha__gt=hoy) | Q(fecha=hoy, hora__gte=hora_actual)
+    )
+    if desde is not None:
+        turnos = turnos.filter(fecha__gte=desde)
+    return turnos.order_by("fecha", "hora", "idTurno")
+
+
+def cancelar_serie(serie, desde=None):
+    """End a series and cancel its future active appointments.
+
+    Only pending/confirmed appointments whose date/time has not passed are
+    cancelled (``turnos_cancelables_de_serie``); past, done and already
+    cancelled ones are left as they are.
+
+    - ``desde=None``: the whole series from now on. It becomes inactive and
+      its ``fecha_fin`` is set to yesterday (if that is earlier), so it is
+      never extended again; today's appointments not yet started are
+      cancelled too.
+    - ``desde=<date>``: "this one and the following". ``fecha_fin`` becomes
+      the day before ``desde`` (if that is earlier than the current one) and
+      the appointments from ``desde`` on are cancelled. A future ``desde``
+      keeps the series active (its earlier sessions still belong to it);
+      ``extender_series`` never generates past ``fecha_fin``. With ``desde``
+      today or earlier the series becomes inactive.
+
+    Returns ``(serie, cancelados)``: ``cancelados`` is the list of the
+    appointments cancelled now (with their previous data, for the email to
+    the patient). Under the psychologist's lock; ``Serie.DoesNotExist`` if
+    the series is not theirs anymore.
+    """
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=serie.psicologo_id)
+        serie = Serie.objects.select_for_update().get(pk=serie.pk, psicologo=psicologo)
+        hoy = timezone.localdate()
+        if desde is None or desde <= hoy:
+            serie.activa = False
+        nuevo_fin = (desde or hoy) - timedelta(days=1)
+        if serie.fecha_fin is None or nuevo_fin < serie.fecha_fin:
+            serie.fecha_fin = nuevo_fin
+        serie.save(update_fields=["activa", "fecha_fin"])
+        # Rows locked: the patient's "No puedo ir" (which only locks its own
+        # row) cannot change them between the SELECT and the UPDATE.
+        cancelados = list(turnos_cancelables_de_serie(serie, desde).select_for_update())
+        Turno.objects.filter(pk__in=[turno.pk for turno in cancelados]).update(
+            estado=Turno.ESTADO_CANCELADO
+        )
+        for turno in cancelados:
+            turno.estado_anterior = turno.estado
+            turno.estado = Turno.ESTADO_CANCELADO
+    return serie, cancelados
+
+
+def series_activas(psicologo):
+    """Active series of the psychologist with their next session (one query)."""
+    ahora = timezone.localtime()
+    hoy, hora_actual = ahora.date(), ahora.time().replace(tzinfo=None)
+    proximos = (
+        Turno.objects.filter(serie=OuterRef("pk"), estado__in=ESTADOS_ACTIVOS)
+        .filter(Q(fecha__gt=hoy) | Q(fecha=hoy, hora__gte=hora_actual))
+        .order_by("fecha", "hora")
+    )
+    return (
+        Serie.objects.filter(psicologo=psicologo, activa=True)
+        .filter(Q(fecha_fin__isnull=True) | Q(fecha_fin__gte=hoy))
+        .annotate(
+            proxima_fecha=Subquery(proximos.values("fecha")[:1]),
+            proxima_hora=Subquery(proximos.values("hora")[:1]),
+        )
+        .select_related("paciente")
+        .order_by("paciente__last_name", "paciente__first_name", "pk")
+    )
+
+
+# --- Cambios del paciente desde "Mis turnos" ---
+#
+# El paciente logueado puede cancelar o cambiar de horario sus turnos
+# pendientes o confirmados mientras falte MÁS de
+# ``Psicologo.horas_limite_cambios`` horas para el inicio (0 = hasta que
+# empieza). El límite se valida siempre en el servidor, bajo el lock del
+# psicólogo; la pantalla solo decide qué botones mostrar.
+#
+# El "No puedo ir" del mail de reconfirmación (``responder_reconfirmacion``)
+# NO aplica este límite: ese mail llega el día anterior y el paciente
+# siempre tiene que poder avisar que no va (mejor que no presentarse).
+
+
+class CambioNoPermitido(Exception):
+    """The patient cannot cancel or move this appointment online (now)."""
+
+
+MENSAJE_TURNO_NO_ACTIVO = "Este turno ya no está pendiente ni confirmado."
+MENSAJE_TURNO_YA_PASO = "Este turno ya pasó."
+MENSAJE_MISMO_HORARIO = (
+    "Elegiste el mismo día, horario y modalidad que ya tenías. Elegí otro horario."
+)
+MENSAJE_PROFESIONAL_SIN_RESERVAS = (
+    "El profesional no está tomando turnos online en este momento. Contactalo "
+    "para cambiar el horario."
+)
+
+
+def mensaje_limite_cambios(psicologo):
+    """"Para cambios con menos de X horas, contactá a tu profesional"."""
+    return (
+        f"Para cambios con menos de {psicologo.horas_limite_cambios} horas, "
+        "contactá a tu profesional."
+    )
+
+
+def inicio_turno(turno):
+    """Aware start of an appointment (stored as local date + time)."""
+    return intervalo_turno(turno.fecha, turno.hora, turno.duracion_minutos)[0]
+
+
+def limite_cambios_paciente(turno):
+    """Moment from which the patient can no longer change ``turno`` online."""
+    return inicio_turno(turno) - timedelta(hours=turno.psicologo.horas_limite_cambios)
+
+
+def motivo_cambio_no_permitido(turno, ahora=None):
+    """``None`` if the patient can cancel/move ``turno`` now, else why not.
+
+    Allowed only for pending/confirmed appointments that have not started,
+    while ``ahora`` is strictly before ``limite_cambios_paciente`` (exactly
+    at the limit it is no longer allowed). Compared in local time.
+    """
+    if turno.estado not in ESTADOS_ACTIVOS:
+        return MENSAJE_TURNO_NO_ACTIVO
+    ahora = timezone.localtime(ahora or timezone.now())
+    if timezone.localtime(inicio_turno(turno)) <= ahora:
+        return MENSAJE_TURNO_YA_PASO
+    if ahora >= timezone.localtime(limite_cambios_paciente(turno)):
+        return mensaje_limite_cambios(turno.psicologo)
+    return None
+
+
+def motivo_reprogramacion_no_permitida(turno, ahora=None):
+    """``None`` if the patient can move ``turno`` now, else why not.
+
+    Same as ``motivo_cambio_no_permitido`` plus: the psychologist must be
+    active (taking bookings). Cancelling does not require it.
+    """
+    motivo = motivo_cambio_no_permitido(turno, ahora)
+    if motivo is not None:
+        return motivo
+    if not turno.psicologo.is_active:
+        return MENSAJE_PROFESIONAL_SIN_RESERVAS
+    return None
+
+
+def anotar_cambios_paciente(turno, ahora=None):
+    """Set ``turno.futuro_activo`` and ``turno.puede_cambiar`` for "Mis turnos".
+
+    ``futuro_activo``: pending/confirmed and not started. ``puede_cambiar``:
+    besides, outside the psychologist's change limit (buttons are shown);
+    a future active appointment that cannot change shows the contact text.
+    """
+    motivo = motivo_cambio_no_permitido(turno, ahora)
+    turno.puede_cambiar = motivo is None
+    turno.futuro_activo = motivo is None or motivo not in (
+        MENSAJE_TURNO_NO_ACTIVO, MENSAJE_TURNO_YA_PASO,
+    )
+    return turno
+
+
+def turno_futuro_activo(turno, ahora=None, estado=None):
+    """Pending/confirmed appointment that has not started yet.
+
+    ``estado``: check this status instead of the current one (e.g. the one
+    it had before being cancelled).
+    """
+    if (estado or turno.estado) not in ESTADOS_ACTIVOS:
+        return False
+    return inicio_turno(turno) > (ahora or timezone.now())
+
+
+def _turno_del_paciente_bloqueado(turno, paciente):
+    """Lock the psychologist and the patient's appointment (in a transaction).
+
+    ``Turno.DoesNotExist`` if it is not the patient's (or a hold).
+    """
+    psicologo = Psicologo.objects.select_for_update().get(pk=turno.psicologo_id)
+    turno = (
+        turnos_reales()
+        .select_for_update()
+        .get(pk=turno.pk, paciente=paciente, psicologo=psicologo)
+    )
+    turno.psicologo = psicologo
+    return turno
+
+
+def cancelar_turno_paciente(turno, paciente, ahora=None):
+    """The patient cancels one of their appointments from "Mis turnos".
+
+    Under the psychologist's and the row's locks the change limit is
+    re-checked (``CambioNoPermitido``). Cancelling frees the slot. For an
+    appointment of a series only this session is cancelled: the series and
+    its other sessions stay as they are. Returns the cancelled appointment.
+    """
+    with transaction.atomic():
+        turno = _turno_del_paciente_bloqueado(turno, paciente)
+        motivo = motivo_cambio_no_permitido(turno, ahora)
+        if motivo is not None:
+            raise CambioNoPermitido(motivo)
+        turno.estado = Turno.ESTADO_CANCELADO
+        turno.save(update_fields=["estado"])
+    return turno
+
+
+def ventana_reprogramacion():
+    """Dates the patient can move an appointment to (same as the public agenda)."""
+    return ventana_agenda_publica()
+
+
+def horarios_para_reprogramar(turno, desde=None, hasta=None, ahora=None):
+    """``{fecha: [start times]}`` the patient can move ``turno`` to.
+
+    Same psychologist, same duration as the appointment, inside the
+    psychologist's working hours, without appointments, current holds nor
+    blocks (``disponibilidad_en_rango``; the appointment's own slot counts
+    as free), and starting more than ``horas_limite_cambios`` from now.
+    Default range: ``ventana_reprogramacion``. Constant number of queries.
+    """
+    ventana_desde, ventana_hasta = ventana_reprogramacion()
+    desde = max(desde or ventana_desde, ventana_desde)
+    hasta = min(hasta or ventana_hasta, ventana_hasta)
+    if desde > hasta:
+        return {}
+    minimo = (ahora or timezone.now()) + timedelta(
+        hours=turno.psicologo.horas_limite_cambios
+    )
+    dias = disponibilidad_en_rango(
+        turno.psicologo,
+        desde,
+        hasta,
+        excluir_turno_id=turno.pk,
+        duracion_minutos=turno.duracion_minutos,
+    )
+    return {
+        fecha: [
+            hora for hora in horas
+            if intervalo_turno(fecha, hora, turno.duracion_minutos)[0] > minimo
+        ]
+        for fecha, horas in dias.items()
+    }
+
+
+def reprogramar_turno_paciente(turno, paciente, fecha, hora, modalidad, ahora=None):
+    """The patient moves one of their appointments to another free slot.
+
+    Same row (its id, price, duration and series stay): only date, time and
+    modality change. It goes back to pending and the day-before
+    reconfirmation is sent again (``reconfirmacion_enviada_en`` reset). An
+    appointment of a series stays in it as an exception (the series never
+    regenerates that date).
+
+    Under the psychologist's lock: expired holds are deleted, the original
+    appointment must still be changeable (``CambioNoPermitido``) and the new
+    slot must be in ``horarios_para_reprogramar`` (appointments, current
+    holds, blocks, past and the change limit; ``TurnoNoDisponible``).
+    Returns the moved appointment with ``fecha_anterior``/``hora_anterior``.
+    """
+    if modalidad not in dict(Turno.MODALIDAD_CHOICES):
+        raise ValueError(f"Modalidad desconocida: {modalidad}")
+    if isinstance(hora, str):
+        hora = time.fromisoformat(hora)
+    ahora = ahora or timezone.now()
+    try:
+        with transaction.atomic():
+            turno = _turno_del_paciente_bloqueado(turno, paciente)
+            borrar_retenciones_vencidas(turno.psicologo, ahora)
+            motivo = motivo_reprogramacion_no_permitida(turno, ahora)
+            if motivo is not None:
+                raise CambioNoPermitido(motivo)
+            if (fecha, hora, modalidad) == (turno.fecha, turno.hora, turno.modalidad):
+                raise CambioNoPermitido(MENSAJE_MISMO_HORARIO)
+            libres = horarios_para_reprogramar(turno, fecha, fecha, ahora).get(fecha, [])
+            if hora not in libres:
+                raise TurnoNoDisponible(MENSAJE_HORARIO_NO_DISPONIBLE)
+
+            fecha_anterior, hora_anterior = turno.fecha, turno.hora
+            turno.fecha = fecha
+            turno.hora = hora
+            turno.modalidad = modalidad
+            turno.estado = Turno.ESTADO_PENDIENTE
+            turno.reconfirmacion_enviada_en = None
+            with transaction.atomic():
+                turno.save(
+                    update_fields=[
+                        "fecha", "hora", "modalidad", "estado",
+                        "reconfirmacion_enviada_en",
+                    ]
+                )
+    except IntegrityError as exc:
+        raise TurnoNoDisponible(
+            "Ese horario acaba de ser reservado. Elegí otro horario disponible."
+        ) from exc
+    turno.fecha_anterior = fecha_anterior
+    turno.hora_anterior = hora_anterior
+    return turno
+
+
+# --- Obras sociales propias del psicólogo y fichas de sus pacientes ---
+#
+# Solo sirven para organizar a los pacientes (etiquetarlos y contarlos): no
+# tienen que ver con precios ni cobros. Cada profesional carga las suyas; el
+# mismo paciente puede tener una etiqueta distinta con cada profesional.
+
+# Valor del filtro "Sin obra social" en la pantalla de pacientes.
+FILTRO_SIN_OBRA_SOCIAL = "sin"
+MENSAJE_OBRA_SOCIAL_DUPLICADA = "Ya tenés una obra social con ese nombre."
+MENSAJE_OBRA_SOCIAL_VACIA = "Escribí el nombre de la obra social."
+MENSAJE_OBRA_SOCIAL_NO_DISPONIBLE = "Esa obra social no existe o no es una de las tuyas."
+MENSAJE_PACIENTE_AJENO = "Ese paciente no es uno de los tuyos."
+# Tope de obras sociales propias por profesional (evita listas sin fin).
+MAX_OBRAS_SOCIALES = 100
+MENSAJE_OBRAS_SOCIALES_TOPE = (
+    f"Llegaste al máximo de {MAX_OBRAS_SOCIALES} obras sociales. "
+    "Eliminá alguna que no uses para agregar otra."
+)
+
+
+class ObraSocialInvalida(ValueError):
+    """Raised when a health insurance name is empty or already used."""
+
+
+class ObraSocialNoDisponible(Exception):
+    """Raised when the health insurance does not exist or is another's."""
+
+
+def pacientes_del_psicologo(psicologo):
+    """The psychologist's patients: their roster plus anyone with real appointments.
+
+    Appointments always add the patient to the roster, but the roster can be
+    edited by hand (admin), so patients with appointments are included too.
+    """
+    en_cartera = Psicologo.pacientes.through.objects.filter(
+        psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
+    )
+    con_turnos = turnos_reales().filter(
+        psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
+    )
+    return Paciente.objects.filter(Exists(en_cartera) | Exists(con_turnos))
+
+
+def validar_nombre_obra_social(psicologo, nombre, excluir_pk=None):
+    """Return the normalized name or raise ``ObraSocialInvalida``."""
+    nombre = normalizar_nombre_obra_social(nombre)
+    if not nombre:
+        raise ObraSocialInvalida(MENSAJE_OBRA_SOCIAL_VACIA)
+    repetidas = ObraSocialProfesional.objects.filter(
+        psicologo_id=psicologo.pk, nombre_clave=clave_obra_social(nombre)
+    )
+    if excluir_pk is not None:
+        repetidas = repetidas.exclude(pk=excluir_pk)
+    if repetidas.exists():
+        raise ObraSocialInvalida(MENSAJE_OBRA_SOCIAL_DUPLICADA)
+    return nombre
+
+
+def crear_obra_social(psicologo, nombre):
+    """Create one of the psychologist's own health insurances.
+
+    Unique per psychologist ignoring case and extra spaces; raises
+    ``ObraSocialInvalida`` when the name is empty or already used (also if a
+    concurrent request created it first: the UNIQUE decides).
+    """
+    nombre = validar_nombre_obra_social(psicologo, nombre)
+    try:
+        with transaction.atomic():
+            # Bajo el lock del psicólogo: dos altas simultáneas no pasan el tope.
+            Psicologo.objects.select_for_update().filter(pk=psicologo.pk).first()
+            if (
+                ObraSocialProfesional.objects.filter(psicologo_id=psicologo.pk).count()
+                >= MAX_OBRAS_SOCIALES
+            ):
+                raise ObraSocialInvalida(MENSAJE_OBRAS_SOCIALES_TOPE)
+            return ObraSocialProfesional.objects.create(
+                psicologo=psicologo, nombre=nombre
+            )
+    except IntegrityError as exc:
+        raise ObraSocialInvalida(MENSAJE_OBRA_SOCIAL_DUPLICADA) from exc
+
+
+def renombrar_obra_social(obra_social, nombre):
+    """Rename a health insurance (same rules as ``crear_obra_social``)."""
+    nombre = validar_nombre_obra_social(
+        obra_social.psicologo, nombre, excluir_pk=obra_social.pk
+    )
+    obra_social.nombre = nombre
+    try:
+        with transaction.atomic():
+            obra_social.save(update_fields=["nombre"])
+    except IntegrityError as exc:
+        raise ObraSocialInvalida(MENSAJE_OBRA_SOCIAL_DUPLICADA) from exc
+    return obra_social
+
+
+def eliminar_obra_social(obra_social):
+    """Delete a health insurance; its patients are left without one.
+
+    Returns how many patients were labeled with it.
+    """
+    with transaction.atomic():
+        # Bloqueada: una asignación concurrente espera y luego no la encuentra.
+        bloqueada = (
+            ObraSocialProfesional.objects.select_for_update()
+            .filter(pk=obra_social.pk)
+            .first()
+        )
+        if bloqueada is None:
+            return 0
+        etiquetados = bloqueada.fichas.count()
+        bloqueada.delete()  # FichaPaciente.obra_social: SET_NULL.
+    return etiquetados
+
+
+def _ficha_paciente(psicologo, paciente):
+    """Get or create the psychologist's file of the patient.
+
+    A concurrent request may create it between the SELECT and the INSERT:
+    the UNIQUE fails and the existing one is read (savepoint, no 500).
+    """
+    try:
+        with transaction.atomic():
+            ficha, _creada = FichaPaciente.objects.get_or_create(
+                psicologo=psicologo, paciente=paciente
+            )
+    except IntegrityError:
+        ficha = FichaPaciente.objects.get(psicologo=psicologo, paciente=paciente)
+    return ficha
+
+
+def asignar_obra_social_paciente(psicologo, paciente, obra_social):
+    """Label one of the psychologist's patients (``obra_social=None`` removes it).
+
+    Raises ``PacienteFueraDeCartera`` if the patient is not theirs and
+    ``ObraSocialNoDisponible`` if the health insurance is another
+    psychologist's (or was deleted meanwhile). The label only affects this
+    psychologist's ``FichaPaciente``.
+    """
+    if not pacientes_del_psicologo(psicologo).filter(pk=paciente.pk).exists():
+        raise PacienteFueraDeCartera(MENSAJE_PACIENTE_AJENO)
+    with transaction.atomic():
+        if obra_social is not None:
+            # Bloqueada: no puede borrarse entre la validación y el guardado.
+            obra_social = (
+                ObraSocialProfesional.objects.select_for_update()
+                .filter(pk=obra_social.pk, psicologo_id=psicologo.pk)
+                .first()
+            )
+            if obra_social is None:
+                raise ObraSocialNoDisponible(MENSAJE_OBRA_SOCIAL_NO_DISPONIBLE)
+        ficha = _ficha_paciente(psicologo, paciente)
+        ficha.obra_social = obra_social
+        ficha.clean()
+        ficha.save(update_fields=["obra_social"])
+    return ficha
+
+
+def _q_busqueda_paciente(busqueda):
+    """Every word must match the first/last name, email or DNI."""
+    filtro = Q()
+    for palabra in busqueda.split():
+        q_palabra = (
+            Q(first_name__icontains=palabra)
+            | Q(last_name__icontains=palabra)
+            | Q(email__icontains=palabra)
+            | Q(dni__icontains=palabra)
+        )
+        dni = normalizar_dni(palabra)
+        if dni and dni != palabra:
+            # "40.404.040" encuentra el DNI guardado como "40404040".
+            q_palabra |= Q(dni__icontains=dni)
+        filtro &= q_palabra
+    return filtro
+
+
+def listar_pacientes_psicologo(psicologo, obra_social="", busqueda=""):
+    """The psychologist's patients with their own label, filtered.
+
+    ``obra_social``: ``""`` (all), ``FILTRO_SIN_OBRA_SOCIAL`` or the id of
+    one of the psychologist's health insurances (anything else is ignored).
+    Each patient gets ``obra_social_id_ficha`` / ``obra_social_nombre``
+    (annotated: no extra query per patient).
+    """
+    ficha = FichaPaciente.objects.filter(
+        psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
+    )
+    pacientes = pacientes_del_psicologo(psicologo).annotate(
+        obra_social_id_ficha=Subquery(ficha.values("obra_social_id")[:1]),
+        obra_social_nombre=Subquery(ficha.values("obra_social__nombre")[:1]),
+    )
+
+    obra_social_filtrada = None
+    obra_social = (obra_social or "").strip()
+    if obra_social == FILTRO_SIN_OBRA_SOCIAL:
+        pacientes = pacientes.filter(obra_social_id_ficha__isnull=True)
+    elif obra_social.isdigit():
+        obra_social_filtrada = ObraSocialProfesional.objects.filter(
+            psicologo_id=psicologo.pk, pk=int(obra_social)
+        ).first()
+        if obra_social_filtrada is None:
+            obra_social = ""
+        else:
+            pacientes = pacientes.filter(obra_social_id_ficha=obra_social_filtrada.pk)
+    else:
+        obra_social = ""
+
+    busqueda = (busqueda or "").strip()
+    if busqueda:
+        pacientes = pacientes.filter(_q_busqueda_paciente(busqueda))
+
+    return {
+        "pacientes": pacientes.order_by("last_name", "first_name", "pk"),
+        "obra_social_filtro": obra_social,
+        "obra_social_filtrada": obra_social_filtrada,
+        "busqueda": busqueda,
+    }
+
+
+def conteo_pacientes_por_obra_social(psicologo):
+    """How many of the psychologist's patients have each of their labels.
+
+    Returns ``total``, ``sin_obra_social`` and ``obras_sociales`` (all of the
+    psychologist's health insurances, with ``cantidad``, including zeros).
+    """
+    pacientes = pacientes_del_psicologo(psicologo)
+    obras_sociales = list(
+        ObraSocialProfesional.objects.filter(psicologo_id=psicologo.pk).annotate(
+            cantidad=Count(
+                "fichas",
+                filter=Q(
+                    fichas__psicologo_id=psicologo.pk,
+                    fichas__paciente__in=pacientes.values("pk"),
+                ),
+            )
+        )
+    )
+    total = pacientes.count()
+    return {
+        "total": total,
+        "sin_obra_social": total - sum(o.cantidad for o in obras_sociales),
+        "obras_sociales": obras_sociales,
+    }

@@ -1,0 +1,41 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Nuevo turno · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>Nuevo turno</h1>
+        <p class="page-subtitle">Agendá un turno para un paciente nuevo o de tu cartera.</p>
+      </div>
+      <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:agenda' %}{% endif %}" class="btn btn-secondary">Volver sin guardar</a>
+    </div>
+
+    <section class="card">
+      <form method="post" action="{% url 'turnos:crear_turno' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:agenda' %}{% endif %}">
+
+        {% if form.non_field_errors %}
+          <div class="form-errors" role="alert">
+            {{ form.non_field_errors }}
+          </div>
+        {% endif %}
+
+        {% include "turnos/_paciente_turno_campos.html" %}
+        {% include "turnos/_turno_campos.html" %}
+        {% include "turnos/_serie_campos.html" %}
+
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary" data-serie-submit data-texto-serie="Ver fechas de la serie">Guardar turno</button>
+          <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:agenda' %}{% endif %}" class="btn btn-secondary">Volver sin guardar</a>
+        </div>
+      </form>
+    </section>
+  </div>
+{% endblock %}

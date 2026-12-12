@@ -1,0 +1,39 @@
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Tus datos · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Reserva online · Paso 2 de 3</span>
+{% endblock %}
+
+{% block user_info %}Tus datos{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Tus datos</h1>
+      <p class="page-subtitle">
+        Turno con {{ psicologo }} · {{ psicologo.duracion_turno_minutos }} minutos · {{ psicologo.precio_turno|pesos }}
+      </p>
+    </div>
+    <a href="{% url 'turnos:agenda_publica' psicologo.slug %}" class="btn btn-secondary">Cambiar día y hora</a>
+  </div>
+
+  {% include "turnos/_pasos_reserva.html" with paso=2 %}
+
+  <section class="card">
+    <form method="post" action="{% url 'turnos:reserva_datos' psicologo.slug %}">
+      {% csrf_token %}
+      {% if form.non_field_errors %}
+        <div class="form-errors" role="alert">{{ form.non_field_errors }}</div>
+      {% endif %}
+
+      {% include "turnos/_datos_paciente_campos.html" %}
+
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary">Continuar a confirmar</button>
+      </div>
+    </form>
+  </section>
+{% endblock %}

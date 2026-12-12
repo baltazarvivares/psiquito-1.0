@@ -1,152 +1,146 @@
-:root{
-  --bg:#fbfbfd;
-  --card:#ffffff;
-  --text:#1d1d1f;
-  --muted:#86868b;
-  --accent:#0071e3;
-  --accent-hover:#0077ed;
-  --border:#d2d2d7;
+/* ==========================================================================
+   Pantallas de cuenta (ingresar, crear cuenta, recuperar contraseña).
+   Se cargan después de turnos.css: usan sus tokens, botones, campos y
+   errores. Acá solo va el armado de la página y el botón de ver contraseña.
+   ========================================================================== */
+
+.cuenta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: var(--esp-6) var(--esp-4) var(--esp-7);
 }
-*{box-sizing:border-box;}
-body{
-  margin:0;
-  min-height:100vh;
-  display:flex;
-  align-items:center;
-  justify-content:center;
-  background:var(--bg);
-  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Helvetica,Arial,sans-serif;
-  color:var(--text);
+
+.cuenta__cabecera {
+  text-align: center;
+  margin-bottom: var(--esp-5);
 }
-.card{
-  width:100%;
-  max-width:380px;
-  padding:48px 40px 40px;
-  text-align:center;
+
+.cuenta__marca {
+  margin: 0;
+  font-size: var(--texto-lg);
+  font-weight: 600;
+  color: var(--texto);
 }
-.brand{
-  font-size:22px;
-  font-weight:600;
-  letter-spacing:-0.02em;
-  margin-bottom:6px;
+
+.cuenta__lema {
+  margin: var(--esp-1) 0 0;
+  color: var(--texto-secundario);
 }
-.subtitle{
-  font-size:15px;
-  color:var(--muted);
-  margin-bottom:32px;
+
+.cuenta__main {
+  width: 100%;
+  max-width: 460px;
 }
-form{
-  display:flex;
-  flex-direction:column;
-  gap:14px;
-  text-align:left;
+
+.cuenta__card {
+  padding: var(--esp-6) var(--esp-5);
 }
-label{
-  font-size:13px;
-  color:var(--muted);
-  margin-bottom:4px;
-  display:block;
+
+.cuenta__card h1 {
+  margin: 0 0 var(--esp-2);
+  font-size: var(--texto-xl);
 }
-input,
-select{
-  width:100%;
-  padding:12px 14px;
-  font-size:16px;
-  border:1px solid var(--border);
-  border-radius:10px;
-  background:var(--card);
-  color:var(--text);
-  outline:none;
-  transition:border-color .15s ease, box-shadow .15s ease;
+
+.cuenta__card .page-subtitle {
+  margin-bottom: var(--esp-5);
 }
-input:focus,
-select:focus{
-  border-color:var(--accent);
-  box-shadow:0 0 0 3px rgba(0,113,227,0.15);
+
+.cuenta__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-4);
 }
-.field{
-  margin-bottom:0;
+
+.cuenta__form .btn-primary {
+  width: 100%;
+  margin-top: var(--esp-2);
 }
-button{
-  margin-top:10px;
-  padding:12px 14px;
-  font-size:16px;
-  font-weight:500;
-  color:#fff;
-  background:var(--accent);
-  border:none;
-  border-radius:980px;
-  cursor:pointer;
-  transition:background .15s ease;
+
+/* Ayuda de la contraseña (lista de requisitos de Django). */
+.cuenta__form .field-help ul {
+  margin: var(--esp-1) 0 0;
+  padding-left: var(--esp-5);
 }
-button:hover{ background:var(--accent-hover); }
-button:focus-visible{
-  outline:2px solid var(--accent);
-  outline-offset:2px;
+
+/* Links de abajo: 44px de alto y subrayados. */
+.cuenta__links {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--esp-1);
+  margin: var(--esp-5) 0 0;
+  padding: var(--esp-4) 0 0;
+  border-top: 1px solid var(--borde);
+  list-style: none;
+  text-align: center;
 }
-.foot{
-  margin-top:24px;
-  font-size:13px;
-  color:var(--muted);
+
+.cuenta__links a,
+.cuenta__enlace {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--toque-min);
+  padding: 0 var(--esp-2);
+  font-weight: 600;
+  text-decoration: underline;
 }
-.foot a{
-  color:var(--accent);
-  text-decoration:none;
+
+/* Contraseña con botón "Mostrar" (44×44) dentro del campo. */
+.password-input {
+  position: relative;
 }
-.foot a:hover{ text-decoration:underline; }
-.divider{
-  margin:28px 0 20px;
-  border:none;
-  border-top:1px solid var(--border);
+
+.password-input input {
+  padding-right: 52px;
 }
-.error{
-  display:none;
-  font-size:13px;
-  color:#d70015;
-  text-align:left;
-  margin-top:-4px;
+
+.password-toggle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: grid;
+  place-items: center;
+  width: var(--toque-min);
+  height: var(--toque-min);
+  margin: 0;
+  padding: 0;
+  color: var(--texto-secundario);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radio-sm);
+  cursor: pointer;
 }
-.password-input{
-  position:relative;
+
+.password-toggle:hover {
+  color: var(--primario);
 }
-.password-input input{
-  padding-right:48px;
+
+.password-toggle svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.password-toggle{
-  position:absolute;
-  top:50%;
-  right:10px;
-  display:grid;
-  place-items:center;
-  width:30px;
-  height:30px;
-  margin:0;
-  padding:4px;
-  color:var(--muted);
-  background:transparent;
-  border:0;
-  border-radius:6px;
-  transform:translateY(-50%);
+
+.password-toggle .eye-slash {
+  display: none;
 }
-.password-toggle:hover{
-  color:var(--accent);
-  background:transparent;
+
+.password-toggle[aria-pressed="true"] .eye-slash {
+  display: block;
 }
-.password-toggle svg{
-  width:20px;
-  height:20px;
-  fill:none;
-  stroke:currentColor;
-  stroke-width:1.8;
-  stroke-linecap:round;
-  stroke-linejoin:round;
-}
-.password-toggle[aria-pressed="true"] .eye-slash{
-  display:block;
-}
-.password-toggle .eye-slash{
-  display:none;
-}
-[hidden]{
-  display:none !important;
+
+@media (max-width: 720px) {
+  .cuenta {
+    padding: var(--esp-4) var(--esp-3) var(--esp-6);
+  }
+
+  .cuenta__card {
+    padding: var(--esp-5) var(--esp-4);
+  }
 }

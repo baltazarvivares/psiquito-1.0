@@ -1,0 +1,9 @@
+{# Public agenda link with a copy button. Needs: link_agenda. #}
+<div class="link-agenda">
+  <label for="link-agenda-url" class="link-agenda__label">Link para que tus pacientes reserven</label>
+  <div class="link-agenda__fila">
+    <input type="text" id="link-agenda-url" class="link-agenda__url" value="{{ link_agenda }}" readonly>
+    <button type="button" class="btn btn-secondary" data-copiar="link-agenda-url" data-copiado-label="¡Copiado!">Copiar link</button>
+    <a href="{{ link_agenda }}" class="btn btn-secondary" target="_blank" rel="noopener">Ver cómo la ven tus pacientes<span class="visually-hidden"> (se abre en otra pestaña)</span></a>
+  </div>
+</div>

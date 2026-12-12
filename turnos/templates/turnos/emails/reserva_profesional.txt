@@ -1,0 +1,16 @@
+{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
+
+Se reservó un turno nuevo desde tu agenda online. Queda pre-confirmado (pendiente): el día anterior le pediremos al paciente que confirme su asistencia.
+
+Paciente: {{ paciente }}
+Email: {{ paciente.email }}
+Teléfono: {{ paciente.telefono|default:"—" }}
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs ({{ turno.duracion_minutos }} minutos)
+Modalidad: {{ turno.get_modalidad_display }}
+
+Ver el turno en tu panel:
+{{ url_turno }}
+
+Psiquito
+{% endautoescape %}

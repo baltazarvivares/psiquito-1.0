@@ -1,0 +1,14 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+{% if turnos|length == 1 %}{{ psicologo }} canceló tu turno:{% else %}{{ psicologo }} canceló estos {{ turnos|length }} turnos:{% endif %}
+
+{% for t in turnos %}- {{ t.fecha|date:"l j \d\e F \d\e Y" }} a las {{ t.hora|time:"H:i" }} hs ({{ t.modalidad }})
+{% endfor %}
+Si querés reprogramar, podés elegir otro horario en su agenda:
+{{ url_agenda }}
+
+Tus turnos:
+{{ url_mis_turnos }}
+
+Psiquito
+{% endautoescape %}

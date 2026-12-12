@@ -1,0 +1,15 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+Cambiaste tu turno con {{ psicologo }}. Ya le avisamos.
+
+Antes: {{ fecha_anterior|date:"l j \d\e F" }} a las {{ hora_anterior|time:"H:i" }} hs
+Nuevo horario: {{ turno.fecha|date:"l j \d\e F \d\e Y" }} a las {{ turno.hora|time:"H:i" }} hs ({{ turno.duracion_minutos }} minutos)
+Modalidad: {{ turno.get_modalidad_display }}
+
+El día anterior te vamos a enviar un mail para que confirmes tu asistencia.
+
+Gestionar mi turno:
+{{ url_mis_turnos }}
+
+Psiquito
+{% endautoescape %}

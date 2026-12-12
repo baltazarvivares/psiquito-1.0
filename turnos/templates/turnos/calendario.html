@@ -1,0 +1,250 @@
+{% extends "base_panel.html" %}
+{% load static formato %}
+
+{% block title %}Calendario · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  {% with volver=request.get_full_path|urlencode %}
+  <div class="page-header">
+    <div>
+      <h1>Calendario</h1>
+      <p class="page-subtitle">Tocá un horario libre para agendar, un turno para verlo o editarlo, o un bloqueo para cambiarlo.</p>
+    </div>
+    <div class="actions-group" data-cal-region="acciones">
+      <a href="{% url 'turnos:crear_turno' %}?next={{ volver }}" class="btn btn-primary btn-lg">Agendar turno</a>
+      <a href="{% url 'turnos:bloqueos' %}?fecha={{ cal.fecha|date:'Y-m-d' }}&amp;next={{ volver }}" class="btn btn-secondary">Bloquear un horario</a>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  <details class="card link-agenda-plegable">
+    <summary class="link-agenda-plegable__resumen">Link para que tus pacientes reserven <span class="link-agenda-plegable__accion" aria-hidden="true"><span class="link-agenda-plegable__mostrar">Mostrar ▾</span><span class="link-agenda-plegable__ocultar">Ocultar ▴</span></span></summary>
+    {% include "turnos/_link_agenda.html" %}
+  </details>
+
+  <section class="card cal" data-cal-region="calendario">
+    <div class="cal-toolbar">
+      <div class="cal-toolbar__nav">
+        <a class="btn btn-secondary cal-toolbar__flecha" data-cal-nav="anterior" href="?vista={{ cal.vista }}&amp;fecha={{ cal.anterior|date:'Y-m-d' }}{% if not mostrar_cancelados %}&amp;cancelados=0{% endif %}" aria-label="{% if cal.vista == 'mes' %}Mes anterior{% else %}Semana anterior{% endif %}"><span aria-hidden="true">&lsaquo;</span></a>
+        <a class="btn btn-secondary" data-cal-nav="hoy" href="?vista={{ cal.vista }}&amp;fecha={{ cal.hoy|date:'Y-m-d' }}{% if not mostrar_cancelados %}&amp;cancelados=0{% endif %}">Hoy</a>
+        <a class="btn btn-secondary cal-toolbar__flecha" data-cal-nav="siguiente" href="?vista={{ cal.vista }}&amp;fecha={{ cal.siguiente|date:'Y-m-d' }}{% if not mostrar_cancelados %}&amp;cancelados=0{% endif %}" aria-label="{% if cal.vista == 'mes' %}Mes siguiente{% else %}Semana siguiente{% endif %}"><span aria-hidden="true">&rsaquo;</span></a>
+        <h2 class="cal-toolbar__titulo" id="cal-titulo" tabindex="-1">{{ cal.titulo }}</h2>
+      </div>
+      <div class="cal-toolbar__opciones">
+        <div class="segmented cal-vistas" role="group" aria-label="Vista">
+          <a data-cal-nav="semana" href="?vista=semana&amp;fecha={{ cal.fecha|date:'Y-m-d' }}{% if not mostrar_cancelados %}&amp;cancelados=0{% endif %}" class="segmented__item{% if cal.vista == 'semana' %} segmented__item--active{% endif %}"{% if cal.vista == 'semana' %} aria-current="page"{% endif %}>Semana</a>
+          <a data-cal-nav="mes" href="?vista=mes&amp;fecha={{ cal.fecha|date:'Y-m-d' }}{% if not mostrar_cancelados %}&amp;cancelados=0{% endif %}" class="segmented__item{% if cal.vista == 'mes' %} segmented__item--active{% endif %}"{% if cal.vista == 'mes' %} aria-current="page"{% endif %}>Mes</a>
+        </div>
+        {% if mostrar_cancelados %}
+          <a data-cal-nav="cancelados" href="?vista={{ cal.vista }}&amp;fecha={{ cal.fecha|date:'Y-m-d' }}&amp;cancelados=0" class="btn btn-secondary">Ocultar cancelados</a>
+        {% else %}
+          <a data-cal-nav="cancelados" href="?vista={{ cal.vista }}&amp;fecha={{ cal.fecha|date:'Y-m-d' }}" class="btn btn-secondary">Mostrar cancelados</a>
+        {% endif %}
+      </div>
+    </div>
+
+    {# Celular: plegada (calendario.js) para llegar antes a la lista o la grilla. #}
+    <details class="cal-referencias" open data-cal-referencias>
+    <summary class="btn btn-secondary cal-referencias__mostrar">Ver referencias de colores e íconos</summary>
+    <ul class="cal-leyenda" aria-label="Referencias">
+      {% for estado, etiqueta in estado_labels.items %}
+        <li><span class="cal-leyenda__muestra cal-turno--{{ estado }}" aria-hidden="true">{% include "turnos/_estado_icono.html" with estado=estado %}</span>{{ etiqueta }}</li>
+      {% endfor %}
+      <li><span class="cal-leyenda__muestra cal-turno--pendiente cal-turno--sin-reconfirmar" aria-hidden="true">⚠</span>Sin reconfirmar: le pedimos que confirme y no respondió</li>
+      <li><span class="cal-leyenda__muestra cal-leyenda__muestra--fuera" aria-hidden="true"></span>Fuera de tu horario de atención</li>
+      <li><span class="cal-leyenda__muestra cal-bloqueo" aria-hidden="true">▨</span>Bloqueado (sin turnos)</li>
+      <li><span class="cal-leyenda__muestra cal-retenido" aria-hidden="true">⧖</span>Reserva online sin confirmar: se libera sola si no la confirma</li>
+      <li><span class="cal-leyenda__muestra cal-turno--confirmado cal-turno--en-conflicto" aria-hidden="true">!</span>Turno que choca con un bloqueo</li>
+      <li><span class="cal-leyenda__muestra" aria-hidden="true">↻</span>Sesión que se repite (serie)</li>
+    </ul>
+    </details>
+
+    {% if cal.vista == 'semana' %}
+      {# Celular: lectura en lista de la semana (la grilla queda plegada, ver calendario.js). #}
+      <div class="cal-lista">
+        {% for dia in cal.dias %}
+          <section class="cal-lista__dia{% if dia.es_hoy %} cal-lista__dia--hoy{% endif %}" aria-labelledby="cal-lista-dia-{{ forloop.counter }}">
+            <div class="cal-lista__cabecera">
+              <h3 class="cal-lista__titulo" id="cal-lista-dia-{{ forloop.counter }}">{{ dia.fecha|date:"l d/m"|capfirst }}{% if dia.es_hoy %} <span class="cal-lista__hoy">Hoy</span>{% endif %}</h3>
+              {% if dia.fecha >= cal.hoy and not dia.bloqueado_completo %}
+                <a href="{% url 'turnos:crear_turno' %}?fecha={{ dia.fecha|date:'Y-m-d' }}&amp;next={{ volver }}" class="btn btn-secondary btn-sm">Agendar<span class="visually-hidden"> el {{ dia.fecha|date:'d/m/Y' }}</span></a>
+              {% endif %}
+            </div>
+            {% if dia.turnos or dia.bloqueos or dia.retenidos %}
+              <ul class="cal-lista__items">
+                {% for item in dia.bloqueos %}
+                  <li>
+                    <a class="cal-lista__item cal-bloqueo" href="{% url 'turnos:editar_bloqueo' item.bloqueo.pk %}?next={{ volver }}">
+                      <span class="cal-lista__hora">{% if item.bloqueo.todo_el_dia %}Todo el día{% else %}{{ item.desde }}–{{ item.hasta }} hs{% endif %}</span>
+                      <span><span aria-hidden="true">▨</span> Bloqueado{% if item.bloqueo.motivo %}: {{ item.bloqueo.motivo }}{% endif %}</span>
+                    </a>
+                  </li>
+                {% endfor %}
+                {% for item in dia.retenidos %}
+                  <li class="cal-lista__item cal-retenido">
+                    <span class="cal-lista__hora">{{ item.desde }}–{{ item.hasta }} hs</span>
+                    <span><span aria-hidden="true">⧖</span> Reserva online sin confirmar</span>
+                  </li>
+                {% endfor %}
+                {% for item in dia.turnos %}
+                  <li>
+                    <a class="cal-lista__item cal-lista__turno cal-turno--{{ item.turno.estado }}{% if item.turno.en_conflicto_bloqueo %} cal-turno--en-conflicto{% endif %}" href="{% url 'turnos:editar_turno' item.turno.idTurno %}?next={{ volver }}">
+                      <span class="cal-lista__hora">{{ item.turno.hora|time:"H:i" }}–{{ item.hora_fin|time:"H:i" }} hs</span>
+                      <span class="cal-lista__paciente">{% if item.turno.serie %}<span aria-hidden="true">↻</span><span class="visually-hidden">{{ item.turno.serie.etiqueta_sesion }}: </span>{% endif %}{{ item.turno.paciente }}</span>
+                      <span class="cal-lista__detalle">
+                        {% include "turnos/_estado_badge.html" with estado=item.turno.estado %}
+                        <span>{{ item.turno.get_modalidad_display }}</span>
+                        {% if item.turno.sin_reconfirmar %}<span class="cal-turno__aviso"><span aria-hidden="true">⚠</span> Sin reconfirmar</span>{% endif %}
+                        {% if item.turno.en_conflicto_bloqueo %}<span class="cal-turno__aviso"><span aria-hidden="true">!</span> Choca con un bloqueo</span>{% endif %}
+                      </span>
+                    </a>
+                  </li>
+                {% endfor %}
+              </ul>
+            {% elif dia.bloqueado_completo %}
+              <p class="cal-lista__vacio">Bloqueado.</p>
+            {% elif dia.cerrado %}
+              <p class="cal-lista__vacio">No atendés este día.</p>
+            {% else %}
+              <p class="cal-lista__vacio">Sin turnos.</p>
+            {% endif %}
+          </section>
+        {% endfor %}
+      </div>
+
+      <details class="cal-grilla" open data-cal-grilla>
+        <summary class="btn btn-secondary cal-grilla__mostrar">Ver la grilla de horarios</summary>
+        <p class="cal-pista"><span aria-hidden="true">☞</span> Tocá un horario libre para agendar un turno.</p>
+        <p class="cal-pista cal-pista--scroll">Deslizá hacia los costados para ver todos los días.</p>
+        <div class="cal-scroll">
+          <div class="cal-semana" style="--cal-filas: {{ cal.filas }};">
+            <div class="cal-semana__esquina"></div>
+            {% for dia in cal.dias %}
+              <div class="cal-semana__cabecera{% if dia.es_hoy %} cal-semana__cabecera--hoy{% endif %}{% if dia.cerrado %} cal-semana__cabecera--cerrado{% endif %}">
+                <span>{{ dia.nombre }}</span>
+                <strong>{{ dia.fecha|date:"j" }}</strong>
+                {% if dia.es_hoy %}<span class="visually-hidden">(hoy)</span>{% endif %}
+                {% if dia.bloqueado_completo %}<small>Bloqueado</small>{% elif dia.cerrado %}<small>Cerrado</small>{% endif %}
+              </div>
+            {% endfor %}
+
+            <div class="cal-horas" aria-hidden="true">
+              {% for hora in cal.horas %}
+                <div class="cal-horas__fila">{% if hora.minute == 0 %}{{ hora|time:"H:i" }}{% endif %}</div>
+              {% endfor %}
+            </div>
+
+            {% for dia in cal.dias %}
+              <div class="cal-dia{% if dia.es_hoy %} cal-dia--hoy{% endif %}">
+                {% for bloque in dia.atencion %}
+                  <div class="cal-dia__atencion" style="top: {{ bloque.top }}%; height: {{ bloque.alto }}%;"></div>
+                {% endfor %}
+
+                {% for slot in dia.slots %}
+                  {% if slot.pasado %}
+                    <div class="cal-slot cal-slot--pasado{% if slot.en_punto %} cal-slot--en-punto{% endif %}"></div>
+                  {% elif slot.bloqueado or slot.retenido %}
+                    <div class="cal-slot cal-slot--bloqueado{% if slot.en_punto %} cal-slot--en-punto{% endif %}"></div>
+                  {% elif slot|slot_ocupado:dia %}
+                    {# Tapado por un turno activo: el turno es el link, la franja no. #}
+                    <div class="cal-slot cal-slot--ocupado{% if slot.en_punto %} cal-slot--en-punto{% endif %}"></div>
+                  {% else %}
+                    <a class="cal-slot{% if slot.en_punto %} cal-slot--en-punto{% endif %}{% if not slot.en_atencion %} cal-slot--fuera{% endif %}"
+                       href="{% url 'turnos:crear_turno' %}?fecha={{ dia.fecha|date:'Y-m-d' }}&amp;hora={{ slot.hora|time:'H:i' }}&amp;next={{ volver }}"
+                       title="Agendar el {{ dia.fecha|date:'d/m' }} a las {{ slot.hora|time:'H:i' }} hs">
+                      <span class="visually-hidden">Agendar el {{ dia.fecha|date:'d/m' }} a las {{ slot.hora|time:'H:i' }} hs{% if not slot.en_atencion %} (fuera de tu horario){% endif %}</span>
+                    </a>
+                  {% endif %}
+                {% endfor %}
+
+                {% for item in dia.bloqueos %}
+                  <a class="cal-bloqueo cal-bloqueo--semana"
+                     style="top: {{ item.top }}%; height: {{ item.alto }}%; left: {{ item.izquierda }}%; width: {{ item.ancho }}%;"
+                     href="{% url 'turnos:editar_bloqueo' item.bloqueo.pk %}?next={{ volver }}"
+                     title="Bloqueado {{ item.desde }}–{{ item.hasta }}{% if item.bloqueo.motivo %} · {{ item.bloqueo.motivo }}{% endif %} · {{ item.bloqueo.rango_legible }}">
+                    <span class="cal-bloqueo__titulo"><span aria-hidden="true">▨</span> Bloqueado</span>
+                    <span class="cal-bloqueo__detalle">{% if item.bloqueo.todo_el_dia %}Todo el día{% else %}{{ item.desde }}–{{ item.hasta }}{% endif %}</span>
+                    {% if item.bloqueo.motivo %}<span class="cal-bloqueo__detalle">{{ item.bloqueo.motivo }}</span>{% endif %}
+                    <span class="visually-hidden">. {{ item.bloqueo.rango_legible }}. Tocá para cambiarlo.</span>
+                  </a>
+                {% endfor %}
+
+                {% for item in dia.retenidos %}
+                  <div class="cal-retenido"
+                       style="top: {{ item.top }}%; height: {{ item.alto }}%;"
+                       title="{{ item.desde }}–{{ item.hasta }} · Reserva online: el paciente tiene hasta 30 minutos para confirmarla por mail. Si no la confirma, el horario se libera solo.">
+                    <span class="cal-bloqueo__titulo"><span aria-hidden="true">⧖</span> {{ item.desde }}–{{ item.hasta }}</span>
+                    <span class="cal-bloqueo__detalle">Esperando confirmación</span>
+                    <span class="visually-hidden">: reserva online sin confirmar, se libera sola si el paciente no la confirma.</span>
+                  </div>
+                {% endfor %}
+
+                {% for item in dia.turnos %}
+                  <a class="cal-turno cal-turno--{{ item.turno.estado }}{% if item.turno.sin_reconfirmar %} cal-turno--sin-reconfirmar{% endif %}{% if item.turno.en_conflicto_bloqueo %} cal-turno--en-conflicto{% endif %}"
+                     style="top: {{ item.top }}%; height: {{ item.alto }}%; left: {{ item.izquierda }}%; width: {{ item.ancho }}%;"
+                     href="{% url 'turnos:editar_turno' item.turno.idTurno %}?next={{ volver }}"
+                     title="{{ item.turno.hora|time:'H:i' }}–{{ item.hora_fin|time:'H:i' }} · {{ item.turno.paciente }} · {{ item.turno.get_modalidad_display }} · {{ item.turno.estado|etiqueta_estado }}{% if item.turno.sin_reconfirmar %} · Sin reconfirmar: le pedimos que confirme y no respondió{% endif %}{% if item.turno.serie %} · {{ item.turno.serie.etiqueta_sesion }}{% endif %}">
+                    <span class="cal-turno__hora">{% include "turnos/_estado_icono.html" with estado=item.turno.estado %}{% if item.turno.serie %}<span class="cal-serie" aria-hidden="true">↻</span><span class="visually-hidden">{{ item.turno.serie.etiqueta_sesion }}: </span>{% endif %}{{ item.turno.hora|time:"H:i" }}–{{ item.hora_fin|time:"H:i" }}</span>
+                    <span class="cal-turno__paciente">{{ item.turno.paciente }}</span>
+                    <span class="visually-hidden">, {{ item.turno.get_modalidad_display }}</span>
+                    {% if item.turno.sin_reconfirmar %}<span class="cal-turno__aviso"><span aria-hidden="true">⚠</span> Sin reconfirmar</span>{% endif %}
+                    {% if item.turno.en_conflicto_bloqueo %}<span class="cal-turno__aviso"><span aria-hidden="true">!</span> En conflicto con bloqueo</span>{% endif %}
+                  </a>
+                {% endfor %}
+              </div>
+            {% endfor %}
+          </div>
+        </div>
+      </details>
+    {% else %}
+      <p class="cal-pista cal-pista--scroll">Deslizá hacia los costados para ver todos los días.</p>
+      <div class="cal-scroll">
+        <div class="cal-mes">
+          {% for nombre in cal.nombres_dias %}
+            <div class="cal-mes__cabecera">{{ nombre }}</div>
+          {% endfor %}
+          {% for semana in cal.semanas %}
+            {% for dia in semana %}
+              <div class="cal-mes__dia{% if not dia.del_mes %} cal-mes__dia--otro-mes{% endif %}{% if not dia.atiende %} cal-mes__dia--sin-atencion{% endif %}{% if dia.bloqueado_completo %} cal-mes__dia--bloqueado{% endif %}{% if dia.es_hoy %} cal-mes__dia--hoy{% endif %}">
+                <div class="cal-mes__dia-cabecera">
+                  <a data-cal-nav="dia" href="?vista=semana&amp;fecha={{ dia.fecha|date:'Y-m-d' }}{% if not mostrar_cancelados %}&amp;cancelados=0{% endif %}" class="cal-mes__numero" title="Ver la semana">{{ dia.fecha|date:"j" }}<span class="visually-hidden"> de {{ dia.fecha|date:"F" }}{% if dia.es_hoy %} (hoy){% endif %}: ver la semana</span></a>
+                  {% if not dia.pasado and not dia.bloqueado_completo %}
+                    <a href="{% url 'turnos:crear_turno' %}?fecha={{ dia.fecha|date:'Y-m-d' }}&amp;next={{ volver }}" class="cal-mes__agregar" title="Agendar turno el {{ dia.fecha|date:'d/m/Y' }}"><span aria-hidden="true">+</span><span class="visually-hidden">Agendar turno el {{ dia.fecha|date:'d/m/Y' }}</span></a>
+                  {% endif %}
+                </div>
+                {% if dia.bloqueado_completo %}
+                  <a href="{% url 'turnos:editar_bloqueo' dia.bloqueo_principal.pk %}?next={{ volver }}" class="cal-chip cal-bloqueo" title="{{ dia.bloqueo_principal.rango_legible }}"><span aria-hidden="true">▨ </span>Bloqueado{% if dia.bloqueo_principal.motivo %}: {{ dia.bloqueo_principal.motivo }}{% endif %}<span class="visually-hidden">. {{ dia.bloqueo_principal.rango_legible }}</span></a>
+                {% endif %}
+                {% for parcial in dia.bloqueos_parciales %}
+                  <a href="{% url 'turnos:editar_bloqueo' parcial.bloqueo.pk %}?next={{ volver }}" class="cal-chip cal-bloqueo cal-bloqueo--parcial" title="Bloqueado {{ parcial.desde }}–{{ parcial.hasta }}{% if parcial.bloqueo.motivo %} · {{ parcial.bloqueo.motivo }}{% endif %}"><span aria-hidden="true">▨ </span>Bloqueado {{ parcial.desde }}–{{ parcial.hasta }}{% if parcial.bloqueo.motivo %}<span class="visually-hidden">: {{ parcial.bloqueo.motivo }}</span>{% endif %}</a>
+                {% endfor %}
+                {% if dia.turnos %}
+                  <ul class="cal-mes__turnos">
+                    {% for turno in dia.turnos %}
+                      <li>
+                        <a href="{% url 'turnos:editar_turno' turno.idTurno %}?next={{ volver }}" class="cal-chip cal-turno--{{ turno.estado }}{% if turno.sin_reconfirmar %} cal-turno--sin-reconfirmar{% endif %}{% if turno.en_conflicto_bloqueo %} cal-turno--en-conflicto{% endif %}" title="{{ turno.hora|time:'H:i' }} · {{ turno.paciente }} · {{ turno.estado|etiqueta_estado }}{% if turno.sin_reconfirmar %} · Sin reconfirmar{% endif %}{% if turno.en_conflicto_bloqueo %} · Choca con un bloqueo{% endif %}{% if turno.serie %} · {{ turno.serie.etiqueta_sesion }}{% endif %}">{% include "turnos/_estado_icono.html" with estado=turno.estado %}{% if turno.sin_reconfirmar %}<span aria-hidden="true">⚠</span><span class="visually-hidden">Sin reconfirmar: </span>{% endif %}{% if turno.en_conflicto_bloqueo %}<span aria-hidden="true">!</span><span class="visually-hidden">Choca con un bloqueo: </span>{% endif %}{% if turno.serie %}<span class="cal-serie" aria-hidden="true">↻</span><span class="visually-hidden">{{ turno.serie.etiqueta_sesion }}: </span>{% endif %}<strong>{{ turno.hora|time:"H:i" }}</strong> {{ turno.paciente }}</a>
+                      </li>
+                    {% endfor %}
+                  </ul>
+                {% endif %}
+                {% if dia.mas %}
+                  <a data-cal-nav="dia" href="?vista=semana&amp;fecha={{ dia.fecha|date:'Y-m-d' }}{% if not mostrar_cancelados %}&amp;cancelados=0{% endif %}" class="cal-mes__mas">+{{ dia.mas }} más<span class="visually-hidden"> el {{ dia.fecha|date:'d/m' }}: ver la semana</span></a>
+                {% endif %}
+              </div>
+            {% endfor %}
+          {% endfor %}
+        </div>
+      </div>
+    {% endif %}
+  </section>
+  {% endwith %}
+{% endblock %}
+
+{% block scripts %}
+  <script src="{% static 'js/calendario.js' %}" defer></script>
+{% endblock %}

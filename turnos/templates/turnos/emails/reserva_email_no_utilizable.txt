@@ -1,0 +1,16 @@
+{% autoescape off %}Hola,
+
+Alguien intentó reservar un turno online con {{ psicologo }} usando este email:
+
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs
+
+Este email ya está asociado a una cuenta de Psiquito que no se puede usar para reservar turnos como paciente, así que no se reservó nada.
+
+Si fuiste vos, volvé a reservar usando otro email en:
+{{ url_agenda }}
+
+Si no fuiste vos, ignorá este mail.
+
+Psiquito
+{% endautoescape %}

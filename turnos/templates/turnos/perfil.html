@@ -1,0 +1,73 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Mi perfil · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Mi perfil</h1>
+      <p class="page-subtitle">Tus datos profesionales y el link de tu agenda.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  {% if matricula_provisoria %}
+    <div class="alert alert--error" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span><strong>Completá tu matrícula.</strong> Tu cuenta tiene una matrícula provisoria; cargá la real abajo.</span>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-datos">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-datos">Tus datos</h2>
+    </div>
+    <form method="post" action="{% url 'turnos:perfil' %}">
+      {% csrf_token %}
+      <input type="hidden" name="accion" value="datos">
+      {% if form.non_field_errors %}
+        <div class="form-errors" role="alert">{{ form.non_field_errors }}</div>
+      {% endif %}
+      <div class="form-grid">
+        <div class="field">
+          <label for="perfil-email">Email</label>
+          <input type="email" id="perfil-email" value="{{ psicologo.email }}" readonly aria-describedby="perfil-email-ayuda">
+          <div class="secondary-cell" id="perfil-email-ayuda">Es el mail con el que ingresás; no se puede cambiar desde acá.</div>
+        </div>
+        {% for field in form %}
+          <div class="field">
+            <label for="{{ field.id_for_label }}">{{ field.label }}{% if not field.field.required %} <span class="secondary-cell">(opcional)</span>{% endif %}</label>
+            {{ field }}
+            {% if field.help_text %}
+              <div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>
+            {% endif %}
+            {% if field.errors %}
+              <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary">Guardar datos</button>
+        <a href="{% url 'usuarios:password_change' %}" class="btn btn-secondary">Cambiar contraseña</a>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="titulo-link">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-link">Link de tu agenda online</h2>
+    </div>
+    {% include "turnos/_link_agenda.html" %}
+    {% url 'turnos:perfil' as slug_action %}
+    {% url 'turnos:perfil' as url_perfil %}
+    {% with slug_accion="link" url_sugerir=url_perfil|add:"?sugerir_link=1" %}
+      {% include "turnos/_editar_link_agenda.html" %}
+    {% endwith %}
+  </section>
+{% endblock %}

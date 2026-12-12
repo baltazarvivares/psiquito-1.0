@@ -1,0 +1,33 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Turno reservado · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Reserva confirmada</span>
+{% endblock %}
+
+{% block user_info %}Listo{% endblock %}
+
+{% block content %}
+  <section class="card highlight-card" aria-labelledby="titulo-reservado">
+    <div class="empty-state">
+      <h1 id="titulo-reservado"><span aria-hidden="true">✓</span> Tu turno quedó reservado</h1>
+      <p>
+        <strong>{{ turno.fecha|date:"l d/m/Y"|capfirst }} a las {{ turno.hora|time:"H:i" }} hs</strong> con {{ turno.psicologo }}.
+      </p>
+      <p>{% include "turnos/_estado_badge.html" with estado=turno.estado %}</p>
+      <p>La reserva quedó asociada al mail {{ turno.paciente.email }}.</p>
+      {% if paciente_nuevo %}
+        <p>
+          Te enviamos un mail con los datos del turno y un link para crear tu contraseña:
+          con ella vas a poder ver tus turnos en "Mis turnos".
+        </p>
+      {% else %}
+        <p>Te enviamos un mail con el resumen.</p>
+      {% endif %}
+      <p>El día anterior te vamos a pedir que confirmes tu asistencia.</p>
+      <p class="secondary-cell">Por ahora figura "Sin confirmar": pasa a "Confirmado" cuando nos confirmes tu asistencia.</p>
+      <a href="{% url 'turnos:agenda_publica' psicologo.slug %}" class="btn btn-primary">Reservar otro turno</a>
+    </div>
+  </section>
+{% endblock %}

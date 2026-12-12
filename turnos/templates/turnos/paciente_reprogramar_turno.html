@@ -1,0 +1,117 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Cambiar horario · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Paciente</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Cambiar horario</h1>
+      <p class="page-subtitle">
+        Tu turno con {{ psicologo }}: {{ turno.fecha|date:"l d/m/Y" }} a las {{ turno.hora|time:"H:i" }} hs
+        · {{ turno.get_modalidad_display }} · {{ turno.duracion_minutos }} minutos
+      </p>
+    </div>
+    <a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">Volver a mis turnos</a>
+  </div>
+
+  <section class="card">
+    <p>
+      Elegí un nuevo día y horario. El turno queda sin confirmar y le avisamos por mail a tu profesional.
+      {% if turno.serie %}Solo cambia esta sesión: el resto de la serie sigue igual.{% endif %}
+      Solo se ofrecen horarios que empiezan dentro de más de {{ psicologo.horas_limite_cambios }} horas.
+    </p>
+  </section>
+
+  <section class="card">
+    <div class="card__header">
+      <h2 class="card__title">Elegí un día</h2>
+    </div>
+    {% if hay_disponibilidad %}
+      <nav class="agenda-dias" aria-label="Días disponibles">
+        {% for dia in dias %}
+          {% if dia.libres %}
+            <a href="?fecha={{ dia.fecha|date:'Y-m-d' }}"
+               class="agenda-dia{% if dia.fecha == fecha_seleccionada %} agenda-dia--activo{% endif %}"
+               {% if dia.fecha == fecha_seleccionada %}aria-current="date"{% endif %}>
+              <span class="agenda-dia__nombre">{{ dia.fecha|date:"D" }}</span>
+              <strong class="agenda-dia__numero">{{ dia.fecha|date:"j" }}</strong>
+              <span class="agenda-dia__mes">{{ dia.fecha|date:"M" }}</span>
+              <span class="agenda-dia__libres">{{ dia.libres }} libre{{ dia.libres|pluralize }}</span>
+            </a>
+          {% else %}
+            <span class="agenda-dia agenda-dia--sin-cupo">
+              <span class="agenda-dia__nombre">{{ dia.fecha|date:"D" }}</span>
+              <strong class="agenda-dia__numero">{{ dia.fecha|date:"j" }}</strong>
+              <span class="agenda-dia__mes">{{ dia.fecha|date:"M" }}</span>
+              <span class="agenda-dia__libres">Sin turnos</span>
+            </span>
+          {% endif %}
+        {% endfor %}
+      </nav>
+    {% else %}
+      <div class="empty-state">
+        <strong>No hay otros horarios libres para mover este turno.</strong>
+        <p>Comunicate con tu profesional para cambiarlo: {% if psicologo.telefono %}<a href="tel:{{ psicologo.telefono }}">{{ psicologo.telefono }}</a> · {% endif %}<a href="mailto:{{ psicologo.email }}">{{ psicologo.email }}</a></p>
+      </div>
+    {% endif %}
+  </section>
+
+  {% if hay_disponibilidad %}
+    <section class="card">
+      <div class="card__header">
+        <h2 class="card__title">Horarios libres del {{ fecha_seleccionada|date:"l d/m/Y" }}</h2>
+      </div>
+
+      {% if form.non_field_errors or form.fecha.errors %}
+        <div class="form-errors" role="alert">{{ form.non_field_errors }}{{ form.fecha.errors }}</div>
+      {% endif %}
+
+      {% if horarios %}
+        <form method="post" action="{% url 'turnos:reprogramar_turno_paciente' turno.pk %}">
+          {% csrf_token %}
+          <input type="hidden" name="fecha" value="{{ fecha_seleccionada|date:'Y-m-d' }}">
+
+          <fieldset class="field agenda-modalidad">
+            <legend>1. ¿Cómo preferís la sesión?</legend>
+            <div class="segmented segmented--radios agenda-modalidad__opciones">
+              {% for opcion in form.modalidad %}
+                <label class="segmented__item" for="{{ opcion.id_for_label }}">
+                  <input type="radio" id="{{ opcion.id_for_label }}" name="{{ opcion.data.name }}" value="{{ opcion.data.value }}" required
+                         {% if opcion.data.selected %}checked{% endif %}><span>{{ opcion.choice_label }}</span>
+                </label>
+              {% endfor %}
+            </div>
+            {% if form.modalidad.errors %}
+              <div class="field-error" id="{{ form.modalidad.auto_id }}-error" data-para="{{ form.modalidad.auto_id }}">{{ form.modalidad.errors|striptags }}</div>
+            {% endif %}
+          </fieldset>
+
+          <fieldset class="field">
+            <legend>2. Tocá el nuevo horario</legend>
+            <div class="agenda-slots">
+              {% for hora in horarios %}
+                {% if fecha_seleccionada == turno.fecha and hora == turno.hora %}
+                  <button type="submit" name="hora" value="{{ hora|time:'H:i' }}" class="btn btn-secondary agenda-slot">{{ hora|time:"H:i" }} (actual)<span class="visually-hidden"> hs: mantener el horario y cambiar solo la modalidad</span></button>
+                {% else %}
+                  <button type="submit" name="hora" value="{{ hora|time:'H:i' }}" class="btn btn-secondary agenda-slot">{{ hora|time:"H:i" }}<span class="visually-hidden"> hs: cambiar a este horario</span></button>
+                {% endif %}
+              {% endfor %}
+            </div>
+            {% if form.hora.errors %}
+              <div class="field-error" id="{{ form.hora.auto_id }}-error" data-para="{{ form.hora.auto_id }}">{{ form.hora.errors|striptags }}</div>
+            {% endif %}
+          </fieldset>
+        </form>
+      {% else %}
+        <div class="empty-state">
+          <strong>No hay horarios libres ese día.</strong>
+          <p>Elegí otro día de la lista de arriba.</p>
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
+{% endblock %}

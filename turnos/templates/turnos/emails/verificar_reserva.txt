@@ -1,0 +1,20 @@
+{% load formato %}{% autoescape off %}Hola{% if nombre %} {{ nombre }}{% endif %},
+
+Recibimos un pedido para reservar un turno con este email:
+
+Profesional: {{ psicologo }}
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs ({{ turno.duracion_minutos }} minutos)
+Modalidad: {{ turno.get_modalidad_display }}
+Precio: {{ turno.precio|pesos }}
+
+Para confirmar la reserva, abrí este link y tocá "Confirmar reserva":
+{{ url_confirmar }}
+
+El horario queda guardado durante {{ minutos_retencion }} minutos (hasta las {{ retenido_hasta|time:"H:i" }} hs). Si no lo confirmás antes, se libera y vas a tener que elegir otro en:
+{{ url_agenda }}
+
+Si no pediste este turno, ignorá este mail: no se va a reservar nada.
+
+Psiquito
+{% endautoescape %}

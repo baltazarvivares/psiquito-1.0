@@ -1,0 +1,27 @@
+{# Alta rápida desde Inicio. Se abre sola cuando el alta por POST falló #}
+{# (show_create_form) para mostrar el formulario con sus errores. #}
+<details class="create-panel" id="alta-turno" {% if show_create_form %}open{% endif %}>
+  <summary>
+    <span>Agendar turno sin salir de Inicio</span>
+    <span class="create-panel__hint">{% if show_create_form %}Revisá los datos marcados{% else %}Mostrar formulario{% endif %}</span>
+  </summary>
+  <div class="create-panel__body">
+    <form method="post" action="{% url 'turnos:crear_turno' %}">
+      {% csrf_token %}
+
+      {% if form.non_field_errors %}
+        <div class="form-errors" role="alert">
+          {{ form.non_field_errors }}
+        </div>
+      {% endif %}
+
+      {% include "turnos/_paciente_turno_campos.html" %}
+      {% include "turnos/_turno_campos.html" %}
+      {% include "turnos/_serie_campos.html" %}
+
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary" data-serie-submit data-texto-serie="Ver fechas de la serie">Guardar turno</button>
+      </div>
+    </form>
+  </div>
+</details>

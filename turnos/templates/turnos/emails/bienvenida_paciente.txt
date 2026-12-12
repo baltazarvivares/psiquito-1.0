@@ -1,0 +1,17 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+{{ psicologo }} te agendó un turno el {{ turno.fecha|date:"l j \d\e F \d\e Y" }} a las {{ turno.hora|time:"H:i" }} hs.
+
+Modalidad: {{ turno.get_modalidad_display }}
+Duración: {{ turno.duracion_minutos }} minutos
+
+Para ver y gestionar tus turnos, creá tu contraseña:
+{{ url_definir_contrasena }}
+
+Después vas a poder ingresar a Psiquito con este email ({{ paciente.email }}) y la contraseña que elijas.
+
+Si el link ya no funciona, pedí uno nuevo desde "Olvidé mi contraseña":
+{{ url_recuperar }}
+
+Psiquito
+{% endautoescape %}

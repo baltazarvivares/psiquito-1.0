@@ -1,0 +1,27 @@
+{# Día y horario del turno. Sin JS: inputs date/time comunes. Con JS #}
+{# (turnos.js) se agrega un mini calendario con los horarios libres; los #}
+{# inputs siguen siendo los que se envían. #}
+<fieldset class="field selector-turno" data-selector-turno
+          data-url="{% url 'turnos:disponibilidad_turnos' %}"
+          data-hoy="{% now 'Y-m-d' %}"
+          {% with meses=form.meses_selector %}data-mes-min="{{ meses.0|date:'Y-m' }}" data-mes-max="{{ meses.1|date:'Y-m' }}"{% endwith %}
+          {% if form.instancia %}data-excluir="{{ form.instancia.pk }}"{% endif %}>
+  <legend>Día y horario</legend>
+  <div class="selector-turno__ui" data-selector-ui hidden></div>
+  <div class="form-grid selector-turno__campos">
+    <div class="field" data-campo-fecha>
+      <label for="{{ form.fecha.id_for_label }}">{{ form.fecha.label }}</label>
+      {{ form.fecha }}
+    </div>
+    <div class="field" data-campo-hora>
+      <label for="{{ form.hora.id_for_label }}">{{ form.hora.label }}</label>
+      {{ form.hora }}
+    </div>
+  </div>
+  {% if form.fecha.errors %}
+    <div class="field-error" id="{{ form.fecha.auto_id }}-error" data-para="{{ form.fecha.auto_id }}">{{ form.fecha.errors|striptags }}</div>
+  {% endif %}
+  {% if form.hora.errors %}
+    <div class="field-error" id="{{ form.hora.auto_id }}-error" data-para="{{ form.hora.auto_id }}">{{ form.hora.errors|striptags }}</div>
+  {% endif %}
+</fieldset>

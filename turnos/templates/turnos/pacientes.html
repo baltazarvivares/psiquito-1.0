@@ -1,0 +1,170 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Pacientes · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Pacientes</h1>
+      <p class="page-subtitle">Buscá a tus pacientes, mirá sus turnos y organizalos por obra social. Las obras sociales son solo tuyas: tus pacientes y otros profesionales no las ven.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  <section class="card" aria-labelledby="titulo-buscar">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-buscar">Buscar pacientes</h2>
+    </div>
+
+    {# Filtro rápido por obra social, con la cantidad de pacientes. #}
+    <ul class="chips-estado" aria-label="Filtrar por obra social">
+      <li><a href="{% url 'turnos:pacientes' %}{% if busqueda %}?q={{ busqueda|urlencode }}{% endif %}" class="chip-estado{% if not obra_social_filtro %} chip-estado--activo{% endif %}"{% if not obra_social_filtro %} aria-current="true"{% endif %}>Todos <span class="chip-estado__numero">{{ conteo.total }}</span></a></li>
+      {% for obra in conteo.obras_sociales %}
+        <li><a href="?os={{ obra.pk }}{% if busqueda %}&amp;q={{ busqueda|urlencode }}{% endif %}" class="chip-estado{% if obra_social_filtrada.pk == obra.pk %} chip-estado--activo{% endif %}"{% if obra_social_filtrada.pk == obra.pk %} aria-current="true"{% endif %}>{{ obra.nombre }} <span class="chip-estado__numero">{{ obra.cantidad }}</span></a></li>
+      {% endfor %}
+      <li><a href="?os={{ filtro_sin }}{% if busqueda %}&amp;q={{ busqueda|urlencode }}{% endif %}" class="chip-estado{% if obra_social_filtro == filtro_sin %} chip-estado--activo{% endif %}"{% if obra_social_filtro == filtro_sin %} aria-current="true"{% endif %}>Sin obra social <span class="chip-estado__numero">{{ conteo.sin_obra_social }}</span></a></li>
+    </ul>
+
+    <form method="get" action="{{ request.path }}" class="filters-bar" role="search" aria-labelledby="titulo-buscar">
+      <div class="field">
+        <label for="filtro-q">Nombre, apellido, mail o DNI</label>
+        <input type="search" id="filtro-q" name="q" value="{{ busqueda }}" placeholder="Por ejemplo: García">
+      </div>
+
+      <div class="field">
+        <label for="filtro-os">Obra social</label>
+        <select id="filtro-os" name="os">
+          <option value="">Todas</option>
+          {% for obra in conteo.obras_sociales %}
+            <option value="{{ obra.pk }}"{% if obra_social_filtrada.pk == obra.pk %} selected{% endif %}>{{ obra.nombre }} ({{ obra.cantidad }})</option>
+          {% endfor %}
+          <option value="{{ filtro_sin }}"{% if obra_social_filtro == filtro_sin %} selected{% endif %}>Sin obra social ({{ conteo.sin_obra_social }})</option>
+        </select>
+      </div>
+
+      <div class="form-actions form-actions--en-linea">
+        <button type="submit" class="btn btn-primary">Buscar</button>
+        {% if obra_social_filtro or busqueda %}
+          <a href="{{ request.path }}" class="btn btn-secondary">Limpiar búsqueda</a>
+        {% endif %}
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="titulo-lista">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-lista">
+        {% if obra_social_filtro or busqueda %}Resultado de la búsqueda{% else %}Tus pacientes{% endif %}
+      </h2>
+      <p class="secondary-cell lista-pacientes__total" aria-live="polite">
+        {% if pacientes %}{{ pacientes|length }} paciente{{ pacientes|length|pluralize }}{% if obra_social_filtro or busqueda %} de {{ conteo.total }}{% endif %}{% endif %}
+      </p>
+    </div>
+
+    {% if pacientes %}
+      <ul class="lista-pacientes">
+        {% for paciente in pacientes %}
+          <li class="paciente-item">
+            <div class="paciente-item__datos">
+              <h3 class="paciente-item__nombre">{{ paciente }}</h3>
+              <dl class="paciente-item__contacto">
+                <div><dt>Mail</dt><dd>{{ paciente.email }}</dd></div>
+                <div><dt>DNI</dt><dd>{{ paciente.dni|default:"No cargado" }}</dd></div>
+                <div><dt>Teléfono</dt><dd>{% if paciente.telefono %}<a href="tel:{{ paciente.telefono }}">{{ paciente.telefono }}</a>{% else %}No cargado{% endif %}</dd></div>
+              </dl>
+            </div>
+
+            <div class="paciente-item__acciones">
+              <a href="{% url 'turnos:agenda' %}?q={{ paciente.email|urlencode }}#titulo-todos" class="btn btn-secondary">Ver turnos<span class="visually-hidden"> de {{ paciente }}</span></a>
+
+              <form method="post" action="{% url 'turnos:asignar_obra_social_paciente' paciente.pk %}" class="etiqueta-form paciente-item__obra-social">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <div class="field">
+                  <label for="os-paciente-{{ paciente.pk }}">Obra social<span class="visually-hidden"> de {{ paciente }}</span></label>
+                  <div class="etiqueta-form__fila">
+                    <select id="os-paciente-{{ paciente.pk }}" name="obra_social">
+                      <option value="">Sin obra social</option>
+                      {% for obra in conteo.obras_sociales %}
+                        <option value="{{ obra.pk }}"{% if obra.pk == paciente.obra_social_id_ficha %} selected{% endif %}>{{ obra.nombre }}</option>
+                      {% endfor %}
+                    </select>
+                    <button type="submit" class="btn btn-secondary">Guardar<span class="visually-hidden"> la obra social de {{ paciente }}</span></button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <div class="empty-state">
+        {% if obra_social_filtro or busqueda %}
+          <strong>No encontramos pacientes con esa búsqueda.</strong>
+          <p>Revisá cómo está escrito o buscá solo por el apellido. Para ver a todos tus pacientes, tocá <a href="{{ request.path }}">Limpiar búsqueda</a>.</p>
+        {% else %}
+          <strong>Todavía no tenés pacientes.</strong>
+          <p>Aparecen acá solos cuando les agendás un turno o cuando reservan desde tu agenda online.</p>
+          <p><a href="{% url 'turnos:crear_turno' %}?next={{ request.get_full_path|urlencode }}" class="btn btn-secondary">Agendar un turno</a></p>
+        {% endif %}
+      </div>
+    {% endif %}
+  </section>
+
+  <details class="create-panel"{% if form.errors or not conteo.obras_sociales %} open{% endif %}>
+    <summary>
+      <span>Tus obras sociales</span>
+      <span class="create-panel__hint">{% if conteo.obras_sociales %}{{ conteo.obras_sociales|length }} cargada{{ conteo.obras_sociales|length|pluralize }}{% else %}Todavía no cargaste ninguna{% endif %}</span>
+    </summary>
+    <div class="create-panel__body">
+      {% if conteo.obras_sociales %}
+        <ul class="bloqueo-lista">
+          {% for obra in conteo.obras_sociales %}
+            <li class="bloqueo-lista__item">
+              <form method="post" action="{% url 'turnos:renombrar_obra_social' obra.pk %}" class="etiqueta-form">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <div class="field">
+                  <label for="os-nombre-{{ obra.pk }}">Nombre<span class="visually-hidden"> de la obra social {{ obra.nombre }}</span></label>
+                  <div class="etiqueta-form__fila">
+                    <input type="text" id="os-nombre-{{ obra.pk }}" name="nombre" value="{{ obra.nombre }}" maxlength="100" required>
+                    <button type="submit" class="btn btn-secondary">Cambiar nombre<span class="visually-hidden"> de {{ obra.nombre }}</span></button>
+                  </div>
+                </div>
+              </form>
+              <div class="actions-group">
+                <span class="secondary-cell">{{ obra.cantidad }} paciente{{ obra.cantidad|pluralize }}</span>
+                <form method="post" action="{% url 'turnos:eliminar_obra_social' obra.pk %}" class="inline-form">
+                  {% csrf_token %}
+                  <button type="submit" class="btn btn-danger" data-confirm="¿Borrar la obra social {{ obra.nombre }}?{% if obra.cantidad %} {{ obra.cantidad }} paciente{{ obra.cantidad|pluralize }} quedará{{ obra.cantidad|pluralize:'n' }} sin obra social.{% endif %} Los pacientes y sus turnos no se borran.">Borrar<span class="visually-hidden"> la obra social {{ obra.nombre }}</span></button>
+                </form>
+              </div>
+            </li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+
+      <form method="post" action="{% url 'turnos:pacientes' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+        <div class="form-grid">
+          <div class="field">
+            <label for="{{ form.nombre.id_for_label }}">Nueva obra social</label>
+            {{ form.nombre }}
+            {% if form.nombre.errors %}
+              <div class="field-error" id="{{ form.nombre.auto_id }}-error" data-para="{{ form.nombre.auto_id }}">{{ form.nombre.errors|striptags }}</div>
+            {% endif %}
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-secondary">Agregar obra social</button>
+        </div>
+      </form>
+    </div>
+  </details>
+{% endblock %}

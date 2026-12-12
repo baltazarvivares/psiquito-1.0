@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
 import os
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
@@ -37,13 +38,31 @@ def env_bool(name, default):
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
+def env_list(name):
+    """Comma-separated environment variable as a list (empty items dropped)."""
+    return [item.strip() for item in os.getenv(name, "").split(",") if item.strip()]
+
+
+# `manage.py test`: lets the suite run without SITE_URL in the environment.
+EJECUTANDO_TESTS = len(sys.argv) > 1 and sys.argv[1] == "test"
+
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-trvd+dukik_m7oz1=0s*scm68xn&zl_28u1yclqs6-elc#3fu5'
+# Never hardcoded: it comes from the environment / .env.
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+if not SECRET_KEY:
+    raise ImproperlyConfigured(
+        "Falta SECRET_KEY. Generá una con:\n"
+        '    python -c "from django.core.management.utils import '
+        'get_random_secret_key as g; print(g())"\n'
+        "y agregala al archivo .env como SECRET_KEY=<valor generado>."
+    )
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# Off unless DEBUG=true is set in the environment / .env.
+DEBUG = env_bool("DEBUG", False)
 
-ALLOWED_HOSTS = []
+# Comma-separated, e.g. ALLOWED_HOSTS=psiquito.com.ar,www.psiquito.com.ar
+ALLOWED_HOSTS = env_list("ALLOWED_HOSTS")
 
 
 # Application definition
@@ -55,7 +74,8 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    'turnos', 
+    'turnos',
+    'usuarios',
 ]
 
 MIDDLEWARE = [
@@ -74,7 +94,7 @@ ROOT_URLCONF = 'psiquito.urls'
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [],
+        'DIRS': [BASE_DIR / 'templates'],
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [
@@ -124,7 +144,7 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'es'
 
-TIME_ZONE = 'UTC'
+TIME_ZONE = 'America/Argentina/Buenos_Aires'
 
 USE_I18N = True
 
@@ -163,6 +183,40 @@ DEFAULT_FROM_EMAIL = os.getenv(
 )
 EMAIL_TIMEOUT = 10
 
+# Base absoluta para los links de los mails enviados sin request (p. ej. el
+# comando enviar_reconfirmaciones). En producción: https://tu-dominio.
+# Public base URL for absolute links in emails and the shared agenda link.
+# Always used instead of the request's Host header (which can be forged).
+SITE_URL = os.getenv("SITE_URL", "").strip().rstrip("/")
+if not SITE_URL:
+    if DEBUG or EJECUTANDO_TESTS:
+        SITE_URL = "http://127.0.0.1:8000"
+    else:
+        raise ImproperlyConfigured(
+            "Con DEBUG desactivado hay que definir SITE_URL en el archivo .env "
+            "(la URL pública del sitio, por ejemplo https://psiquito.com.ar)."
+        )
+
+# Límite de reservas públicas por IP: por defecto se usa REMOTE_ADDR (las
+# IPv6 cuentan por su red /64). RESERVA_IP_HEADER (clave de request.META, p.
+# ej. HTTP_X_FORWARDED_FOR) SOLO debe usarse detrás de un proxy inverso de
+# confianza que sobrescriba o complete esa cabecera con la IP real que ve: si
+# el cliente llega directo a Django, puede mandar la cabecera que quiera y
+# falsear su IP (sin proxy, dejarla vacía).
+# RESERVA_IP_PROXIES_CONFIABLES indica qué entrada de la cabecera usar
+# contando desde el final: 1 (default) = la última, la que agregó el único
+# proxy. Con varios proxies propios encadenados (p. ej. CDN + balanceador,
+# cada uno agrega la IP que ve), la IP del cliente es la que agregó el
+# primero: con 2 proxies, 2 (la anteúltima); las anteriores las controla el
+# cliente. Si esa entrada no es una IP válida se usa REMOTE_ADDR.
+RESERVA_IP_HEADER = os.getenv("RESERVA_IP_HEADER", "").strip() or None
+try:
+    RESERVA_IP_PROXIES_CONFIABLES = int(os.getenv("RESERVA_IP_PROXIES_CONFIABLES", "1"))
+except ValueError as exc:
+    raise ImproperlyConfigured("RESERVA_IP_PROXIES_CONFIABLES debe ser un número entero.") from exc
+if RESERVA_IP_PROXIES_CONFIABLES < 1:
+    raise ImproperlyConfigured("RESERVA_IP_PROXIES_CONFIABLES debe ser 1 o más.")
+
 if not 1 <= EMAIL_PORT <= 65535:
     raise ImproperlyConfigured("EMAIL_PORT debe estar entre 1 y 65535.")
 if EMAIL_USE_TLS and EMAIL_USE_SSL:
@@ -185,6 +239,10 @@ if EMAIL_BACKEND == "django.core.mail.backends.smtp.EmailBackend":
         )
 AUTH_USER_MODEL = 'turnos.Persona'
 
+# Inicio de sesión por email (también en el admin), no por nombre de usuario.
+AUTHENTICATION_BACKENDS = ["usuarios.backends.EmailBackend"]
 
-LOGIN_URL = reverse_lazy("turnos:login")
+
+LOGIN_URL = reverse_lazy("usuarios:login")
 LOGIN_REDIRECT_URL = reverse_lazy("turnos:agenda")
+LOGOUT_REDIRECT_URL = reverse_lazy("usuarios:login")

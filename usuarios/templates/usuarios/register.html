@@ -1,0 +1,73 @@
+{% extends "usuarios/base_cuenta.html" %}
+
+{% block title %}Crear cuenta · Psiquito{% endblock %}
+
+{% block content %}
+  <h1>Crear tu cuenta de profesional</h1>
+  <p class="page-subtitle">Con tu cuenta organizás tus turnos y tus pacientes reservan online. Todos los datos son obligatorios.</p>
+
+  <form method="post" action="{% url 'usuarios:register' %}" class="cuenta__form">
+    {% csrf_token %}
+
+    {% if form.non_field_errors %}
+      <div class="form-errors" role="alert">{{ form.non_field_errors }}</div>
+    {% endif %}
+
+    <div class="field">
+      <label for="email">Mail</label>
+      <input type="email" id="email" name="email" autocomplete="email" value="{{ form.email.value|default_if_none:'' }}" required autofocus>
+      <div class="secondary-cell field-help" id="email-ayuda" data-para="email">Lo vas a usar para ingresar.</div>
+      {% include "usuarios/_campo_error.html" with errores=form.email.errors para="email" %}
+    </div>
+    <div class="field">
+      <label for="dni">DNI</label>
+      <input type="text" id="dni" name="dni" inputmode="numeric" value="{{ form.dni.value|default_if_none:'' }}" required>
+      {% include "usuarios/_campo_error.html" with errores=form.dni.errors para="dni" %}
+    </div>
+    <div class="field">
+      <label for="genero">Género</label>
+      <select id="genero" name="genero" required>
+        <option value="" disabled {% if not form.genero.value %}selected{% endif %}>Elegí una opción</option>
+        <option value="masculino" {% if form.genero.value == "masculino" %}selected{% endif %}>Masculino</option>
+        <option value="femenino" {% if form.genero.value == "femenino" %}selected{% endif %}>Femenino</option>
+        <option value="otro" {% if form.genero.value == "otro" %}selected{% endif %}>Otro</option>
+      </select>
+      {% include "usuarios/_campo_error.html" with errores=form.genero.errors para="genero" %}
+    </div>
+    <div class="field">
+      <label for="telefono">Teléfono</label>
+      <input type="tel" id="telefono" name="telefono" autocomplete="tel" value="{{ form.telefono.value|default_if_none:'' }}" required>
+      {% include "usuarios/_campo_error.html" with errores=form.telefono.errors para="telefono" %}
+    </div>
+    <div class="field">
+      <label for="matricula">Matrícula</label>
+      <input type="text" id="matricula" name="matricula" value="{{ form.matricula.value|default_if_none:'' }}" required>
+      {% include "usuarios/_campo_error.html" with errores=form.matricula.errors para="matricula" %}
+    </div>
+    <div class="field">
+      <label for="password1">Contraseña</label>
+      <div class="password-input">
+        <input type="password" id="password1" name="password1" autocomplete="new-password" required>
+        {% include "usuarios/_ojo_contrasena.html" with para="password1" %}
+      </div>
+      {% if form.password1.help_text %}
+        <div class="secondary-cell field-help" id="password1-ayuda" data-para="password1">{{ form.password1.help_text|safe }}</div>
+      {% endif %}
+      {% include "usuarios/_campo_error.html" with errores=form.password1.errors para="password1" %}
+    </div>
+    <div class="field">
+      <label for="password2">Repetí la contraseña</label>
+      <div class="password-input">
+        <input type="password" id="password2" name="password2" autocomplete="new-password" required>
+        {% include "usuarios/_ojo_contrasena.html" with para="password2" %}
+      </div>
+      {% include "usuarios/_campo_error.html" with errores=form.password2.errors para="password2" %}
+    </div>
+
+    <button type="submit" class="btn btn-primary btn-lg">Crear cuenta</button>
+  </form>
+
+  <ul class="cuenta__links">
+    <li>¿Ya tenés cuenta? <a href="{% url 'usuarios:login' %}">Ingresá</a></li>
+  </ul>
+{% endblock %}

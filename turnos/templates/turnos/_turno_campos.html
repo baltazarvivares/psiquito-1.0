@@ -1,0 +1,27 @@
+{% include "turnos/_selector_fecha_hora.html" %}
+
+<div class="form-grid">
+  <div class="field">
+    <label for="{{ form.modalidad.id_for_label }}">{{ form.modalidad.label }}</label>
+    {{ form.modalidad }}
+    {% if form.modalidad.errors %}
+      <div class="field-error" id="{{ form.modalidad.auto_id }}-error" data-para="{{ form.modalidad.auto_id }}">{{ form.modalidad.errors|striptags }}</div>
+    {% endif %}
+  </div>
+
+  <div class="field">
+    <label for="{{ form.estado.id_for_label }}">{{ form.estado.label }}</label>
+    {{ form.estado }}
+    {% if form.estado.errors %}
+      <div class="field-error" id="{{ form.estado.auto_id }}-error" data-para="{{ form.estado.auto_id }}">{{ form.estado.errors|striptags }}</div>
+    {% endif %}
+  </div>
+
+  <div class="field">
+    <label for="{{ form.precio.id_for_label }}">{{ form.precio.label }}</label>
+    {{ form.precio }}
+    {% if form.precio.errors %}
+      <div class="field-error" id="{{ form.precio.auto_id }}-error" data-para="{{ form.precio.auto_id }}">{{ form.precio.errors|striptags }}</div>
+    {% endif %}
+  </div>
+</div>

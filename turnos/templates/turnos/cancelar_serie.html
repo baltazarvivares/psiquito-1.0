@@ -1,0 +1,51 @@
+{% extends "base_panel.html" %}
+
+{% block title %}{{ titulo }} · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>{{ titulo }}</h1>
+        <p class="page-subtitle">Serie {{ serie.get_frecuencia_display|lower }} de {{ serie.paciente }} · {{ serie.descripcion }} · desde el {{ serie.fecha_inicio|date:"d/m/Y" }}</p>
+      </div>
+      <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:series' %}{% endif %}" class="btn btn-secondary">Volver sin cancelar</a>
+    </div>
+
+    <section class="card">
+      {% if alcance == 'solo' %}
+        <p>Se cancela solo el turno del <strong>{{ turno.fecha|date:"l d/m/Y" }}</strong> a las {{ turno.hora|time:"H:i" }}. El resto de la serie sigue igual.</p>
+      {% elif alcance == 'siguientes' %}
+        <p>La serie termina antes del <strong>{{ turno.fecha|date:"d/m/Y" }}</strong> y se cancelan los turnos pendientes o confirmados desde esa fecha. Los turnos pasados y los atendidos no se tocan.</p>
+      {% else %}
+        <p>La serie queda terminada y se cancelan todos sus turnos pendientes o confirmados desde hoy. Los turnos pasados y los atendidos no se tocan.</p>
+      {% endif %}
+
+      {% if a_cancelar %}
+        <h2 class="card__title">Turnos que se cancelan ({{ a_cancelar|length }})</h2>
+        <ul class="serie-cancelar__lista">
+          {% for t in a_cancelar %}
+            <li>{{ t.fecha|date:"l d/m/Y"|capfirst }} a las {{ t.hora|time:"H:i" }} hs</li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <div class="alert alert--info"><span class="alert__icono" aria-hidden="true">ℹ</span><span>No hay turnos futuros pendientes o confirmados para cancelar{% if alcance != 'solo' %}; igual se termina la serie para que no se generen más{% endif %}.</span></div>
+      {% endif %}
+      {% if a_cancelar %}<p class="secondary-cell">Le avisamos al paciente con un solo mail con {% if a_cancelar|length == 1 %}la fecha cancelada{% else %}todas las fechas canceladas{% endif %}.</p>{% endif %}
+
+      <form method="post" action="{{ accion }}">
+        {% csrf_token %}
+        <input type="hidden" name="alcance" value="{{ alcance }}">
+        {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-danger">Sí, {{ titulo|lower }}</button>
+          <a href="{% if next_url %}{{ next_url }}{% else %}{% url 'turnos:series' %}{% endif %}" class="btn btn-secondary">No, volver sin cancelar</a>
+        </div>
+      </form>
+    </section>
+  </div>
+{% endblock %}
