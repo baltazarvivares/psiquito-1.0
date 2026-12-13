@@ -404,7 +404,8 @@ def datos_preferencia(pago, turno=None, vendedor=""):
     ``notification_url`` as a hint for the webhook (which account to ask).
 
     Deterministic for a given payment and seller (nothing depends on the
-    current time): retries reuse the idempotency key ``pref-<pago.pk>``,
+    current time): retries reuse the idempotency key
+    ``pref-<pago.pk>-<mp_user_id>`` (``clave_idempotencia_preferencia``),
     and Mercado Pago expects the same body for the same key.
     """
     turno = turno or pago.turno
@@ -521,6 +522,19 @@ def _sin_cobro_online(pago, motivo):
     return PagoNoIniciable(MENSAJE_PROFESIONAL_SIN_COBRO)
 
 
+# Largo máximo de la clave de idempotencia de Mercado Pago.
+MAX_CLAVE_IDEMPOTENCIA = 64
+
+
+def clave_idempotencia_preferencia(pago, mp_user_id):
+    """Idempotency key of ``pago``'s preference for the seller ``mp_user_id``.
+
+    ``pref-<pago.pk>-<mp_user_id>`` (at most 64 chars): retries for the same
+    seller reuse it; a preference for another account never does.
+    """
+    return f"pref-{pago.pk}-{mp_user_id}"[:MAX_CLAVE_IDEMPOTENCIA]
+
+
 def iniciar_pago(pago, ahora=None):
     """Return the Checkout Pro link of ``pago``, creating the preference once.
 
@@ -543,11 +557,15 @@ def iniciar_pago(pago, ahora=None):
        current).
     2. Without locks: get the account's token (it may be refreshed, an
        HTTP call) and create the preference (idempotency key
-       ``pref-<pago.pk>``; the body is deterministic for the payment, so a
-       retry sends the same key with the same body).
-    3. Under the locks again: re-validate and save id, link and the
-       collecting account (``mp_collector_id``), with an audit event
-       (origin "sistema", same status).
+       ``pref-<pago.pk>-<mp_user_id>``; the body is deterministic for the
+       payment and seller, so a retry sends the same key with the same
+       body, and another account never reuses the key).
+    3. Under the locks again: re-validate, re-read the professional's
+       account under its lock (it must still be the same one, same ``pk``
+       and ``mp_user_id``, that created the preference: if it was unlinked
+       or switched meanwhile, ``PagoNoIniciable`` and nothing is saved) and
+       save id, link and the collecting account (``mp_collector_id``),
+       with an audit event (origin "sistema", same status).
 
     Accepted race: two requests may both pass step 1 and create two
     preferences for the same payment. It is harmless: the webhook validates
@@ -573,7 +591,8 @@ def iniciar_pago(pago, ahora=None):
     except cuentas.CuentaNoUtilizable as exc:
         raise _sin_cobro_online(pago, exc.codigo) from None
     preference_id, init_point = mp.crear_preferencia(
-        datos, f"pref-{pago.pk}", access_token=access_token
+        datos, clave_idempotencia_preferencia(pago, cuenta.mp_user_id),
+        access_token=access_token,
     )
 
     with transaction.atomic():
@@ -583,6 +602,16 @@ def iniciar_pago(pago, ahora=None):
         motivo = motivo_no_pagable(turno, pago_bloqueado)
         if motivo:
             raise PagoNoIniciable(motivo)
+        # La cuenta pudo desvincularse o cambiar por otra mientras tanto: la
+        # preferencia cobraría en una cuenta que ya no es la del profesional.
+        actual = (
+            CuentaMercadoPago.objects.select_for_update()
+            .filter(psicologo_id=pago.psicologo_id)
+            .values_list("pk", "mp_user_id")
+            .first()
+        )
+        if actual != (cuenta.pk, cuenta.mp_user_id):
+            raise _sin_cobro_online(pago, cuentas.NO_UTILIZABLE_DESVINCULADA)
         if _preferencia_reutilizable(pago_bloqueado, cuenta.mp_user_id):
             # Otro request guardó la suya primero: usamos esa.
             return pago_bloqueado.mp_init_point

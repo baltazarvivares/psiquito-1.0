@@ -27,7 +27,9 @@ Un único servicio (``procesar_pago_mp``) para el webhook y para el comando
   adicional del turno creado directamente "a_devolver"
   (``services.crear_pago_adicional``), se loguea como error y queda para
   devolver a mano. Si no tiene dinero (rechazado, cancelado...), se ignora.
-  Nunca se aprueba un pago por otro monto.
+  Nunca se aprueba un pago por otro monto. Si el cobro es de otra cuenta de
+  MP que la que creó la preferencia del pago principal, no se registra (se
+  ignora con un error en el log).
 - Aprobado pero el turno ya no se puede confirmar (retención vencida con el
   horario tomado, turno cancelado/liberado, u otro pago del mismo turno ya
   aprobado): el pago queda "a_devolver" (la devolución es manual, P5).
@@ -225,16 +227,22 @@ def procesar_notificacion_pago(payment_id, vendedores, origen=EventoPago.ORIGEN_
     the notification, so only a hint). For each one that is a linked
     account, in order: its token (``cuentas.token_de``) -> ``mp.obtener_pago``
     -> ``procesar_pago_mp``. A 400/404 (MP does not know the payment in that
-    account) tries the next one. MP calls happen before (and outside) any
+    account) tries the next one. So do an account that cannot be used
+    (``cuentas.CuentaNoUtilizable``) and a 401/403 with its token (revoked
+    or expired; checked with ``cuentas.verificar_desautorizacion``, which
+    asks Mercado Pago and flags the account only if MP rejects the token
+    there too, never because of the notification): the error is kept and
+    the next candidate is tried. MP calls happen before (and outside) any
     transaction or lock.
 
     Returns ``RESULTADO_VENDEDOR_DESCONOCIDO`` (none is a linked account),
     ``RESULTADO_PAGO_DESCONOCIDO`` (no account knows the payment) or
-    ``procesar_pago_mp``'s result. Raises ``cuentas.CuentaNoUtilizable``
-    when an account could not be used and no other one had the payment (the
-    webhook answers 500 so MP retries; ``reconciliar_pagos`` rescues it
-    after the account is linked again), ``mp.ErrorMPTransitorio`` and other
-    ``mp.ErrorMPPermanente``.
+    ``procesar_pago_mp``'s result. When no candidate had the payment and
+    one of them failed, raises the first such error:
+    ``cuentas.CuentaNoUtilizable`` or the 401/403 ``mp.ErrorMPPermanente``
+    (the webhook answers 500 so MP retries; ``reconciliar_pagos`` rescues
+    it after the account is linked again). ``mp.ErrorMPTransitorio`` and
+    other ``mp.ErrorMPPermanente`` are raised right away.
     """
     por_user_id = {
         cuenta.mp_user_id: cuenta
@@ -243,7 +251,7 @@ def procesar_notificacion_pago(payment_id, vendedores, origen=EventoPago.ORIGEN_
     candidatas = [por_user_id[user_id] for user_id in vendedores if user_id in por_user_id]
     if not candidatas:
         return RESULTADO_VENDEDOR_DESCONOCIDO
-    no_utilizable = None
+    error = None
     for cuenta in candidatas:
         try:
             access_token = cuentas.token_de(cuenta)
@@ -253,18 +261,45 @@ def procesar_notificacion_pago(payment_id, vendedores, origen=EventoPago.ORIGEN_
                 "usar (%s).",
                 payment_id, cuenta.pk, exc.codigo,
             )
-            no_utilizable = exc
+            error = error or exc
             continue
         try:
             datos = mp.obtener_pago(payment_id, access_token=access_token)
         except mp.ErrorMPPermanente as exc:
             if exc.status in (400, 404):
                 continue
+            if exc.status in (401, 403):
+                logger.warning(
+                    "Mercado Pago rechazó el token de la cuenta de MP %s (%s) al consultar "
+                    "el pago %s: se prueba con la siguiente.",
+                    cuenta.pk, exc.status, payment_id,
+                )
+                _verificar_token_rechazado(cuenta)
+                error = error or exc
+                continue
             raise
         return procesar_pago_mp(datos, cuenta, origen)
-    if no_utilizable is not None:
-        raise no_utilizable
+    if error is not None:
+        raise error
     return RESULTADO_PAGO_DESCONOCIDO
+
+
+def _verificar_token_rechazado(cuenta):
+    """After a 401/403 with ``cuenta``'s token: flag it if MP confirms (never raises).
+
+    ``cuentas.verificar_desautorizacion`` asks Mercado Pago again
+    (``mp.token_sigue_valido``) and flags the account (one email) only if MP
+    rejects the token there too.
+    """
+    try:
+        resultado = cuentas.verificar_desautorizacion(cuenta.mp_user_id)
+    except mp.ErrorMP as exc:
+        logger.warning(
+            "No se pudo verificar la cuenta de MP %s (%s).", cuenta.pk, type(exc).__name__
+        )
+        return
+    if resultado == cuentas.DESAUTORIZACION_MARCADA:
+        cuenta.requiere_revincular = True
 
 
 def procesar_pago_mp(datos, cuenta, origen=EventoPago.ORIGEN_WEBHOOK, ahora=None):
@@ -571,8 +606,18 @@ def _registrar_monto_distinto(turno, principal, payment_id, datos, collector, or
     ``principal`` is never touched. With money (approved / in process) the
     charge is saved as an extra payment of the appointment, created directly
     "a_devolver" with MP's amount and currency (what has to be refunded),
-    and logged as an error. Without money it is only logged.
+    and logged as an error. Without money it is only logged. A charge of
+    another account than the one that created ``principal``'s preference
+    (``principal.mp_collector_id`` set and different from ``collector``) is
+    never mixed in: ignored and logged as an error (ids only).
     """
+    if principal.mp_collector_id and principal.mp_collector_id != collector:
+        logger.error(
+            "Pago %s: el pago %s de MP (otro monto o moneda) es de otra cuenta que la que "
+            "creó la preferencia; no se aplica (revisar).",
+            principal.pk, payment_id,
+        )
+        return RESULTADO_IGNORADO
     status = datos.get("status")
     monto_mp = _decimal(datos.get("transaction_amount"))
     moneda_mp = str(datos.get("currency_id") or "")[:3]

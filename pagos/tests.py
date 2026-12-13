@@ -860,7 +860,7 @@ class IniciarPagoTests(_PagoPendienteMixin, TestCase):
         self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
         self.crear.assert_called_once()
         datos, clave = self.crear.call_args.args
-        self.assertEqual(clave, f"pref-{self.pago.pk}")
+        self.assertEqual(clave, f"pref-{self.pago.pk}-{VENDEDOR}")
         self.assertEqual(datos["external_reference"], str(self.turno.uuid))
         self.pago.refresh_from_db()
         self.assertEqual(
@@ -893,7 +893,7 @@ class IniciarPagoTests(_PagoPendienteMixin, TestCase):
             self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
         self.assertEqual(self.crear.call_count, 2)
         primero, segundo = self.crear.call_args_list
-        self.assertEqual(primero.args[1], f"pref-{self.pago.pk}")
+        self.assertEqual(primero.args[1], f"pref-{self.pago.pk}-{VENDEDOR}")
         self.assertEqual(primero.args, segundo.args)
 
     def test_retencion_vencida_no_se_puede(self):
@@ -4773,7 +4773,7 @@ class IniciarPagoMarketplaceTests(_PagoPendienteMixin, TestCase):
         self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
         datos, clave = self.crear.call_args.args
         self.assertEqual(self.crear.call_args.kwargs, {"access_token": TOKEN_QUE_SE_NOTA})
-        self.assertEqual(clave, f"pref-{self.pago.pk}")
+        self.assertEqual(clave, f"pref-{self.pago.pk}-{VENDEDOR}")
         self.assertEqual(datos["marketplace_fee"], 500.0)
         self.assertIn(f"vendedor={VENDEDOR}", datos["notification_url"])
         self.pago.refresh_from_db()
@@ -4840,6 +4840,59 @@ class IniciarPagoMarketplaceTests(_PagoPendienteMixin, TestCase):
         )
         self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
         self.crear.assert_not_called()
+
+    def test_clave_de_idempotencia_incluye_la_cuenta(self):
+        self.assertEqual(
+            pagos_services.clave_idempotencia_preferencia(self.pago, VENDEDOR),
+            f"pref-{self.pago.pk}-{VENDEDOR}",
+        )
+        self.assertNotEqual(
+            pagos_services.clave_idempotencia_preferencia(self.pago, VENDEDOR),
+            pagos_services.clave_idempotencia_preferencia(self.pago, OTRO_VENDEDOR),
+        )
+        largo = pagos_services.clave_idempotencia_preferencia(self.pago, "9" * 32)
+        self.assertLessEqual(len(largo), 64)
+
+    def _assert_no_guarda_la_preferencia(self):
+        with self.assertLogs("pagos", "WARNING"):
+            with self.assertRaises(PagoNoIniciable) as ctx:
+                iniciar_pago(self.pago)
+        self.assertEqual(str(ctx.exception), MENSAJE_PROFESIONAL_SIN_COBRO)
+        self.crear.assert_called_once()
+        self.pago.refresh_from_db()
+        self.assertEqual(
+            (self.pago.mp_preference_id, self.pago.mp_init_point, self.pago.mp_collector_id),
+            ("", "", ""),
+        )
+        self.assertFalse(EventoPago.objects.exists())
+
+    def test_cuenta_cambiada_mientras_se_creaba_la_preferencia_no_se_guarda(self):
+        def cambiar_de_cuenta(*args, **kwargs):
+            CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(
+                mp_user_id=OTRO_VENDEDOR
+            )
+            return ("123-abc", INIT_POINT)
+
+        self.crear.side_effect = cambiar_de_cuenta
+        self._assert_no_guarda_la_preferencia()
+
+    def test_cuenta_desvinculada_y_vuelta_a_vincular_mientras_tanto_no_se_guarda(self):
+        def revincular(*args, **kwargs):
+            # Misma cuenta de MP, pero otra fila: se desvinculó y se volvió a vincular.
+            CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).delete()
+            self._vincular_cuenta()
+            return ("123-abc", INIT_POINT)
+
+        self.crear.side_effect = revincular
+        self._assert_no_guarda_la_preferencia()
+
+    def test_cuenta_desvinculada_mientras_tanto_no_se_guarda(self):
+        def desvincular(*args, **kwargs):
+            CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).delete()
+            return ("123-abc", INIT_POINT)
+
+        self.crear.side_effect = desvincular
+        self._assert_no_guarda_la_preferencia()
 
     def test_pantalla_muestra_el_aviso_sin_500(self):
         CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(requiere_revincular=True)
@@ -4958,6 +5011,84 @@ class WebhookMarketplaceTests(_NotificacionesMPMixin, TestCase):
         )
         self.assertEqual(self._estado()[0], Pago.ESTADO_APROBADO)
 
+    def test_401_con_un_vendedor_revocado_prueba_el_siguiente(self):
+        # Replay: la pista (query) apunta a una cuenta revocada delante de la real.
+        _otro, cuenta_otro = self._otro_profesional_con_cuenta()
+        self.obtener.side_effect = [
+            mp.ErrorMPPermanente("token revocado", status=401), self._datos_mp(),
+        ]
+        query = f"?data.id=123&type=payment&vendedor={OTRO_VENDEDOR}"
+        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}, "user_id": int(VENDEDOR)})
+        with mock.patch("pagos.mp.token_sigue_valido", return_value=False) as verificar, \
+                self.assertLogs("pagos", "WARNING") as logs:
+            self.assertEqual(self._notificar(query=query, cuerpo=cuerpo).status_code, 200)
+        verificar.assert_called_once_with(TOKEN_OTRO_VENDEDOR)
+        self.assertEqual(
+            [llamada.kwargs["access_token"] for llamada in self.obtener.call_args_list],
+            [TOKEN_OTRO_VENDEDOR, TOKEN_QUE_SE_NOTA],
+        )
+        self.assertEqual(self._estado(), (Pago.ESTADO_APROBADO, Turno.ESTADO_CONFIRMADO))
+        salida = "\n".join(logs.output)
+        self.assertNotIn(TOKEN_OTRO_VENDEDOR, salida)
+        self.assertNotIn(TOKEN_QUE_SE_NOTA, salida)
+        # MP confirmó que el token ya no vale: la cuenta revocada queda marcada.
+        cuenta_otro.refresh_from_db()
+        self.assertTrue(cuenta_otro.requiere_revincular)
+        self.assertEqual(cuenta_otro.motivo_error, cuentas_mod.MOTIVO_DESAUTORIZADA)
+        self.cuenta_mp.refresh_from_db()
+        self.assertFalse(self.cuenta_mp.requiere_revincular)
+
+    def test_403_con_token_que_sigue_valiendo_no_marca_y_prueba_el_siguiente(self):
+        _otro, cuenta_otro = self._otro_profesional_con_cuenta()
+        self.obtener.side_effect = [
+            mp.ErrorMPPermanente("prohibido", status=403), self._datos_mp(),
+        ]
+        query = f"?data.id=123&type=payment&vendedor={OTRO_VENDEDOR}"
+        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}, "user_id": int(VENDEDOR)})
+        with mock.patch("pagos.mp.token_sigue_valido", return_value=True), \
+                self.assertLogs("pagos", "WARNING"):
+            self.assertEqual(self._notificar(query=query, cuerpo=cuerpo).status_code, 200)
+        self.assertEqual(self._estado()[0], Pago.ESTADO_APROBADO)
+        cuenta_otro.refresh_from_db()
+        self.assertFalse(cuenta_otro.requiere_revincular)
+
+    def test_401_con_el_unico_vendedor_es_500_y_marca_si_mp_lo_confirma(self):
+        self.obtener.side_effect = mp.ErrorMPPermanente("token revocado", status=401)
+        with mock.patch("pagos.mp.token_sigue_valido", return_value=False), \
+                self.assertLogs("pagos", "WARNING"):
+            self.assertEqual(self._notificar().status_code, 500)
+        self.obtener.assert_called_once()
+        self.assertEqual(self._estado()[0], Pago.ESTADO_PENDIENTE)
+        self.cuenta_mp.refresh_from_db()
+        self.assertTrue(self.cuenta_mp.requiere_revincular)
+
+    def test_401_sin_verificacion_clara_no_marca(self):
+        self.obtener.side_effect = mp.ErrorMPPermanente("token revocado", status=401)
+        with mock.patch("pagos.mp.token_sigue_valido", return_value=None), \
+                self.assertLogs("pagos", "WARNING"):
+            self.assertEqual(self._notificar().status_code, 500)
+        self.cuenta_mp.refresh_from_db()
+        self.assertFalse(self.cuenta_mp.requiere_revincular)
+
+    def test_401_y_404_sin_pago_propaga_el_401(self):
+        self._otro_profesional_con_cuenta()
+        self.obtener.side_effect = [
+            mp.ErrorMPPermanente("token revocado", status=401),
+            mp.ErrorMPPermanente("no existe", status=404),
+        ]
+        with mock.patch("pagos.mp.token_sigue_valido", return_value=None):
+            with self.assertRaises(mp.ErrorMPPermanente) as ctx:
+                conciliacion.procesar_notificacion_pago("123", [OTRO_VENDEDOR, VENDEDOR])
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(self.obtener.call_count, 2)
+
+    def test_otro_error_permanente_corta_el_bucle(self):
+        self._otro_profesional_con_cuenta()
+        self.obtener.side_effect = mp.ErrorMPPermanente("raro", status=422)
+        with self.assertRaises(mp.ErrorMPPermanente):
+            conciliacion.procesar_notificacion_pago("123", [OTRO_VENDEDOR, VENDEDOR])
+        self.obtener.assert_called_once()
+
     def test_404_con_todos_es_200(self):
         self._otro_profesional_con_cuenta()
         self.obtener.side_effect = mp.ErrorMPPermanente("no existe", status=404)
@@ -4981,6 +5112,32 @@ class WebhookMarketplaceTests(_NotificacionesMPMixin, TestCase):
         adicional = Pago.objects.get(turno=self.turno, es_adicional=True)
         self.assertEqual(adicional.mp_collector_id, VENDEDOR)
         self.assertEqual(adicional.estado, Pago.ESTADO_A_DEVOLVER)
+
+    def test_monto_distinto_de_otra_cuenta_que_la_del_principal_no_se_registra(self):
+        # El principal se creó con la cuenta OTRO_VENDEDOR; el cobro llega de VENDEDOR.
+        Pago.objects.filter(pk=self.pago.pk).update(mp_collector_id=OTRO_VENDEDOR)
+        self.obtener.return_value = self._datos_mp(transaction_amount=1.0)
+        with self.assertLogs("pagos", "ERROR") as logs:
+            self.assertEqual(self._notificar().status_code, 200)
+        self.assertIn("otra cuenta", "\n".join(logs.output))
+        self.assertFalse(Pago.objects.filter(turno=self.turno, es_adicional=True).exists())
+        self.assertEqual(self._estado()[0], Pago.ESTADO_PENDIENTE)
+        self.assertFalse(EventoPago.objects.exists())
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(
+                self._procesar(self._datos_mp(transaction_amount=1.0)),
+                conciliacion.RESULTADO_IGNORADO,
+            )
+
+    def test_monto_distinto_con_el_mismo_collector_que_el_principal_se_registra(self):
+        Pago.objects.filter(pk=self.pago.pk).update(mp_collector_id=VENDEDOR)
+        self.obtener.return_value = self._datos_mp(transaction_amount=1.0)
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(self._notificar().status_code, 200)
+        adicional = Pago.objects.get(turno=self.turno, es_adicional=True)
+        self.assertEqual(
+            (adicional.estado, adicional.mp_collector_id), (Pago.ESTADO_A_DEVOLVER, VENDEDOR)
+        )
 
     def test_pago_con_collector_de_otra_cuenta_no_se_aplica(self):
         Pago.objects.filter(pk=self.pago.pk).update(mp_collector_id=OTRO_VENDEDOR)
@@ -5089,10 +5246,23 @@ class ReconciliarMarketplaceTests(_NotificacionesMPMixin, TestCase):
 
     def test_pago_cobrado_por_otra_cuenta_se_saltea(self):
         Pago.objects.filter(pk=self.pago.pk).update(mp_collector_id=OTRO_VENDEDOR)
-        _salida, errores = self._correr()
+        salida, errores = self._correr()
         self.buscar.assert_not_called()
         self.assertIn(f"Pago {self.pago.pk}", errores)
         self.assertIn("otra cuenta", errores)
+        # Queda sin conciliar: cuenta como error en el resumen.
+        self.assertIn("Revisados 0 turno(s), 1 error(es)", salida)
+
+    def test_pago_ajeno_junto_a_uno_propio_suma_error_y_busca_igual(self):
+        ajeno = Pago.objects.create(
+            turno=self.turno, psicologo=self.psicologo, monto=Decimal("5000.00"),
+            moneda="ARS", mp_preference_id="pref-vieja", mp_collector_id=OTRO_VENDEDOR,
+            es_adicional=True,
+        )
+        salida, errores = self._correr()
+        self.buscar.assert_called_once()
+        self.assertIn(f"Pago {ajeno.pk}", errores)
+        self.assertIn("Revisados 1 turno(s), 1 error(es)", salida)
 
     def test_resultados_de_otra_cuenta_se_ignoran(self):
         self.buscar.return_value = [self._datos_mp(collector_id=int(OTRO_VENDEDOR))]

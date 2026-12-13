@@ -14,8 +14,9 @@ Marketplace: cada turno se busca con el token de la cuenta de Mercado Pago
 vinculada de su profesional (``pagos.cuentas.token_de``). Sin cuenta, o con
 una que no se puede usar (hay que volver a vincularla), avisa por stderr y
 sigue con el resto. Un pago local cuya preferencia se creó con OTRA cuenta
-(``mp_collector_id`` distinto del de la cuenta actual) se saltea con aviso:
-esa cuenta ya no está vinculada.
+(``mp_collector_id`` distinto del de la cuenta actual) se saltea con aviso
+y cuenta como error en el resumen (queda sin conciliar): esa cuenta ya no
+está vinculada.
 
 Relación con ``limpiar_retenciones`` (``liberar_pagos_vencidos``): el barrido
 no libera turnos con un pago "en proceso" o "aprobado", pero si se perdió la
@@ -121,6 +122,8 @@ class Command(BaseCommand):
                 pago for pago in pagos_por_turno[turno.pk]
                 if pago.mp_collector_id and pago.mp_collector_id != cuenta.mp_user_id
             ]
+            # Quedan sin conciliar: cuentan como errores en el resumen.
+            errores += len(ajenos)
             for pago in ajenos:
                 self.stderr.write(
                     f"Pago {pago.pk} (turno {turno.pk}): se cobró con otra cuenta de Mercado "

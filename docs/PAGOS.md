@@ -14,6 +14,10 @@ Historial de la funcionalidad (rama `feature/mercadopago`):
 5203204 Pagos: webhook de Mercado Pago y reconciliación
 4fac201 Pagos: panel del profesional, devolución manual y configuración de cobro
 9ab78b2 Pagos: un turno pagado queda confirmado
+dd50519 Pagos marketplace (M1): cuenta de MP por profesional, cifrado y comisión
+5f92341 Pagos marketplace (M2): vincular, renovar y desvincular la cuenta de MP
+51c391f Base de datos: PostgreSQL obligatorio
+233cc76 Pagos marketplace (M3): cada cobro usa la cuenta del profesional
 ```
 
 Contenido:
@@ -23,31 +27,43 @@ Contenido:
 3. [Probar en sandbox](#3-probar-en-sandbox)
 4. [Operación](#4-operación)
 5. [Seguridad y privacidad](#5-seguridad-y-privacidad)
-6. [Pasaje a producción](#6-pasaje-a-producción)
-7. [Problemas frecuentes](#7-problemas-frecuentes)
+6. [Riesgos conocidos](#6-riesgos-conocidos)
+7. [Pasaje a producción](#7-pasaje-a-producción)
+8. [Problemas frecuentes](#8-problemas-frecuentes)
 
 ---
 
 ## 1. Cómo funciona
 
-### Modelo
+### Modelo: marketplace
 
+- **Cada profesional cobra en su propia cuenta de Mercado Pago (MP)**.
+  Psiquito es una *aplicación marketplace* de MP: cada profesional la
+  autoriza desde **Cobro online** (OAuth) y desde ese momento las
+  preferencias de sus reservas se crean con **su** token. Lo que pagan sus
+  pacientes entra directo a su cuenta, y las devoluciones salen de ahí.
+  Psiquito nunca tiene la plata de los profesionales.
 - **Checkout Pro con Preferences**: por cada reserva que hay que cobrar se
-  crea una *preferencia* en Mercado Pago (MP) y se manda al paciente al
-  `init_point` (el checkout de MP). Psiquito nunca ve datos de tarjeta.
-- **Una sola cuenta de MP para todo el sitio**: el `MP_ACCESS_TOKEN` es de
-  una única cuenta. Todo lo que pagan los pacientes de **todos** los
-  profesionales entra a esa cuenta, y las devoluciones salen de ahí. No hay
-  split ni marketplace: liquidarle a cada profesional lo suyo queda por
-  fuera del sistema.
+  crea una *preferencia* y se manda al paciente al `init_point` (el checkout
+  de MP). Psiquito nunca ve datos de tarjeta.
+- **Comisión de Psiquito** (`MP_COMISION_PORCENTAJE`): 0% por defecto, de 0
+  a 50 (hasta 2 decimales). Se calcula sobre el monto del pago (redondeo a
+  centavos) y se manda como `marketplace_fee` **solo si es mayor que 0**. MP
+  primero descuenta su propia comisión al profesional y después transfiere
+  la de Psiquito a la cuenta dueña de la aplicación. Queda **guardada en
+  cada pago** (`Pago.comision`) al crearlo: cambiar la variable después no
+  afecta a las reservas ya creadas.
 - **Solo las reservas online de pacientes** (desde la agenda pública) se
   cobran. Los turnos que carga el profesional nunca piden pago.
 - Qué se cobra lo decide cada profesional en **Cobro online**
   (`/pagos/configuracion/`): sin pago, seña fija, seña en porcentaje o pago
-  total (ver [2.2](#22-cobro-por-profesional)).
-- Si MP no está configurado (`MP_HABILITADO` apagado), un profesional que
-  cobra igual recibe reservas, **sin pago** (queda un warning en el log
-  `pagos` con el id del profesional).
+  total (ver [2.5](#25-cobro-por-profesional)). Para elegir algo distinto de
+  "Sin pago" tiene que tener la cuenta de MP vinculada y utilizable.
+- **Sin cuenta utilizable no hay cobro**: si los cobros están deshabilitados
+  en el sitio (`MP_HABILITADO` apagado) o el profesional no tiene una cuenta
+  vinculada utilizable (nunca la vinculó, la desvinculó, o hay que volver a
+  vincularla), sus reservas siguen **sin pago** (queda un warning en el log
+  `pagos` con el id del profesional: "... la reserva sigue sin pago.").
 
 ### Flujo
 
@@ -58,10 +74,10 @@ Paciente en la agenda pública
 Turno "por_verificar" (retiene el horario 30 min) ──► mail con link de verificación
    │ el paciente abre el link y confirma (POST)
    ▼
-¿El profesional cobra? ── no ──► Turno "pendiente" (flujo de siempre, sin pago)
+¿El profesional cobra y tiene cuenta de MP utilizable? ── no ──► Turno "pendiente" (sin pago)
    │ sí
    ▼
-Turno "pendiente_pago" + Pago "pendiente"
+Turno "pendiente_pago" + Pago "pendiente" (con la comisión fijada)
    retenido_hasta = ahora + minutos de retención (15 a 60, default 20)
    (si la cuenta se creó recién: mail "Creá tu contraseña", sin datos del turno)
    │
@@ -71,16 +87,18 @@ Pantalla de pago /pagos/pagar/<uuid>/[<token>/]
    hay que tildar "Leí y acepto la política de cancelación"
    │ POST "Pagar $X con Mercado Pago"
    ▼
-Se crea la preferencia (una sola vez por pago; se reutiliza en los reintentos)
+Se crea la preferencia CON EL TOKEN DEL PROFESIONAL
+   (una sola vez por pago y cuenta; se reutiliza en los reintentos)
    │ redirect al init_point (solo si es https y de un dominio de MP)
    ▼
-Checkout de Mercado Pago ──► el paciente paga
+Checkout de Mercado Pago ──► el paciente paga (la plata va a la cuenta del profesional)
    │                                  │
    │ back_urls (solo informativas)    │ webhook POST /pagos/webhook/ (firmado)
    ▼                                  ▼
-/pagos/retorno/exito|fallo|pendiente/   se valida la firma, se CONSULTA el pago a MP
-  muestra un mensaje; no escribe nada   y se aplica:
-  ni consulta a MP                       aprobado ─► Pago "aprobado"
+/pagos/retorno/exito|fallo|pendiente/   se valida la firma, se elige la cuenta del
+  muestra un mensaje; no escribe nada   vendedor (pistas), se CONSULTA el pago a MP con
+  ni consulta a MP                      su token y se aplica:
+                                         aprobado ─► Pago "aprobado"
                                                      Turno "confirmado"
                                                      mails al profesional y al paciente
                                          rechazado ─► Pago "rechazado" (puede reintentar)
@@ -96,18 +114,26 @@ Detalles de la preferencia (`pagos/services.py`, `datos_preferencia`):
 
 | Campo | Valor |
 |---|---|
+| Cuenta | Se crea con el access token de la cuenta vinculada del profesional del turno. La cuenta usada queda en `Pago.mp_collector_id`. |
 | Ítem | Uno solo, título genérico "Seña de turno" o "Pago de turno". Nunca nombres ni nada clínico. |
 | `external_reference` | El `uuid` del turno (nunca el id correlativo). |
 | `back_urls` | `SITE_URL + /pagos/retorno/exito/`, `/fallo/`, `/pendiente/`. |
 | `auto_return` | `"approved"`, **solo si `SITE_URL` es https** (MP rechaza `auto_return` con back_urls http). |
-| `notification_url` | `SITE_URL + /pagos/webhook/?source_news=webhooks`, **solo si `SITE_URL` es https**. Con http se loguea un warning y la preferencia va sin `notification_url` ni `auto_return`. |
+| `notification_url` | `SITE_URL + /pagos/webhook/?source_news=webhooks&vendedor=<user id de MP del profesional>`, **solo si `SITE_URL` es https**. Con http se loguea un warning y la preferencia va sin `notification_url` ni `auto_return`. El `vendedor` es solo una pista para el webhook (ver [5](#5-seguridad-y-privacidad)). |
+| `marketplace_fee` | La comisión guardada en el pago, solo si es mayor que 0. |
 | Vencimiento | `expires: true`, desde la creación del pago (menos 1 minuto de margen) hasta `retenido_hasta`: el link de MP vence junto con la retención. |
 | `binary_mode` | `true`: MP aprueba o rechaza al instante, sin dejar el pago pendiente de revisión. |
 | Medios excluidos | `ticket` (Rapipago, Pago Fácil) y `atm` (cajeros): se acreditan días después. |
 | Cuotas | Máximo 1 (sin financiación). |
 | `statement_descriptor` | `MP_STATEMENT_DESCRIPTOR`. |
 | Payer / metadata | Sin payer. Metadata solo con `pago_id` (id interno). |
-| Idempotencia | Clave `pref-<id del pago>`; el cuerpo es determinístico para el mismo pago. |
+| Idempotencia | Clave `pref-<id del pago>-<user id de MP del profesional>` (hasta 64 caracteres); el cuerpo es determinístico para el mismo pago y la misma cuenta. Otra cuenta nunca reutiliza la clave. |
+
+Antes de guardar la preferencia se vuelve a leer, con lock, la cuenta del
+profesional: si mientras se creaba la desvinculó o la cambió por otra, la
+preferencia no se guarda y el paciente ve "El profesional no puede recibir
+pagos online en este momento...". Una preferencia creada con otra cuenta
+nunca se reutiliza.
 
 ### Estados del turno
 
@@ -173,7 +199,9 @@ Un pago queda **a devolver** cuando MP cobró pero el turno no se puede dar:
   "pendiente" y el paciente puede pagar bien dentro de la retención); el
   cobro raro se registra como pago adicional creado directamente "a
   devolver" con el monto y la moneda de MP. Nunca se aprueba un pago por
-  otro monto.
+  otro monto. Si ese cobro es de **otra cuenta de MP** que la que creó la
+  preferencia del pago principal, no se registra: se ignora con un error en
+  el log (solo ids).
 
 Las devoluciones **nunca son automáticas**: el profesional las hace desde el
 panel ([4.2](#42-panel-de-pagos-del-profesional)). Devolver tampoco cancela
@@ -188,6 +216,7 @@ el turno: son acciones separadas.
 | Verificación con pago, paciente existente | — | Ninguno: ve la pantalla con el botón "Pagar ahora". |
 | Pago aprobado y turno confirmado | Profesional | "Turno pagado y confirmado: ..." con el monto. |
 | Pago aprobado y turno confirmado | Paciente | "Tu turno con ... quedó confirmado" (con el link para crear contraseña si la cuenta todavía no tiene). |
+| La cuenta de MP pasa a "requiere volver a vincular" | Profesional | "Tu cuenta de Mercado Pago necesita volver a vincularse", con el link a Cobro online. **Una sola vez** por cada vez que se marca (no se repite aunque la cuenta siga marcada). |
 
 No se mandan mails por rechazo, vencimiento ni "a devolver". Un error al
 programar los mails se loguea y no rompe el webhook.
@@ -200,53 +229,251 @@ sesión usa el link firmado `/pagos/pagar/<uuid>/<token>/`.
 
 ## 2. Configuración
 
-### 2.1 Variables de entorno
+### 2.1 Base de datos (PostgreSQL)
+
+**PostgreSQL es obligatorio**: sin `DB_NAME` y `DB_USER` el sitio no arranca
+("Faltan DB_NAME y/o DB_USER: la base de datos es PostgreSQL"). No hay
+vuelta a SQLite. El motivo son los locks: los pagos, las reservas y la
+renovación de tokens dependen de `select_for_update`, que en SQLite no
+bloquea nada (por ejemplo, dos renovaciones simultáneas del token de un
+profesional lo dejarían con un refresh token inválido y tendría que volver a
+vincular la cuenta).
+
+Variables (en `.env`):
+
+| Variable | Default | Notas |
+|---|---|---|
+| `DB_NAME` | — | Obligatoria. |
+| `DB_USER` | — | Obligatoria. Necesita `CREATEDB` para que `manage.py test` cree la base de tests (`test_<DB_NAME>`). |
+| `DB_PASSWORD` | vacía | |
+| `DB_HOST` | `127.0.0.1` | |
+| `DB_PORT` | `5432` | |
+| `DB_CONN_MAX_AGE` | `60` | Segundos que se reutiliza una conexión; `0` = una por request. Entero, 0 o más. |
+
+Crear el rol y la base (con `psql` como superusuario `postgres`):
+
+```sql
+CREATE ROLE psiquito LOGIN CREATEDB PASSWORD '<contraseña>';
+CREATE DATABASE psiquito OWNER psiquito;
+```
+
+Después `venv\Scripts\python.exe manage.py migrate`.
+
+**Backup antes de migrar** (siempre, y sobre todo en producción):
+
+```powershell
+pg_dump -h 127.0.0.1 -U psiquito -F c -f psiquito-AAAAMMDD.dump psiquito
+# restaurar: pg_restore -h 127.0.0.1 -U psiquito -d psiquito --clean psiquito-AAAAMMDD.dump
+```
+
+El backup tiene los tokens de MP **cifrados** (ver
+[2.3](#23-variables-de-entorno), `MP_TOKENS_CLAVE`): sin la clave no sirven,
+pero igual guardalo como un dato sensible.
+
+### 2.2 Aplicación de Psiquito en Mercado Pago
+
+La configura **una vez** el dueño de Psiquito, con la cuenta de MP que va a
+recibir la comisión.
+
+> Los nombres de menús del panel de MP **pueden cambiar**: verificalos en
+> <https://www.mercadopago.com.ar/developers> antes de configurar.
+
+1. <https://www.mercadopago.com.ar/developers> → **Tus integraciones** →
+   **Crear aplicación** (pagos online / Checkout Pro, modelo
+   **marketplace**).
+2. En **Credenciales** copiá el **Client ID** (`MP_CLIENT_ID`) y el
+   **Client Secret** (`MP_CLIENT_SECRET`). El access token de la aplicación
+   **no se usa**: cada cobro usa el token del profesional.
+3. **Redirect URI** (en la configuración de OAuth / "URLs de redireccionamiento"
+   de la aplicación): registrá **exactamente**
+   `SITE_URL + /pagos/mercadopago/callback/`, por ejemplo
+   `https://psiquito.com.ar/pagos/mercadopago/callback/`. Tiene que coincidir
+   carácter por carácter (esquema, host, barra final) con la que arma el
+   código, que siempre sale de `SITE_URL` (nunca del host de la request).
+   **Con el túnel del sandbox la URL cambia en cada sesión**: actualizala en
+   MP cada vez que cambie `SITE_URL`, si no la vinculación falla en MP.
+4. Habilitá el permiso **offline_access** (o "refresh token" / acceso sin
+   conexión): sin él MP no devuelve refresh token, la vinculación se rechaza
+   ("Mercado Pago no otorgó el permiso para mantener la cuenta vinculada...")
+   y el token no se podría renovar.
+5. **Webhooks** de la aplicación → **Configurar notificaciones**:
+   - URL: `SITE_URL + /pagos/webhook/` (p. ej. `https://psiquito.com.ar/pagos/webhook/`).
+   - Eventos: **Pagos** (`payment`) y **Vinculación de aplicaciones**
+     (`mp-connect`, avisa cuando un profesional revoca el permiso). Los
+     demás tipos se responden 200 y se ignoran.
+   - Guardá y copiá la **clave secreta** que genera MP a `MP_WEBHOOK_SECRET`.
+     Es una sola para toda la aplicación (sirve para las notificaciones de
+     todos los profesionales). Modo de prueba y productivo tienen claves
+     distintas.
+
+### 2.3 Variables de entorno
 
 Van en `.env` (ver `.env.example`). Todas se validan al arrancar
 (`psiquito/settings.py` + `pagos/config.py`); un valor inválido corta el
-arranque con `ImproperlyConfigured`, y ningún mensaje muestra el token ni el
-secreto.
+arranque con `ImproperlyConfigured`, y ningún mensaje muestra un secreto ni
+una clave: solo el nombre de la variable.
 
 | Variable | Ejemplo | ¿Obligatoria? | Qué valida el arranque |
 |---|---|---|---|
-| `MP_ENTORNO` | `prueba` | No (default `prueba`) | Tiene que ser `prueba` o `produccion`. |
-| `MP_ACCESS_TOKEN` | `TEST-123...` / `APP_USR-123...` | Obligatoria con `produccion`. En `prueba`, vacía = cobros deshabilitados. | En `prueba`: tiene que empezar con `TEST-`; `APP_USR-` solo con `MP_PERMITIR_APP_USR_EN_PRUEBA=true`. En `produccion`: no puede empezar con `TEST-`. |
-| `MP_WEBHOOK_SECRET` | (clave secreta de webhooks del panel de MP) | Obligatoria con `produccion`. En `prueba`, vacía = cobros deshabilitados. | En `produccion`, sin token o sin secreto no arranca. |
-| `MP_PERMITIR_APP_USR_EN_PRUEBA` | `false` | No (default `false`) | `true`/`false` (también `1/0`, `yes/no`, `on/off`). Solo para las credenciales `APP_USR-` de un **usuario de prueba**: con un token real podrías cobrar de verdad desde un entorno de prueba. |
+| `MP_ENTORNO` | `prueba` | No (default `prueba`) | `prueba` o `produccion`. Con `prueba` el canje del código pide credenciales de prueba (`test_token=true`) y solo se aceptan cuentas con `live_mode` falso; con `produccion`, solo cuentas reales (`live_mode` verdadero). |
+| `MP_CLIENT_ID` | (Client ID de la aplicación) | Obligatoria con `produccion` | — |
+| `MP_CLIENT_SECRET` | (Client Secret de la aplicación) | Obligatoria con `produccion` | — |
+| `MP_WEBHOOK_SECRET` | (clave secreta de webhooks) | Obligatoria con `produccion` | — |
+| `MP_TOKENS_CLAVE` | `nueva,vieja` | Obligatoria con `produccion` | Una o más claves Fernet separadas por coma; cada una tiene que ser válida (el error dice la posición, nunca el valor). |
+| `MP_COMISION_PORCENTAJE` | `0` / `7.5` | No (default `0`) | Número entre 0 y 50, hasta 2 decimales. |
 | `MP_STATEMENT_DESCRIPTOR` | `PSIQUITO` | No (default `PSIQUITO`) | No vacío, hasta 22 caracteres. Es lo que ve el paciente en el resumen de la tarjeta. |
 | `MP_WEBHOOK_TOLERANCIA_SEGUNDOS` | `300` | No (default `300`) | Entero, 1 o más. Antigüedad máxima (hacia atrás o adelante) del `ts` de la firma. |
 | `PAGO_RETENCION_MINUTOS_DEFAULT` | `20` | No (default `20`) | Entero entre 15 y 60. Default de los minutos de retención para las configuraciones de cobro **nuevas** (las ya guardadas conservan su valor). |
-| `SITE_URL` | `https://psiquito.com.ar` | Obligatoria con `DEBUG=false` (con `DEBUG=true` el default es `http://127.0.0.1:8000`) | Sin barra final. Tiene que empezar con `https://` si `DEBUG=false` o si `MP_ENTORNO=produccion`. Es la base de las `back_urls`, la `notification_url` y los links de los mails. |
+| `SITE_URL` | `https://psiquito.com.ar` | Obligatoria con `DEBUG=false` (con `DEBUG=true` el default es `http://127.0.0.1:8000`) | Sin barra final. Tiene que empezar con `https://` si `DEBUG=false` o si `MP_ENTORNO=produccion`. Es la base de la redirect URI, las `back_urls`, la `notification_url` y los links de los mails. |
 | `ALLOWED_HOSTS` | `127.0.0.1,localhost,.trycloudflare.com` | Sí en producción | Lista separada por comas. Tiene que incluir el host de `SITE_URL` (en sandbox, el del túnel). |
 | `DEBUG` | `true` | No (default `false`) | `true`/`false`. |
-| `CSRF_TRUSTED_ORIGINS` | `https://www.psiquito.com.ar` | No | Orígenes extra, separados por coma y **con esquema** (sin esquema no arranca). El origen de `SITE_URL` ya se agrega solo si es https. |
+| `CSRF_TRUSTED_ORIGINS` | `https://www.psiquito.com.ar` | No | Orígenes extra, separados por coma y **con esquema** (sin esquema o con `*` no arranca). El origen de `SITE_URL` ya se agrega solo si es https. |
 
-`MP_HABILITADO` no es una variable: se calcula como "hay token **y** hay
-secreto". Con los cobros deshabilitados:
+Más las `DB_*` de [2.1](#21-base-de-datos-postgresql).
+
+`MP_HABILITADO` no es una variable: se calcula como "están las cuatro"
+(`MP_CLIENT_ID`, `MP_CLIENT_SECRET`, `MP_WEBHOOK_SECRET` y
+`MP_TOKENS_CLAVE`). Con `MP_ENTORNO=prueba` y alguna a medias, el sitio
+arranca igual con los cobros apagados y avisa con un warning que nombra las
+que faltan. Con los cobros deshabilitados:
 
 - las reservas de profesionales que cobran siguen **sin pago**;
+- no se puede vincular una cuenta ("La vinculación con Mercado Pago todavía
+  no está disponible en este sitio.");
 - `/pagos/webhook/` responde 503;
 - no se puede devolver por MP desde el panel;
-- `reconciliar_pagos` termina con error;
+- `reconciliar_pagos` y `renovar_tokens_mp` terminan con error;
 - la pantalla de Cobro online y el panel de pagos lo avisan.
+
+**`MP_TOKENS_CLAVE`** cifra (Fernet) el access token y el refresh token de
+cada profesional en la base:
+
+- Generala con
+  `venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+- **Rotarla**: poné la nueva adelante, separada por coma
+  (`MP_TOKENS_CLAVE=nueva,vieja`). La primera cifra y todas descifran; los
+  tokens se vuelven a cifrar con la nueva cuando se renuevan o se vuelve a
+  vincular la cuenta. Sacá la vieja recién cuando todas las cuentas se
+  hayan renovado o vuelto a vincular después de la rotación (como mucho
+  ~150 días, porque `renovar_tokens_mp` renueva a los 30 días del
+  vencimiento).
+- **Si se pierde, todos los profesionales tienen que volver a vincular su
+  cuenta**: los tokens guardados quedan ilegibles ("No se pudo usar la
+  cuenta de Mercado Pago vinculada. Avisale al soporte de Psiquito.").
+  Guardala en un gestor de secretos, aparte del backup de la base.
 
 `CSRF_TRUSTED_ORIGINS` incluye automáticamente el origen de `SITE_URL`
 cuando es https: así funcionan los formularios navegando por el túnel del
-sandbox o detrás de un proxy (ver [3.4](#34-túnel-https)).
+sandbox o detrás de un proxy (ver [3.2](#32-túnel-https)).
 
 Logging: el logger `pagos` escribe a consola (nivel INFO; en los tests solo
 WARNING) y no propaga. Todos los handlers (los de `pagos`, el raíz y los de
 `django`, incluidos los mails a admins) pasan por el filtro
-`pagos.logging_filters.OcultarSecretosMP`, que reemplaza por `[oculto]` el
-token y el secreto configurados y cualquier cosa con forma de credencial de
-MP (`TEST-...` / `APP_USR-...` largos). No hay archivo de log: si lo querés,
-redirigí la salida (ver [4.1](#41-tareas-programadas)).
+`pagos.logging_filters.OcultarSecretosMP`, que reemplaza por `[oculto]`
+`MP_WEBHOOK_SECRET`, `MP_CLIENT_SECRET`, las claves de `MP_TOKENS_CLAVE` y
+cualquier cosa con forma de credencial de MP (`TEST-...` / `APP_USR-...` /
+`TG-...` largos: los tokens de cada profesional). No hay archivo de log: si
+lo querés, redirigí la salida (ver [4.1](#41-tareas-programadas)).
 
-### 2.2 Cobro por profesional
+### 2.4 Cuenta de Mercado Pago de cada profesional
+
+Desde **Cobro online** (`/pagos/configuracion/`), recuadro "Tu cuenta de
+Mercado Pago":
+
+**Vincular**
+
+1. "Vincular Mercado Pago" lleva a MP (OAuth con PKCE S256 y un `state` de un
+   solo uso, válido 10 minutos y atado al usuario logueado).
+2. El profesional inicia sesión en MP con **su** cuenta y acepta los
+   permisos.
+3. MP vuelve a `/pagos/mercadopago/callback/`; Psiquito canjea el código,
+   verifica que `live_mode` coincida con `MP_ENTORNO`, que haya refresh token
+   y que esa cuenta de MP no esté vinculada a **otro** profesional, y guarda
+   los tokens cifrados. Mensaje: "Listo: vinculaste tu cuenta de Mercado
+   Pago. Ya podés elegir qué cobrar al reservar."
+
+Después ve el estado ("Vinculada" / "Requiere volver a vincular"), la cuenta
+enmascarada (`•••1234`, los últimos 4 dígitos del user id de MP) y la fecha
+de vinculación. Recién ahí puede elegir un modo de cobro distinto de "Sin
+pago".
+
+Mensajes de error de la vinculación (en la misma pantalla):
+
+| Mensaje | Causa |
+|---|---|
+| "No pudimos validar la respuesta de Mercado Pago (el pedido venció o ya se usó)..." | Pasaron más de 10 minutos, se recargó el callback, se usó otra pestaña u otro usuario. |
+| "Cancelaste la vinculación..." | El profesional canceló en MP. |
+| "Mercado Pago no aceptó la vinculación..." | MP rechazó el canje (código inválido, redirect URI distinta de la registrada, credenciales de la aplicación equivocadas). |
+| "Mercado Pago no otorgó el permiso para mantener la cuenta vinculada..." | La aplicación no tiene `offline_access` (no vino refresh token). |
+| "Este sitio está en modo de prueba: vinculá una cuenta de prueba..." / "Esa es una cuenta de prueba de Mercado Pago: para cobrar tenés que vincular tu cuenta real." | `live_mode` no coincide con `MP_ENTORNO`. |
+| "No pudimos verificar el tipo de cuenta de Mercado Pago..." | La respuesta del token no trajo `live_mode`: la vinculación se rechaza. |
+| "Esa cuenta de Mercado Pago ya está vinculada a otro profesional de Psiquito..." | Una cuenta de MP sirve para un solo profesional. |
+| "Tu sesión se había cerrado antes de terminar la vinculación..." | Volvió de MP sin sesión iniciada. |
+
+**Renovación y "volver a vincular"**
+
+El access token dura 180 días. `renovar_tokens_mp` (diario, ver
+[4.1](#41-tareas-programadas)) lo renueva cuando le quedan menos de 30; si
+hace falta, también se renueva al usarlo. MP **rota** el refresh token en
+cada renovación. La cuenta queda **"Requiere volver a vincular"** (y el
+profesional recibe **un** mail) cuando:
+
+- MP responde `invalid_grant` al renovar (refresh vencido, revocado o ya
+  usado);
+- llega un aviso de desvinculación (`mp-connect`) y MP **confirma** que el
+  token ya no vale (`GET /users/me` con 401/403);
+- MP rechaza el token (401/403) al consultar un pago del webhook y MP lo
+  **confirma** de la misma forma.
+
+Nunca se marca por lo que dice el cuerpo de una notificación. Mientras está
+marcada, sus reservas siguen sin pago, el webhook responde 500 a sus
+notificaciones (MP reintenta) y no se puede devolver por MP. El botón
+"Volver a vincular" repite el flujo de vincular; con la misma cuenta de MP
+siempre se puede. `reconciliar_pagos` rescata después los pagos que no se
+pudieron aplicar.
+
+**Desvincular**
+
+"Desvincular mi cuenta de Mercado Pago" (con confirmación) borra la cuenta
+y sus tokens cifrados y pasa el cobro a "Sin pago" (conserva montos y
+política). Está **bloqueado** ("No podés desvincular la cuenta todavía: ...")
+mientras pueda moverse plata por esa cuenta:
+
+- reservas "pendiente de pago" con la retención vigente;
+- pagos "pendiente" con preferencia creada, o "en proceso";
+- pagos "A devolver" (devolverlos necesita la cuenta).
+
+Las mismas reglas bloquean **cambiar a otra cuenta de MP** al volver a
+vincular ("No podés cambiar a otra cuenta de Mercado Pago todavía: ...").
+
+MP no tiene una API para revocar el token desde la aplicación: el
+profesional puede (y conviene que lo haga) **revocar el permiso de
+Psiquito desde su cuenta de Mercado Pago** (Seguridad / aplicaciones
+conectadas). Si lo revoca sin desvincular en Psiquito, llega el aviso
+`mp-connect` y la cuenta queda "Requiere volver a vincular".
+
+**Pagos viejos y cambio de cuenta**
+
+Cada pago recuerda la cuenta que lo cobró (`mp_collector_id`). Si el
+profesional desvincula o cambia de cuenta:
+
+- las devoluciones por MP de esos pagos se hacen **solo con la cuenta que
+  cobró**; si ya no está vinculada (o hay que volver a vincularla), el panel
+  lo explica ("La cuenta de Mercado Pago que cobró este pago ya no está
+  vinculada...") y queda **devolver por fuera de MP**: transferencia, o
+  desde el sitio de MP con esa cuenta, y "Marcar como devuelto" si el pago
+  está "A devolver";
+- `reconciliar_pagos` saltea los pagos cobrados con otra cuenta (y los
+  cuenta como error en el resumen);
+- una notificación de esa cuenta vieja se ignora (ya no hay token para
+  consultarla).
+
+### 2.5 Cobro por profesional
 
 Cada profesional lo configura en **Cobro online** (pestaña del panel,
-`/pagos/configuracion/`). Un profesional sin configuración guardada no cobra
-("Sin pago").
+`/pagos/configuracion/`), debajo de su cuenta de MP. Un profesional sin
+configuración guardada no cobra ("Sin pago"). Sin cuenta vinculada
+utilizable solo puede guardar "Sin pago".
 
 | Campo | Notas |
 |---|---|
@@ -256,13 +483,14 @@ Cada profesional lo configura en **Cobro online** (pestaña del panel,
 | Minutos para pagar antes de liberar el horario | Entre 15 y 60. Default: `PAGO_RETENCION_MINUTOS_DEFAULT`. |
 | Política de cancelación y devoluciones | La ve el paciente antes de pagar y tiene que aceptarla. Vacía: se muestra un texto genérico. |
 
-Moneda: solo pesos argentinos (`ARS`). El monto y la moneda quedan fijos en
-el `Pago` al verificar el email: cambiar la configuración después no afecta
-a las reservas ya creadas. Si el resultado es 0 o menos (p. ej. "Pago total"
-o porcentaje con un turno de precio 0), esa reserva no se cobra.
+Moneda: solo pesos argentinos (`ARS`). El monto, la moneda y la comisión
+quedan fijos en el `Pago` al verificar el email: cambiar la configuración
+después no afecta a las reservas ya creadas. Si el resultado es 0 o menos
+(p. ej. "Pago total" o porcentaje con un turno de precio 0), esa reserva no
+se cobra.
 
 El staff con el permiso `pagos.ver_pagos` ve todos los pagos en el admin de
-Django, en solo lectura.
+Django, en solo lectura (las cuentas de MP también, sin tokens).
 
 ---
 
@@ -276,10 +504,13 @@ Django, en solo lectura.
 
 ### 3.1 Aplicación y usuarios de prueba
 
-Hacen falta **dos usuarios de prueba**:
+Hacen falta:
 
-- **Vendedor de prueba**: dueño de las credenciales con las que Psiquito crea
-  las preferencias (hace de "la cuenta del sitio").
+- **La aplicación de Psiquito** ([2.2](#22-aplicación-de-psiquito-en-mercado-pago)),
+  creada con tu cuenta real (es la que recibe la comisión).
+- **Vendedor de prueba**: hace de **profesional**; es la cuenta que se
+  vincula a la aplicación desde Cobro online. Lo que paguen "sus pacientes"
+  entra ahí.
 - **Comprador de prueba**: con el que se paga en el checkout.
 
 Por qué: en Checkout Pro no podés pagarte a vos mismo, y si una de las partes
@@ -290,54 +521,32 @@ flujo abriendo el `init_point` logueado como comprador de prueba.
 
 Pasos:
 
-1. Con tu cuenta real, entrá a <https://www.mercadopago.com.ar/developers> →
-   **Tus integraciones** → **Crear aplicación** (Checkout Pro / pagos
-   online).
-2. En la aplicación, sección **Cuentas de prueba**: creá una cuenta
+1. En la aplicación, sección **Cuentas de prueba**: creá una cuenta
    **Vendedor** y una **Comprador** (país Argentina; al comprador cargale
-   saldo ficticio). Anotá usuario y contraseña de cada una.
-3. En una ventana de incógnito, iniciá sesión como el **vendedor de prueba**
-   en el panel de desarrolladores, creá ahí una aplicación y copiá sus
-   **credenciales de producción** (el Access Token empieza con `APP_USR-`:
-   son de prueba porque el usuario es de prueba). Si MP pide un código de
-   verificación al loguear un usuario de prueba, la doc de MP indica usar
-   los últimos 6 dígitos del User ID de la cuenta de prueba (verificalo).
-4. En `.env`:
+   saldo ficticio). Anotá usuario y contraseña de cada una. Si MP pide un
+   código de verificación al loguear un usuario de prueba, la doc de MP
+   indica usar los últimos 6 dígitos del User ID de la cuenta de prueba
+   (verificalo).
+2. En `.env`:
 
    ```
    MP_ENTORNO=prueba
-   MP_ACCESS_TOKEN=APP_USR-...        # del vendedor de prueba
-   MP_PERMITIR_APP_USR_EN_PRUEBA=true # necesario por el prefijo APP_USR-
-   MP_WEBHOOK_SECRET=...              # ver 3.5
+   MP_CLIENT_ID=...          # de la aplicación de Psiquito
+   MP_CLIENT_SECRET=...
+   MP_WEBHOOK_SECRET=...     # ver 3.5
+   MP_TOKENS_CLAVE=...       # generada (ver 2.3)
+   MP_COMISION_PORCENTAJE=0  # o p. ej. 5 para probar marketplace_fee
    ```
 
-   Si tu aplicación muestra **credenciales de prueba** con prefijo `TEST-`,
-   también sirven (no hace falta `MP_PERMITIR_APP_USR_EN_PRUEBA`), pero el
-   pago se sigue haciendo logueado como comprador de prueba.
+   Con `MP_ENTORNO=prueba` el canje del código manda `test_token=true` y
+   la vinculación exige `live_mode: false` en la respuesta (una cuenta real
+   se rechaza con "Este sitio está en modo de prueba...").
 
-5. **Nunca** pongas en un `.env` de prueba un `APP_USR-` de tu cuenta real
-   con `MP_PERMITIR_APP_USR_EN_PRUEBA=true`: cobrarías de verdad.
+### 3.2 Túnel https
 
-### 3.2 Datos de prueba en Psiquito
-
-1. Un profesional con agenda pública activa y precio de turno mayor que 0.
-2. Como ese profesional, en **Cobro online** elegí "Seña de monto fijo" (por
-   ejemplo $1000) o "Pago total" y guardá. Si arriba aparece el aviso "Los
-   cobros con Mercado Pago están deshabilitados", falta token o secreto.
-3. Un email de paciente al que puedas leer el mail. Con `EMAIL_BACKEND` de
-   consola los mails salen en la terminal del `runserver`.
-
-### 3.3 Por qué hace falta https
-
-`SITE_URL` en `http://` funciona para navegar, pero la preferencia sale
-**sin `notification_url` ni `auto_return`** (MP solo notifica a https y
-rechaza `auto_return` con back_urls http). Sin webhook el turno no se
-confirma solo: queda "pendiente_pago" hasta que corras `reconciliar_pagos`.
-Para probar el flujo completo, usá un túnel https.
-
-### 3.4 Túnel https
-
-Con el `runserver` en `127.0.0.1:8000`, en otra terminal de Windows:
+MP solo notifica a https, y la redirect URI y el webhook se registran con
+la URL pública. Con el `runserver` en `127.0.0.1:8000`, en otra terminal de
+Windows:
 
 **cloudflared** (no pide cuenta; la URL cambia cada vez que lo levantás):
 
@@ -366,33 +575,59 @@ ALLOWED_HOSTS=127.0.0.1,localhost,.trycloudflare.com
 ```
 
 - `ALLOWED_HOSTS` tiene que incluir el host del túnel (si no, Django responde
-  400 "DisallowedHost", también al webhook) **y** `127.0.0.1`/`localhost`:
-  con la lista no vacía, Django deja de aceptar esos hosts por defecto.
+  400 "DisallowedHost", también al webhook y al callback) **y**
+  `127.0.0.1`/`localhost`: con la lista no vacía, Django deja de aceptar esos
+  hosts por defecto.
 - **Navegá por la URL del túnel** (la misma de `SITE_URL`): los links de los
-  mails y la vuelta desde MP llevan a ese host, y la sesión es por host. Los
-  formularios funcionan porque el origen https de `SITE_URL` se agrega solo a
-  `CSRF_TRUSTED_ORIGINS`. Si cambiás la URL del túnel, actualizá `SITE_URL`
-  y reiniciá el `runserver`.
+  mails, el callback de la vinculación y la vuelta desde MP llevan a ese
+  host, y la sesión es por host (si iniciás sesión en `127.0.0.1` y volvés de
+  MP al túnel, el callback no te encuentra logueado). Los formularios
+  funcionan porque el origen https de `SITE_URL` se agrega solo a
+  `CSRF_TRUSTED_ORIGINS`.
+- **Cada vez que cambia la URL del túnel** (cloudflared rápido cambia en cada
+  arranque): actualizá `SITE_URL`, `ALLOWED_HOSTS` (si no usás el comodín),
+  la **redirect URI** y la **URL de webhooks** en la aplicación de MP, y
+  reiniciá el `runserver`.
 - ngrok gratuito puede mostrar una página de aviso a los navegadores antes de
   la tuya; no afecta las notificaciones de MP.
-- Con un túnel rápido de cloudflared la URL cambia en cada arranque:
-  actualizá `SITE_URL`, `ALLOWED_HOSTS` (si no usás el comodín) y la URL de
-  webhooks en MP.
+
+### 3.3 Datos de prueba en Psiquito
+
+1. Un profesional con agenda pública activa y precio de turno mayor que 0.
+2. Como ese profesional, navegando por el túnel, en **Cobro online** →
+   "Vincular Mercado Pago". En MP iniciá sesión como el **vendedor de
+   prueba** (en una ventana de incógnito, para no mezclar con tu cuenta real)
+   y aceptá. Tiene que volver con "Listo: vinculaste tu cuenta...".
+3. En la misma pantalla elegí "Seña de monto fijo" (por ejemplo $1000) o
+   "Pago total" y guardá. Si arriba aparece "Los cobros con Mercado Pago
+   están deshabilitados", falta alguna de las cuatro variables.
+4. Un email de paciente al que puedas leer el mail. Con `EMAIL_BACKEND` de
+   consola los mails salen en la terminal del `runserver`.
+
+### 3.4 Por qué hace falta https
+
+`SITE_URL` en `http://` funciona para navegar, pero la preferencia sale
+**sin `notification_url` ni `auto_return`** (MP solo notifica a https y
+rechaza `auto_return` con back_urls http), y la redirect URI tiene que ser
+la registrada en MP. Sin webhook el turno no se confirma solo: queda
+"pendiente_pago" hasta que corras `reconciliar_pagos`. Para probar el flujo
+completo, usá el túnel.
 
 ### 3.5 Webhooks en Mercado Pago
 
-En la aplicación **del vendedor de prueba** (la del token):
+En la aplicación de Psiquito ([2.2](#22-aplicación-de-psiquito-en-mercado-pago),
+paso 5), en modo de prueba:
 
 1. **Webhooks** → **Configurar notificaciones**.
-2. URL (modo de prueba): `https://<tu-túnel>/pagos/webhook/`.
-3. Evento: **Pagos** (`payment`). Los demás tipos se responden 200 y se
-   ignoran.
-4. Guardá y copiá la **clave secreta** que genera MP a `MP_WEBHOOK_SECRET`.
-   Reiniciá el `runserver`.
+2. URL: `https://<tu-túnel>/pagos/webhook/`.
+3. Eventos: **Pagos** y **Vinculación de aplicaciones** (`mp-connect`).
+4. Guardá y copiá la **clave secreta** a `MP_WEBHOOK_SECRET`. Reiniciá el
+   `runserver`.
 
 Con `SITE_URL` https, cada preferencia además lleva su propia
-`notification_url` (`.../pagos/webhook/?source_news=webhooks`). Configurar
-la URL en el panel igual hace falta para obtener la clave secreta.
+`notification_url` (`.../pagos/webhook/?source_news=webhooks&vendedor=<id>`).
+Cuál de las dos URLs usa MP para los pagos de los vendedores está
+[pendiente de confirmar](#38-pendiente-de-confirmar-en-la-primera-prueba-real).
 
 Prueba rápida de la firma (PowerShell, con `curl.exe`):
 
@@ -402,8 +637,9 @@ curl.exe -i -X POST "https://<tu-túnel>/pagos/webhook/?data.id=1&type=payment" 
 ```
 
 Y desde el panel de MP, **Simular notificación** de tipo Pagos: con el
-secreto correcto responde 200 (el pago simulado no existe en MP y se ignora:
-en la consola aparece "Mercado Pago no conoce el pago ...").
+secreto correcto responde 200 (el pago simulado no es de ninguna cuenta
+vinculada y se ignora: en la consola aparece "... de un vendedor sin cuenta
+vinculada" o "Mercado Pago no conoce el pago ...").
 
 ### 3.6 Tarjetas de prueba y resultados
 
@@ -439,10 +675,15 @@ pagos pendientes: `CONT` probablemente termine **rechazado**. El estado
 Para cada uno, mirá la consola del `runserver` (logger `pagos`), el
 **panel de Pagos** del profesional y "Mis turnos" del paciente.
 
+- [ ] **Vincular** el vendedor de prueba (ver [3.3](#33-datos-de-prueba-en-psiquito)):
+      "Vinculada", cuenta `•••1234`. Con una cuenta real, en `prueba`, tiene
+      que rechazarse.
 - [ ] **Aprobado** (`APRO`): vuelve a `/pagos/retorno/exito/` (automático,
       por `auto_return`); el webhook deja el pago "Aprobado", el turno
       **Confirmado** y salen los dos mails. El historial dice "Aprobado en
-      Mercado Pago.".
+      Mercado Pago.". La plata aparece en la cuenta del **vendedor de
+      prueba** (y, con comisión, la `marketplace_fee` en la cuenta de la
+      aplicación).
 - [ ] **Rechazado y reintento** (`OTHE`, después `APRO`): el pago queda
       "Rechazado"; desde la pantalla de pago (dentro de la retención) se
       vuelve a pagar con la **misma** preferencia y queda aprobado.
@@ -483,6 +724,15 @@ Para cada uno, mirá la consola del `runserver` (logger `pagos`), el
 - [ ] **Devuelto por fuera de MP**: sobre un pago "A devolver", "Marcar como
       devuelto" con un detalle (p. ej. "Transferencia del 10/12") → "Devuelto"
       sin llamar a MP; el detalle queda en el historial.
+- [ ] **Desvincular bloqueado**: con una reserva esperando el pago, la
+      pantalla dice "No podés desvincular la cuenta todavía: ...". Sin nada
+      en curso, desvincular deja el cobro en "Sin pago".
+- [ ] **Revocar desde MP**: con el vendedor de prueba, revocá el permiso de
+      la aplicación desde su cuenta de MP. Llega `mp-connect`, la cuenta
+      queda "Requiere volver a vincular" y sale el mail. "Volver a vincular"
+      la deja otra vez "Vinculada".
+- [ ] **`renovar_tokens_mp --dry-run`**: lista las cuentas que vencen en
+      menos de 30 días (con una recién vinculada, ninguna).
 - [ ] **`reconciliar_pagos --dry-run`**: lista `[dry-run] Turno N: pago X de
       MP en estado '...'` sin cambiar nada; sin `--dry-run` aplica y resume
       los resultados.
@@ -490,18 +740,52 @@ Para cada uno, mirá la consola del `runserver` (logger `pagos`), el
       da 401 y en la consola "Notificación de Mercado Pago rechazada:
       sin_firma.".
 
+### 3.8 Pendiente de confirmar en la primera prueba real
+
+El código está escrito según la documentación de MP, pero estas cosas **no
+se pudieron verificar** sin una prueba real con la aplicación marketplace.
+Anotá qué pasa en la primera prueba y, si difiere, ajustá el código y este
+documento:
+
+- [ ] **A dónde llegan las notificaciones de pagos de los vendedores**: a la
+      URL configurada en el panel de la aplicación, a la `notification_url`
+      de la preferencia (con `&vendedor=`), o a las dos. Y **si llegan
+      firmadas** con la clave de la aplicación (`MP_WEBHOOK_SECRET`): si una
+      llega sin firma o con otra, el webhook la rechaza con 401 y el pago
+      solo se aplica con `reconciliar_pagos`.
+- [ ] **Formato real de `mp-connect`**: el código espera `action` con
+      "deauthoriz..." (p. ej. `application.deauthorized`), el `user_id` del
+      vendedor en el cuerpo y `data.id` en la query (para la firma). Si
+      viene distinto, la desvinculación desde MP no se detecta (igual se
+      detecta al renovar, por `invalid_grant`, o al consultar un pago).
+- [ ] **`live_mode` en la respuesta del token**: si MP no lo manda, **toda
+      vinculación se rechaza** ("No pudimos verificar el tipo de cuenta...").
+- [ ] **`binary_mode`** hace difícil probar "pendiente" (`CONT`): el estado
+      "en proceso" probablemente no se vea en sandbox.
+- [ ] **`collector_id` en la respuesta de `obtener_pago`** (y de la
+      búsqueda): sin él, **todo pago se ignora** ("... de otra cuenta que la
+      consultada") porque no se puede comprobar que sea del profesional.
+
 ---
 
 ## 4. Operación
 
 ### 4.1 Tareas programadas
 
-`reconciliar_pagos` es el rescate de notificaciones perdidas: para los pagos
-con preferencia de las últimas 48 horas (`--horas N` para cambiarlo) que no
-están resueltos (pendiente, en proceso, rechazado, vencido o cancelado),
-busca en MP los pagos del turno (`external_reference`) y los aplica con la
-**misma lógica que el webhook** (eventos con origen "sistema" y el sufijo
-"(reconciliación)").
+| Comando | Cuándo | Qué hace |
+|---|---|---|
+| `renovar_tokens_mp` | Una vez por día (p. ej. 4:00) | Renueva los tokens de las cuentas que vencen en menos de 30 días. Las que reciben `invalid_grant` quedan "Requiere volver a vincular" (con mail). Imprime contadores e ids de cuenta, nunca tokens. `--dry-run` solo lista. |
+| `reconciliar_pagos` | Cada 10 minutos, **antes** de `limpiar_retenciones` | Rescate de notificaciones perdidas (abajo). |
+| `limpiar_retenciones` | Cada 10 minutos, después de `reconciliar_pagos` | Libera las reservas vencidas y borra los datos de las retenciones (privacidad). |
+
+`reconciliar_pagos`: para los pagos con preferencia de las últimas 48 horas
+(`--horas N` para cambiarlo) que no están resueltos (pendiente, en proceso,
+rechazado, vencido o cancelado), busca en MP los pagos del turno
+(`external_reference`) **con el token de la cuenta del profesional** y los
+aplica con la **misma lógica que el webhook** (eventos con origen "sistema"
+y el sufijo "(reconciliación)"). Rescata también lo que el webhook respondió
+500 porque la cuenta necesitaba volver a vincularse, una vez que se vuelve a
+vincular.
 
 ```
 python manage.py reconciliar_pagos              # aplica
@@ -509,17 +793,18 @@ python manage.py reconciliar_pagos --dry-run    # consulta MP, no escribe nada
 python manage.py reconciliar_pagos --horas 24
 ```
 
+Cuentan como **error** en el resumen ("Revisados N turno(s), M error(es)"),
+con el detalle en stderr: profesional sin cuenta vinculada, cuenta que no se
+puede usar, error de MP al buscar, y cada pago cobrado con **otra** cuenta
+que la vinculada ahora (se saltea: queda sin conciliar).
+
 **Correlo antes que `limpiar_retenciones`**: el barrido no libera turnos con
 un pago "en proceso" o "aprobado", pero si se perdió la notificación el pago
 local sigue "pendiente" y la reserva se libera al vencer. Corriendo primero
 la reconciliación, un pago que MP ya aprobó confirma el turno antes del
 barrido. Si igual se liberó, el pago tardío queda "a devolver": nunca se
-pierde.
-
-Recomendado: cada 10 minutos, los dos en secuencia. `reconciliar_pagos`
-termina con error si MP está deshabilitado; por eso `limpiar_retenciones` va
-igual después (borra los datos de las retenciones vencidas, que es una
-cuestión de privacidad).
+pierde. `reconciliar_pagos` termina con error si MP está deshabilitado; por
+eso `limpiar_retenciones` va igual después.
 
 **Windows (Programador de tareas)**. Un `.bat` fuera del repo, por ejemplo
 `C:\psiquito-tareas\tareas_pagos.bat` (ajustá las rutas):
@@ -531,20 +816,30 @@ venv\Scripts\python.exe manage.py reconciliar_pagos >> C:\psiquito-tareas\tareas
 venv\Scripts\python.exe manage.py limpiar_retenciones >> C:\psiquito-tareas\tareas.log 2>&1
 ```
 
+Y otro para la renovación diaria, `C:\psiquito-tareas\renovar_tokens.bat`:
+
 ```bat
-schtasks /Create /SC MINUTE /MO 10 /TN "Psiquito pagos y retenciones" /TR "C:\psiquito-tareas\tareas_pagos.bat"
+@echo off
+cd /d C:\ruta\psiquito-1.0
+venv\Scripts\python.exe manage.py renovar_tokens_mp >> C:\psiquito-tareas\tareas.log 2>&1
 ```
 
-Si preferís dos tareas separadas, dejá la reconciliación cada 10 minutos y
-la limpieza en otro horario (p. ej. cada hora empezando a las `00:15`, con
-`/SC HOURLY /ST 00:15`), así a los :10 corre la reconciliación y a los :15 la
-limpieza. El `.env` se lee desde la carpeta del proyecto, sin importar el
-directorio de trabajo.
+```bat
+schtasks /Create /SC MINUTE /MO 10 /TN "Psiquito pagos y retenciones" /TR "C:\psiquito-tareas\tareas_pagos.bat"
+schtasks /Create /SC DAILY /ST 04:00 /TN "Psiquito renovar tokens MP" /TR "C:\psiquito-tareas\renovar_tokens.bat"
+```
+
+Si preferís tareas separadas para reconciliar y limpiar, dejá la
+reconciliación cada 10 minutos y la limpieza en otro horario (p. ej. cada
+hora empezando a las `00:15`, con `/SC HOURLY /ST 00:15`), así a los :10
+corre la reconciliación y a los :15 la limpieza. El `.env` se lee desde la
+carpeta del proyecto, sin importar el directorio de trabajo.
 
 **Linux/macOS (cron)**:
 
 ```cron
 */10 * * * * cd /ruta/psiquito-1.0 && venv/bin/python manage.py reconciliar_pagos >> logs/tareas.log 2>&1; venv/bin/python manage.py limpiar_retenciones >> logs/tareas.log 2>&1
+0 4 * * * cd /ruta/psiquito-1.0 && venv/bin/python manage.py renovar_tokens_mp >> logs/tareas.log 2>&1
 ```
 
 ### 4.2 Panel de pagos del profesional
@@ -577,14 +872,17 @@ Cómo se reflejan los estados de MP:
 - `refunded` o reembolsos parciales hechos desde el sitio de MP → "Devuelto"
   / "Devuelto en parte"; se ven igual que los hechos desde el panel.
 
-Las disputas y contracargos se gestionan en Mercado Pago; Psiquito solo los
-registra y avisa.
+Las disputas y contracargos se gestionan en la cuenta de Mercado Pago del
+profesional; Psiquito solo los registra y avisa.
 
 Devoluciones desde el panel:
 
 - Se puede devolver un pago "Aprobado", "A devolver" o "Devuelto en parte"
   que tenga un pago de MP asociado, hasta el saldo (monto menos lo ya
   devuelto). Monto vacío = todo el saldo.
+- Se hacen con la **cuenta de MP que cobró** ese pago. Si ya no está
+  vinculada o hay que volver a vincularla, el panel lo explica y queda
+  devolver por fuera de MP ([2.4](#24-cuenta-de-mercado-pago-de-cada-profesional)).
 - Si MP no responde no se devuelve nada ("Probá de nuevo en unos minutos").
   Si MP la deja en proceso, el panel se actualiza con su notificación.
 - Un doble envío del formulario no devuelve dos veces (clave de idempotencia
@@ -595,37 +893,57 @@ Devoluciones desde el panel:
 
 ## 5. Seguridad y privacidad
 
-- **Credenciales solo en el entorno**: `MP_ACCESS_TOKEN` y
-  `MP_WEBHOOK_SECRET` vienen del `.env` (que no se versiona). Los mensajes de
-  error de configuración nunca los muestran, y el filtro de logging los tapa
-  en todos los handlers. Los errores de MP se loguean solo con el código
-  HTTP y un texto corto, sin headers ni body. El único módulo que toca el SDK
-  es `pagos/mp.py` (timeout de 10 s, 1 reintento).
+- **Credenciales solo en el entorno**: `MP_CLIENT_SECRET`,
+  `MP_WEBHOOK_SECRET` y `MP_TOKENS_CLAVE` vienen del `.env` (que no se
+  versiona). Los mensajes de error de configuración nunca los muestran, y el
+  filtro de logging los tapa en todos los handlers. El único módulo que toca
+  el SDK es `pagos/mp.py` (timeout de 10 s; 1 reintento en las consultas,
+  ninguno en el canje y la renovación, porque el código y el refresh token
+  son de un solo uso).
+- **Tokens de los profesionales cifrados**: access y refresh token se
+  guardan cifrados con Fernet (`MP_TOKENS_CLAVE`), nunca en texto plano, y
+  **nunca van a los logs**, a los mensajes de error, a las pantallas ni al
+  admin (en pantalla solo la cuenta enmascarada). Los errores de MP se
+  loguean solo con el código HTTP y un texto corto (con el token de la
+  llamada tapado), sin headers ni body. El `code`, el `state` y el
+  `code_verifier` de la vinculación tampoco se loguean.
+- **Vinculación**: PKCE S256; `state` aleatorio de un solo uso, guardado en
+  la sesión con el usuario y vencimiento de 10 minutos, comparado en tiempo
+  constante; la redirect URI sale siempre de `SITE_URL`. Un `?error=`
+  falsificado no cancela una vinculación en curso de otra pestaña.
 - **Firma del webhook** (`pagos/firma.py`): HMAC-SHA256 con
-  `MP_WEBHOOK_SECRET` del manifest `id:<data.id>;request-id:<x-request-id>;ts:<ts>;`
-  (`data.id` de la query string, en minúsculas; las partes ausentes se
-  omiten), comparado en tiempo constante contra el `v1` del header
-  `x-signature`. El `ts` (en segundos o milisegundos) tiene que estar a no
-  más de `MP_WEBHOOK_TOLERANCIA_SEGUNDOS` de la hora del servidor, en
-  cualquier dirección: evita reenvíos de notificaciones capturadas. Sin
-  firma válida → 401 y no se lee nada más.
-- **Nunca se confía en el body**: del cuerpo solo se toma el tipo. El estado
-  del pago **siempre se consulta a MP** (`GET` del pago por `data.id`) antes
-  de tomar locks; se descarta si MP devuelve otro id. Se exige que monto y
-  moneda coincidan con el `Pago`. El turno se encuentra por el `uuid`
-  (`external_reference`), no por el id correlativo. Las notificaciones
-  repetidas o viejas (`date_last_updated` anterior) no cambian nada.
+  `MP_WEBHOOK_SECRET` (uno solo, de la aplicación) del manifest
+  `id:<data.id>;request-id:<x-request-id>;ts:<ts>;` (`data.id` de la query
+  string, en minúsculas; las partes ausentes se omiten), comparado en tiempo
+  constante contra el `v1` del header `x-signature`. El `ts` (en segundos o
+  milisegundos) tiene que estar a no más de `MP_WEBHOOK_TOLERANCIA_SEGUNDOS`
+  de la hora del servidor, en cualquier dirección: evita reenvíos de
+  notificaciones capturadas. Sin firma válida → 401 y no se lee nada más.
+- **El cuerpo de una notificación no es confiable**: del cuerpo solo se
+  toman el tipo y, como **pista**, el `user_id` del vendedor (junto con el
+  `vendedor` de la query, que ponemos nosotros en la `notification_url`).
+  Las pistas solo eligen con qué cuenta vinculada consultar; el estado del
+  pago **siempre se consulta a MP** con el token de esa cuenta antes de
+  tomar locks, y se aplica solo si MP devuelve el mismo id, el
+  `collector_id` es esa cuenta y el turno (`external_reference`, el `uuid`)
+  es de ese profesional. Si la consulta da 404/400 (no es de esa cuenta) o
+  401/403 (token rechazado), se prueba con la siguiente pista; un 401/403
+  solo marca la cuenta si MP lo confirma aparte. Se exige que monto y moneda
+  coincidan con el `Pago`. Las notificaciones repetidas o viejas
+  (`date_last_updated` anterior) no cambian nada. Un `mp-connect` tampoco
+  marca nada por sí solo: se verifica el token con MP.
 - **Las back_urls no deciden nada**: `/pagos/retorno/...` solo muestra un
   mensaje que no afirma nada del pago; ignora a propósito los parámetros que
   agrega MP (se pueden falsificar). Lo que vale es el webhook.
 - **Redirect seguro**: solo se redirige al `init_point` si es https y de
   `mercadopago.com.ar`, `mercadopago.com` o `mercadolibre.com` (o
   subdominios).
-- **Qué se guarda**: ids de MP (preferencia, pago), el `init_point`, estado,
-  `status_detail`, montos, moneda, fechas y el historial de eventos (sin
-  datos personales ni de tarjeta). **No** se guarda el payload de MP, ni el
-  email, nombre o datos de tarjeta de quien paga. A MP no se le manda payer
-  ni nada clínico: título genérico y `metadata` con el id interno del pago.
+- **Qué se guarda**: ids de MP (preferencia, pago, cuenta que cobró), el
+  `init_point`, estado, `status_detail`, montos, comisión, moneda, fechas y
+  el historial de eventos (sin datos personales ni de tarjeta). **No** se
+  guarda el payload de MP, ni el email, nombre o datos de tarjeta de quien
+  paga. A MP no se le manda payer ni nada clínico: título genérico y
+  `metadata` con el id interno del pago.
 - **Link de pago con token**: `/pagos/pagar/<uuid>/<token>/` lleva un token
   firmado (Django `signing`, con `SECRET_KEY`) del id y el uuid del turno,
   válido **3 días**. Viaja en la URL, así que queda en el historial del
@@ -635,44 +953,83 @@ Devoluciones desde el panel:
   (default de Django y explícita con `DEBUG=false`): la URL con el token no
   se manda como Referer a MP ni a otros sitios. Cambiar `SECRET_KEY`
   invalida todos los links.
-- **Concurrencia**: todo lo que toca turnos con pagos toma locks en el mismo
-  orden (psicólogo → turno → pagos) y nunca llama a MP con locks tomados.
-  `mp_payment_id` es único: un pago de MP no se procesa dos veces.
+- **Concurrencia** (por eso PostgreSQL): todo lo que toca turnos con pagos
+  toma locks en el mismo orden (psicólogo → turno → pagos, y psicólogo →
+  cuenta de MP) y nunca llama a MP con locks tomados, salvo la renovación
+  del token, que llama **dentro** del lock de la fila de esa cuenta a
+  propósito (el refresh rota: dos renovaciones a la vez dejarían la cuenta
+  inutilizable). `mp_payment_id` es único: un pago de MP no se procesa dos
+  veces.
 
 ---
 
-## 6. Pasaje a producción
+## 6. Riesgos conocidos
 
-- [ ] Credenciales de **producción** de la cuenta real del sitio
-      (`APP_USR-...`) en `MP_ACCESS_TOKEN`. `MP_PERMITIR_APP_USR_EN_PRUEBA`
-      sin definir o en `false`.
-- [ ] `MP_ENTORNO=produccion` (el arranque exige token y secreto, rechaza
-      `TEST-` y exige `SITE_URL` https).
+- **Respuesta perdida de una renovación**: si MP renueva el token pero la
+  respuesta no llega (timeout, corte de red), MP ya rotó el refresh token y
+  el que tenemos guardado deja de valer. La próxima renovación recibe
+  `invalid_grant` y la cuenta queda "Requiere volver a vincular" (con el
+  mail al profesional): desde ese momento sus reservas van sin pago hasta
+  que toque "Volver a vincular". No se reintenta a ciegas justamente para no
+  empeorar esto (un reintento mandaría el refresh viejo). Si el timeout fue
+  antes de que MP procesara el pedido, el refresh sigue valiendo y la
+  próxima corrida renueva normalmente.
+- **Pérdida de `MP_TOKENS_CLAVE`**: todos los profesionales tienen que
+  volver a vincular ([2.3](#23-variables-de-entorno)).
+- **Notificaciones**: dependen de lo que quede confirmado en
+  [3.8](#38-pendiente-de-confirmar-en-la-primera-prueba-real). Mientras
+  tanto, `reconciliar_pagos` cada 10 minutos es la red de seguridad.
+- **Un solo secreto de webhook** para todos los profesionales: si se filtra,
+  alguien podría mandar notificaciones firmadas, pero igual no puede
+  inventar pagos (todo se consulta a MP con el token de la cuenta y se
+  verifica el `collector_id`); lo peor es hacer que consultemos a MP de más.
+  Regeneralo en MP y actualizá `MP_WEBHOOK_SECRET`.
+- **Cambio de cuenta con pagos aprobados**: desvincular no se bloquea por
+  pagos "Aprobados" (solo por los en curso y "A devolver"); si después hay
+  que devolver uno de esos, es por fuera de MP o desde el sitio de MP con la
+  cuenta vieja, y el panel no se entera solo.
+
+---
+
+## 7. Pasaje a producción
+
+- [ ] PostgreSQL de producción, con backup (`pg_dump`) programado y uno
+      **antes de cada `migrate`** ([2.1](#21-base-de-datos-postgresql)).
+- [ ] Aplicación de producción en MP ([2.2](#22-aplicación-de-psiquito-en-mercado-pago)):
+      redirect URI `https://<dominio>/pagos/mercadopago/callback/`,
+      `offline_access`, webhooks en modo productivo con
+      `https://<dominio>/pagos/webhook/` (Pagos y Vinculación de
+      aplicaciones) y su clave secreta en `MP_WEBHOOK_SECRET` (es distinta
+      de la de prueba).
+- [ ] `MP_ENTORNO=produccion` con `MP_CLIENT_ID`, `MP_CLIENT_SECRET`,
+      `MP_WEBHOOK_SECRET` y `MP_TOKENS_CLAVE` (el arranque las exige todas y
+      exige `SITE_URL` https). `MP_TOKENS_CLAVE` **nueva** (no la de prueba)
+      y guardada en un gestor de secretos.
+- [ ] `MP_COMISION_PORCENTAJE` con la comisión acordada (0 si no se cobra).
 - [ ] `DEBUG=false`, `SITE_URL=https://<dominio>` y el dominio en
       `ALLOWED_HOSTS`. Detrás de un proxy que termina TLS,
       `SECURE_PROXY_SSL_HEADER_HTTP_X_FORWARDED_PROTO=true` solo si el proxy
       siempre sobrescribe `X-Forwarded-Proto`.
-- [ ] En la aplicación de producción de MP: **Webhooks** en modo productivo
-      con `https://<dominio>/pagos/webhook/`, evento **Pagos**, y su clave
-      secreta en `MP_WEBHOOK_SECRET` (es distinta de la de prueba).
 - [ ] `MP_STATEMENT_DESCRIPTOR` con el texto que querés en el resumen (hasta
       22 caracteres).
-- [ ] Programar `reconciliar_pagos` + `limpiar_retenciones` cada 10 minutos
-      ([4.1](#41-tareas-programadas)) y revisar que el log se escriba.
+- [ ] Programar `reconciliar_pagos` + `limpiar_retenciones` cada 10 minutos y
+      `renovar_tokens_mp` una vez por día ([4.1](#41-tareas-programadas)), y
+      revisar que el log se escriba.
 - [ ] `python manage.py check --deploy` sin advertencias nuevas.
 - [ ] Probar el webhook sin firma (`curl.exe` de [3.5](#35-webhooks-en-mercado-pago)):
       tiene que dar 401.
-- [ ] Un **pago real chico** (configurá una seña baja en un profesional de
-      prueba), verificar que el turno quede Confirmado y lleguen los mails, y
-      **devolverlo** desde el panel. Después volvé la configuración a la
-      normal.
-- [ ] Avisarle a los profesionales que configuren su **Cobro online** y su
-      política de cancelación, y acordar cómo se les liquida lo cobrado
-      (entra todo a la cuenta del sitio).
+- [ ] Completar lo de [3.8](#38-pendiente-de-confirmar-en-la-primera-prueba-real).
+- [ ] Un **pago real chico**: un profesional de prueba vincula una cuenta
+      real, configura una seña baja; verificar que el turno quede Confirmado,
+      lleguen los mails, la plata entre a **su** cuenta (y la comisión a la
+      de la aplicación) y **devolverlo** desde el panel. Después volvé la
+      configuración a la normal.
+- [ ] Avisarles a los profesionales que vinculen su cuenta de MP en **Cobro
+      online**, configuren qué cobrar y su política de cancelación.
 
 ---
 
-## 7. Problemas frecuentes
+## 8. Problemas frecuentes
 
 Solo los que produce este código. Los mensajes entre comillas son los que
 aparecen en la consola o en pantalla.
@@ -681,44 +1038,75 @@ aparecen en la consola o en pantalla.
 
 | Mensaje | Causa |
 |---|---|
+| `Faltan DB_NAME y/o DB_USER: la base de datos es PostgreSQL (ver .env.example).` | Falta configurar la base ([2.1](#21-base-de-datos-postgresql)). |
+| `DB_CONN_MAX_AGE debe ser un número entero.` / `... debe ser 0 o más.` | Valor inválido. |
 | `MP_ENTORNO debe ser "prueba" o "produccion".` | Valor mal escrito (sin tilde: `produccion`). |
-| `Con MP_ENTORNO="prueba", MP_ACCESS_TOKEN tiene que ser una credencial de prueba (empieza con TEST-)...` | Token `APP_USR-` sin `MP_PERMITIR_APP_USR_EN_PRUEBA=true`, o token mal copiado. |
-| `Con MP_ENTORNO="produccion", MP_ACCESS_TOKEN no puede ser una credencial de prueba (TEST-)...` | Quedó el token de prueba. |
-| `Con MP_ENTORNO="produccion" hay que definir MP_ACCESS_TOKEN y MP_WEBHOOK_SECRET.` | Falta alguno de los dos. |
+| `Con MP_ENTORNO="produccion" hay que definir: MP_CLIENT_ID, ...` | Falta alguna de las cuatro (el mensaje lista cuáles). |
+| `MP_TOKENS_CLAVE: la clave número N no es una clave Fernet válida...` | Clave mal copiada o inventada: generala como dice [2.3](#23-variables-de-entorno). |
+| `MP_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5).` / `... debe estar entre 0 y 50.` / `... puede tener hasta 2 decimales.` | Comisión inválida. |
 | `Con MP_ENTORNO="produccion", SITE_URL tiene que empezar con https://.` / `Con DEBUG desactivado, SITE_URL tiene que empezar con https://.` | `SITE_URL` http. |
 | `MP_STATEMENT_DESCRIPTOR puede tener hasta 22 caracteres.` / `... no puede estar vacío.` | Texto del resumen inválido. |
 | `PAGO_RETENCION_MINUTOS_DEFAULT debe ser 15 o más.` (o `60 o menos`, o `un número entero`) | Fuera de rango. |
 | `MP_WEBHOOK_TOLERANCIA_SEGUNDOS debe ser 1 o más.` | Tolerancia inválida. |
-| `MP_PERMITIR_APP_USR_EN_PRUEBA debe ser true o false.` | Valor booleano inválido. |
+| `Cada origen de CSRF_TRUSTED_ORIGINS tiene que incluir el esquema...` / `CSRF_TRUSTED_ORIGINS no admite comodines (*)...` | Origen extra mal escrito. |
+
+Con `MP_ENTORNO=prueba` y la configuración de MP a medias **no** corta: el
+warning "La vinculación de cuentas de Mercado Pago (marketplace) queda
+apagada: falta definir ..." y los cobros quedan deshabilitados.
 
 **Las reservas no piden pago**
 
-- Falta `MP_ACCESS_TOKEN` o `MP_WEBHOOK_SECRET`: en la consola, "El psicólogo
-  N cobra las reservas online pero Mercado Pago no está habilitado: la
-  reserva sigue sin pago.".
+- Cobros deshabilitados: en la consola, "El psicólogo N cobra las reservas
+  online pero Mercado Pago no está habilitado: la reserva sigue sin pago.".
+- El profesional no tiene cuenta utilizable: "El psicólogo N cobra las
+  reservas online pero no tiene una cuenta de Mercado Pago utilizable: la
+  reserva sigue sin pago." Que la vincule (o la vuelva a vincular) en Cobro
+  online.
 - El profesional está en "Sin pago", o el monto da 0 (precio del turno 0 con
   "Pago total" o porcentaje).
 - Turnos cargados por el profesional: nunca piden pago.
 
+**"El profesional no puede recibir pagos online en este momento..."** (pantalla de pago)
+
+La cuenta del profesional no está, hay que volver a vincularla, o cambió
+mientras se creaba la preferencia. En la consola: "El pago N no se puede
+iniciar: la cuenta de MP del profesional M no se puede usar (<motivo>).".
+La retención vence sola.
+
 **"No pudimos iniciar el pago con Mercado Pago..." / "Mercado Pago no responde, probá en unos minutos."**
 
-- El primero: MP rechazó la preferencia (4xx; típicamente token inválido o
-  de otro entorno). En la consola: "Mercado Pago respondió 401 al crear la
-  preferencia (...)". También aparece si el link devuelto no es de un dominio
-  de MP ("El link de pago del pago N no es de Mercado Pago: no se
-  redirige.").
+- El primero: MP rechazó la preferencia (4xx). En la consola: "Mercado Pago
+  respondió 4xx al crear la preferencia (...)". También aparece si el link
+  devuelto no es de un dominio de MP ("El link de pago del pago N no es de
+  Mercado Pago: no se redirige.").
 - El segundo: timeout, error de red, 429 o 5xx de MP.
 
-**El pago se aprobó pero el turno sigue "pendiente de pago"** (el webhook no llegó)
+**La vinculación falla**
+
+Ver la tabla de mensajes de [2.4](#24-cuenta-de-mercado-pago-de-cada-profesional).
+Lo más común en sandbox: la **redirect URI** registrada en MP no es la del
+túnel actual (MP muestra su propio error antes de volver), o navegaste por
+`127.0.0.1` en vez del túnel (vuelve sin sesión).
+
+**La cuenta quedó "Requiere volver a vincular"**
+
+Mirá la consola: "La cuenta de MP N del profesional M requiere volver a
+vincularse (<motivo>)." — `invalid_grant` (renovación rechazada, ver
+[6](#6-riesgos-conocidos)) o `desautorizada` (MP confirmó que el token ya
+no vale: revocado desde MP). El profesional toca "Volver a vincular".
+
+**El pago se aprobó pero el turno sigue "pendiente de pago"** (el webhook no llegó o no se pudo aplicar)
 
 - `SITE_URL` es http: en la consola, "SITE_URL no es https: la preferencia
   del pago N va sin notification_url ni auto_return.". Usá un túnel
-  ([3.4](#34-túnel-https)) y creá una reserva nueva (la preferencia de un
+  ([3.2](#32-túnel-https)) y creá una reserva nueva (la preferencia de un
   pago ya creado se reutiliza tal cual).
-- El túnel se cayó o cambió de URL (cloudflared rápido cambia en cada
-  arranque) y `SITE_URL` / la URL del panel de MP apuntan a la vieja.
+- El túnel se cayó o cambió de URL y `SITE_URL` / la URL del panel de MP
+  apuntan a la vieja.
 - El host del túnel no está en `ALLOWED_HOSTS`: Django responde 400
   (DisallowedHost) y en la consola aparece "Invalid HTTP_HOST header".
+- La cuenta del profesional necesita volver a vincularse (el webhook
+  respondió 500).
 - En todos los casos: `python manage.py reconciliar_pagos` lo rescata
   (dentro de las 48 horas por defecto).
 - Sin `auto_return` (SITE_URL http) MP no vuelve solo al sitio: el comprador
@@ -729,7 +1117,7 @@ aparecen en la consola o en pantalla.
 | Motivo | Causa probable |
 |---|---|
 | `sin_secret` | No debería verse (sin secreto el webhook responde 503 antes). |
-| `sin_firma` | La request no trae `x-signature`: no la mandó MP (un `curl`, un escaneo) o la notificación no viene firmada. Verificá que la URL esté configurada en **Webhooks** del panel de la misma aplicación del token. |
+| `sin_firma` | La request no trae `x-signature`: no la mandó MP (un `curl`, un escaneo) o la notificación no viene firmada (ver [3.8](#38-pendiente-de-confirmar-en-la-primera-prueba-real)). |
 | `firma_mal_formada` | `x-signature` sin `ts` o `v1` válidos. |
 | `firma_no_coincide` | `MP_WEBHOOK_SECRET` equivocado (de otra aplicación, del modo de prueba vs. productivo, regenerado en MP, o te olvidaste de reiniciar el servidor). |
 | `fuera_de_tolerancia` | El reloj del servidor está desfasado más de `MP_WEBHOOK_TOLERANCIA_SEGUNDOS` (sincronizá la hora de Windows), o es una notificación reenviada vieja. |
@@ -738,10 +1126,10 @@ aparecen en la consola o en pantalla.
 
 | Respuesta | Causa |
 |---|---|
-| 503 | Cobros deshabilitados (falta token o secreto), o MP no respondió al consultar el pago (MP reintenta). |
+| 503 | Cobros deshabilitados, MP no respondió al consultar el pago, o (en `mp-connect`) MP no pudo confirmar si el token sigue valiendo. MP reintenta. |
 | 400 | Cuerpo que no es JSON, o `data.id` ausente o no numérico en un aviso de pago. |
-| 500 | MP rechazó la consulta del pago por otra causa que no sea 400/404 (p. ej. token revocado): "No se pudo consultar el pago N a Mercado Pago.". MP reintenta; revisá el token. |
-| 200 | Procesado, repetido, viejo, de otro tipo, o pago que MP no conoce ("Mercado Pago no conoce el pago N: notificación ignorada."). |
+| 500 | Ninguna cuenta candidata tuvo el pago y alguna no se pudo usar ("... la cuenta de MP del profesional no se puede usar") o MP rechazó su token (401/403), u otro error de MP que no sea 400/404 ("No se pudo consultar el pago N a Mercado Pago."). MP reintenta; `reconciliar_pagos` lo rescata cuando la cuenta se vuelve a vincular. |
+| 200 | Procesado, repetido, viejo, de otro tipo, de un vendedor sin cuenta vinculada ("... de un vendedor sin cuenta vinculada"), pago que MP no conoce ("Mercado Pago no conoce el pago N: notificación ignorada."), o pago de otra cuenta / de otro profesional (error en el log con ids). |
 | 405 | Request que no es POST. |
 
 **403 CSRF ("Origin checking failed") navegando por el túnel**
@@ -749,15 +1137,18 @@ aparecen en la consola o en pantalla.
 El host por el que navegás no coincide con `SITE_URL` (p. ej. la URL del
 túnel cambió y `SITE_URL` quedó vieja, o entrás por otro dominio). Actualizá
 `SITE_URL` y reiniciá, o agregá ese origen (con `https://`) a
-`CSRF_TRUSTED_ORIGINS` ([3.4](#34-túnel-https)).
+`CSRF_TRUSTED_ORIGINS` ([3.2](#32-túnel-https)).
 
 **Devoluciones**
 
 - "Los cobros con Mercado Pago están deshabilitados en este sitio, así que no
-  se puede devolver por Mercado Pago.": falta token o secreto.
+  se puede devolver por Mercado Pago.": falta alguna variable de MP.
+- "La cuenta de Mercado Pago que cobró este pago ya no está vinculada (o
+  necesita volver a vincularse)...": volvé a vincular esa cuenta o devolvé
+  por fuera de MP ([2.4](#24-cuenta-de-mercado-pago-de-cada-profesional)).
 - "Mercado Pago rechazó la devolución y no se devolvió nada...": MP respondió
   4xx o no aprobó el reembolso (p. ej. saldo insuficiente en la cuenta del
-  sitio). Revisalo en MP; si hace falta, devolvé por otro medio y usá
+  profesional). Revisalo en MP; si hace falta, devolvé por otro medio y usá
   "Marcar como devuelto" (solo para pagos "A devolver").
 - "El pago cambió mientras tanto...": otra devolución o una notificación de
   MP llegó entre que abriste la página y enviaste; recargá y revisá.
@@ -767,8 +1158,23 @@ túnel cambió y `SITE_URL` quedó vieja, o entrás por otro dominio). Actualiz�
 **`reconciliar_pagos`**
 
 - `CommandError: Los cobros con Mercado Pago están deshabilitados.`
+- "Turno N: su profesional no tiene una cuenta de Mercado Pago vinculada; no
+  se busca." / "Turno N: la cuenta de Mercado Pago de su profesional no se
+  puede usar (<motivo>); no se busca.": que la vincule; se reintenta en la
+  próxima corrida (dentro de las `--horas`).
+- "Pago N (turno M): se cobró con otra cuenta de Mercado Pago que la
+  vinculada ahora; se saltea.": ver "Pagos viejos y cambio de cuenta" en
+  [2.4](#24-cuenta-de-mercado-pago-de-cada-profesional).
 - "No se pudieron buscar los pagos del turno N.": error de MP para ese turno;
   sigue con el resto y lo reintenta en la próxima corrida.
+
+**`renovar_tokens_mp`**
+
+- `CommandError: La vinculación de cuentas de Mercado Pago no está configurada ...`
+- "Requieren volver a vincular: N (ids)": MP respondió `invalid_grant`; los
+  profesionales ya recibieron el mail.
+- "Con error (se reintenta en la próxima corrida): N (ids)": MP no respondió
+  o el token guardado no se pudo descifrar (revisá `MP_TOKENS_CLAVE`).
 
 **La pantalla de pago da 404**
 
