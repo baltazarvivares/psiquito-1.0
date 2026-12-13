@@ -17,6 +17,6 @@ urlpatterns = [
         views.retorno,
         name="retorno",
     ),
-    # Notificaciones de Mercado Pago (provisoria: la reemplaza P4).
+    # Notificaciones de Mercado Pago (webhook firmado).
     path("webhook/", views.webhook, name="webhook"),
 ]

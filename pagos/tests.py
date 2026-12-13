@@ -414,6 +414,9 @@ class TransicionesPagoTests(_ActoresMixin, TestCase):
         self.assertIn(Pago.ESTADO_APROBADO, permitido[Pago.ESTADO_RECHAZADO])
         self.assertIn(Pago.ESTADO_A_DEVOLVER, permitido[Pago.ESTADO_VENCIDO])
         self.assertIn(Pago.ESTADO_APROBADO, permitido[Pago.ESTADO_CANCELADO])
+        # Un intento cancelado en MP con la retención vigente se puede reintentar.
+        self.assertIn(Pago.ESTADO_EN_PROCESO, permitido[Pago.ESTADO_CANCELADO])
+        self.assertIn(Pago.ESTADO_RECHAZADO, permitido[Pago.ESTADO_CANCELADO])
         self.assertEqual(permitido[Pago.ESTADO_DEVUELTO], frozenset())
         self.assertNotIn(Pago.ESTADO_VENCIDO, permitido[Pago.ESTADO_RECHAZADO])
 
@@ -629,6 +632,17 @@ class ClienteMPTests(SimpleTestCase):
         self.assertEqual(set(datos), set(mp.CAMPOS_PAGO))
         self.assertEqual(datos["status"], "approved")
         self.assertNotIn("alguien@example.com", json.dumps(datos))
+
+    def test_obtener_pago_de_otro_id_es_permanente(self):
+        self.sdk.payment.return_value.get.return_value = _respuesta(200, {
+            "id": 100, "status": "approved", "transaction_amount": 5000, "currency_id": "ARS",
+        })
+        with self.assertLogs("pagos", "ERROR"):
+            with self.assertRaises(mp.ErrorMPPermanente):
+                mp.obtener_pago("99")
+        # El id puede venir como número o como texto: lo que importa es el valor.
+        self.sdk.payment.return_value.get.return_value = _respuesta(200, {"id": 99})
+        self.assertEqual(mp.obtener_pago("99")["id"], 99)
 
     def test_obtener_pago_404_es_permanente(self):
         self.sdk.payment.return_value.get.return_value = _respuesta(404, {"message": "not found"})
@@ -1157,8 +1171,930 @@ class RetornoTests(_PagoPendienteMixin, TestCase):
         self.assertEqual(self.client.get("/pagos/retorno/otro/").status_code, 404)
 
 
-class WebhookProvisorioTests(SimpleTestCase):
-    def test_post_responde_503_sin_csrf_y_get_405(self):
-        cliente = self.client_class(enforce_csrf_checks=True)
-        self.assertEqual(cliente.post("/pagos/webhook/?source_news=webhooks").status_code, 503)
-        self.assertEqual(cliente.get(reverse("pagos:webhook")).status_code, 405)
+# --- P4: webhook firmado, procesamiento del pago y reconciliación ---
+
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
+import time as time_mod  # noqa: E402
+from io import StringIO  # noqa: E402
+
+from django.core import mail  # noqa: E402
+from django.core.management import CommandError, call_command  # noqa: E402
+from mercadopago.webhook import WebhookSignatureValidator  # noqa: E402
+
+from turnos import services as turnos_services  # noqa: E402
+
+from . import conciliacion, firma  # noqa: E402
+from .services import (  # noqa: E402
+    MENSAJE_PAGO_APROBADO,
+    MENSAJE_RESERVA_NO_PENDIENTE,
+    PREFIJO_PAGO_ADICIONAL,
+    motivo_no_pagable,
+    pago_del_turno,
+)
+
+SECRET_WEBHOOK = "secreto-del-webhook-que-se-nota-42"
+URL_WEBHOOK = "/pagos/webhook/"
+
+
+def _header_firmado_sin_normalizar(data_id, request_id, ts):
+    """``x-signature`` over the manifest with ``data_id`` as is (not lowercased)."""
+    manifest = f"id:{data_id};request-id:{request_id};ts:{ts};"
+    v1 = hmac.new(SECRET_WEBHOOK.encode(), manifest.encode(), hashlib.sha256).hexdigest()
+    return f"ts={ts},v1={v1}"
+
+
+class FirmaWebhookTests(SimpleTestCase):
+    """``pagos.firma`` (pure functions, no request)."""
+
+    AHORA = 1_765_000_000  # Unix time fijo (segundos).
+
+    def _header(self, data_id="123", request_id="req-1", ts=None, secret=SECRET_WEBHOOK):
+        ts = self.AHORA if ts is None else ts
+        return f"ts={ts},v1={firma.calcular_firma(secret, data_id, request_id, ts)}"
+
+    def _validar(self, header, data_id="123", request_id="req-1", tolerancia=300):
+        firma.validar_firma(header, request_id, data_id, SECRET_WEBHOOK, tolerancia, ahora=self.AHORA)
+
+    def _motivo(self, *args, **kwargs):
+        with self.assertRaises(firma.FirmaInvalida) as ctx:
+            self._validar(*args, **kwargs)
+        return ctx.exception.motivo
+
+    def test_manifest_segun_la_doc_y_omitiendo_partes_ausentes(self):
+        self.assertEqual(firma.armar_manifest("123", "req-1", "17"), "id:123;request-id:req-1;ts:17;")
+        self.assertEqual(firma.armar_manifest("", "req-1", "17"), "request-id:req-1;ts:17;")
+        self.assertEqual(firma.armar_manifest("123", None, "17"), "id:123;ts:17;")
+        self.assertEqual(firma.armar_manifest("ABC", None, "17"), "id:abc;ts:17;")
+
+    def test_firma_valida_en_segundos_y_en_milisegundos(self):
+        self._validar(self._header())
+        self._validar(self._header(ts=self.AHORA * 1000 + 250))
+        # Orden y espacios del header no importan.
+        v1 = firma.calcular_firma(SECRET_WEBHOOK, "123", "req-1", self.AHORA)
+        self._validar(f" v1={v1} , ts={self.AHORA}")
+
+    def test_coincide_con_el_validador_del_sdk(self):
+        WebhookSignatureValidator.validate(
+            self._header(), "req-1", "123", SECRET_WEBHOOK, tolerance_seconds=300,
+            now=lambda: self.AHORA * 1000,
+        )
+
+    def test_data_id_alfanumerico_se_firma_en_minusculas(self):
+        self._validar(self._header(data_id="abc123"), data_id="ABC123")
+        # Firmado con el id en mayúsculas (no es lo que hace MP): no coincide.
+        self.assertEqual(
+            self._motivo(_header_firmado_sin_normalizar("ABC123", "req-1", self.AHORA),
+                         data_id="ABC123"),
+            firma.MOTIVO_FIRMA_NO_COINCIDE,
+        )
+
+    def test_firma_invalida_ausente_mal_formada_y_vencida(self):
+        self.assertEqual(self._motivo(None), firma.MOTIVO_SIN_FIRMA)
+        self.assertEqual(self._motivo("   "), firma.MOTIVO_SIN_FIRMA)
+        self.assertEqual(self._motivo("cualquier-cosa"), firma.MOTIVO_FIRMA_MAL_FORMADA)
+        self.assertEqual(self._motivo(f"ts={self.AHORA}"), firma.MOTIVO_FIRMA_MAL_FORMADA)
+        self.assertEqual(self._motivo("ts=abc,v1=00"), firma.MOTIVO_FIRMA_MAL_FORMADA)
+        self.assertEqual(self._motivo(f"ts={self.AHORA},v1=ñ"), firma.MOTIVO_FIRMA_MAL_FORMADA)
+        # "²" es isdigit() pero no es un dígito ASCII (int() no lo acepta).
+        self.assertEqual(self._motivo("ts=17²,v1=00"), firma.MOTIVO_FIRMA_MAL_FORMADA)
+        self.assertEqual(
+            self._motivo(self._header(secret="otro-secret")), firma.MOTIVO_FIRMA_NO_COINCIDE
+        )
+        self.assertEqual(
+            self._motivo(self._header(), data_id="124"), firma.MOTIVO_FIRMA_NO_COINCIDE
+        )
+        self.assertEqual(
+            self._motivo(self._header(), request_id="req-2"), firma.MOTIVO_FIRMA_NO_COINCIDE
+        )
+        for ts in (self.AHORA - 301, self.AHORA + 301, (self.AHORA - 301) * 1000):
+            self.assertEqual(
+                self._motivo(self._header(ts=ts)), firma.MOTIVO_FUERA_DE_TOLERANCIA
+            )
+
+    def test_sin_secret_rechaza(self):
+        with self.assertRaises(firma.FirmaInvalida) as ctx:
+            firma.validar_firma(self._header(), "req-1", "123", "", 300, ahora=self.AHORA)
+        self.assertEqual(ctx.exception.motivo, firma.MOTIVO_SIN_SECRET)
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA)
+class BuscarPagosMPTests(SimpleTestCase):
+    def setUp(self):
+        parche = mock.patch("pagos.mp._sdk")
+        self.sdk = parche.start()()
+        self.addCleanup(parche.stop)
+
+    def test_devuelve_solo_los_campos_reducidos(self):
+        buscar = self.sdk.payment.return_value.search
+        buscar.return_value = _respuesta(200, {
+            "paging": {"total": 1},
+            "results": [{"id": 9, "status": "approved", "payer": {"email": "x@example.com"}}],
+        })
+        pagos = mp.buscar_pagos("uuid-1")
+        self.assertEqual(pagos[0]["id"], 9)
+        self.assertNotIn("payer", pagos[0])
+        self.assertEqual(set(pagos[0]), set(mp.CAMPOS_PAGO))
+        self.assertEqual(buscar.call_args.args[0]["external_reference"], "uuid-1")
+
+    def test_errores_transitorios_y_respuesta_rara(self):
+        buscar = self.sdk.payment.return_value.search
+        buscar.return_value = _respuesta(500, {"message": "boom"})
+        with self.assertRaises(mp.ErrorMPTransitorio):
+            mp.buscar_pagos("uuid-1")
+        buscar.return_value = _respuesta(200, {"results": "no-es-lista"})
+        with self.assertRaises(mp.ErrorMPTransitorio):
+            mp.buscar_pagos("uuid-1")
+
+    @override_settings(MP_HABILITADO=False)
+    def test_deshabilitado_no_llama_al_sdk(self):
+        with self.assertRaises(mp.ErrorMPPermanente):
+            mp.buscar_pagos("uuid-1")
+        self.assertFalse(self.sdk.mock_calls)
+
+
+class _NotificacionesMPMixin(_PagoPendienteMixin):
+    """MP payment data for ``self.turno`` / ``self.pago`` (with a preference)."""
+
+    def _preparar(self, minutos=20):
+        self._crear_reserva_pendiente(minutos=minutos)
+        self.pago.mp_preference_id = "pref-1"
+        self.pago.save(update_fields=["mp_preference_id"])
+        self.instante_mp = timezone.now()
+
+    def _datos_mp(self, status="approved", payment_id="123", segundos=0, **extra):
+        fecha = (self.instante_mp + timedelta(seconds=segundos)).isoformat(timespec="milliseconds")
+        datos = {
+            "id": int(payment_id),
+            "status": status,
+            "status_detail": "accredited" if status == "approved" else status,
+            "transaction_amount": 5000.0,
+            "currency_id": "ARS",
+            "external_reference": str(self.turno.uuid),
+            "date_last_updated": fecha,
+            "date_approved": fecha if status == "approved" else None,
+            "transaction_amount_refunded": 0,
+        }
+        datos.update(extra)
+        return datos
+
+    def _mails_paciente(self):
+        return [m for m in mail.outbox if self.paciente.email in m.to]
+
+    def _eventos(self, **filtros):
+        return EventoPago.objects.filter(pago=self.pago, **filtros)
+
+    def _vencer_retencion(self):
+        self.turno.retenido_hasta = timezone.now() - timedelta(minutes=5)
+        self.turno.save(update_fields=["retenido_hasta"])
+
+
+@override_settings(
+    MP_HABILITADO=True,
+    MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+    MP_WEBHOOK_SECRET=SECRET_WEBHOOK,
+    MP_WEBHOOK_TOLERANCIA_SEGUNDOS=300,
+    SITE_URL="https://psiquito.example.com",
+)
+class WebhookTests(_NotificacionesMPMixin, TestCase):
+    def setUp(self):
+        self._preparar()
+        parche = mock.patch("pagos.mp.obtener_pago")
+        self.obtener = parche.start()
+        self.addCleanup(parche.stop)
+        self.cliente = self.client_class(enforce_csrf_checks=True)
+
+    def _notificar(
+        self, payment_id="123", tipo="payment", ts=None, request_id="req-1",
+        firma_data_id=None, secret=SECRET_WEBHOOK, cuerpo=None, x_signature=None,
+        query=None,
+    ):
+        ts = int(time_mod.time()) if ts is None else ts
+        if x_signature is None:
+            id_firmado = payment_id if firma_data_id is None else firma_data_id
+            v1 = firma.calcular_firma(secret, id_firmado, request_id, ts)
+            x_signature = f"ts={ts},v1={v1}"
+        if query is None:
+            query = f"?source_news=webhooks&data.id={payment_id}&type={tipo}"
+        if cuerpo is None:
+            cuerpo = json.dumps({
+                "action": "payment.updated", "api_version": "v1", "type": tipo,
+                "data": {"id": payment_id}, "live_mode": False,
+            })
+        headers = {"HTTP_X_REQUEST_ID": request_id}
+        if x_signature:
+            headers["HTTP_X_SIGNATURE"] = x_signature
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.cliente.post(
+                URL_WEBHOOK + query, cuerpo, content_type="application/json", **headers
+            )
+
+    def _refrescar(self):
+        self.turno.refresh_from_db()
+        self.pago.refresh_from_db()
+
+    # -- firma, método y formato -------------------------------------------
+
+    def test_get_es_405(self):
+        self.assertEqual(self.cliente.get(URL_WEBHOOK).status_code, 405)
+
+    @override_settings(MP_HABILITADO=False)
+    def test_mp_deshabilitado_responde_503(self):
+        self.assertEqual(self._notificar().status_code, 503)
+        self.obtener.assert_not_called()
+
+    def test_firma_invalida_ausente_o_vencida_es_401_sin_procesar(self):
+        with self.assertLogs("pagos", "WARNING") as logs:
+            casos = (
+                self._notificar(secret="otro-secret"),
+                self._notificar(x_signature=""),
+                self._notificar(ts=int(time_mod.time()) - 3600),
+                self._notificar(firma_data_id="999"),
+            )
+        for respuesta in casos:
+            self.assertEqual(respuesta.status_code, 401)
+        self.obtener.assert_not_called()
+        texto = "\n".join(logs.output)
+        self.assertNotIn(SECRET_WEBHOOK, texto)
+        self.assertNotIn("v1=", texto)
+        self.assertIn(firma.MOTIVO_SIN_FIRMA, texto)
+        self.assertIn(firma.MOTIVO_FIRMA_NO_COINCIDE, texto)
+        self.assertIn(firma.MOTIVO_FUERA_DE_TOLERANCIA, texto)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+
+    def test_ts_en_milisegundos_se_acepta(self):
+        self.obtener.return_value = self._datos_mp()
+        self.assertEqual(self._notificar(ts=int(time_mod.time() * 1000)).status_code, 200)
+
+    def test_data_id_con_mayusculas_se_firma_en_minusculas(self):
+        # La firma pasa (no es 401) con el data.id en minúsculas; después no
+        # es un id de pago numérico: 400.
+        respuesta = self._notificar(payment_id="ABC123", firma_data_id="abc123")
+        self.assertEqual(respuesta.status_code, 400)
+        ts = int(time_mod.time())
+        respuesta = self._notificar(
+            payment_id="ABC123",
+            x_signature=_header_firmado_sin_normalizar("ABC123", "req-1", ts),
+        )
+        self.assertEqual(respuesta.status_code, 401)
+        self.obtener.assert_not_called()
+
+    def test_tipo_que_no_es_payment_se_ignora_con_200(self):
+        self.assertEqual(self._notificar(tipo="merchant_order").status_code, 200)
+        self.assertEqual(self._notificar(query="?data.id=123&topic=chargebacks").status_code, 200)
+        # Sin tipo en la query: vale el del cuerpo.
+        cuerpo = json.dumps({"type": "plan", "data": {"id": "123"}})
+        self.assertEqual(self._notificar(query="?data.id=123", cuerpo=cuerpo).status_code, 200)
+        self.obtener.assert_not_called()
+
+    def test_tipo_payment_en_el_cuerpo_se_procesa(self):
+        self.obtener.return_value = self._datos_mp()
+        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}})
+        self.assertEqual(self._notificar(query="?data.id=123", cuerpo=cuerpo).status_code, 200)
+        self.obtener.assert_called_once_with("123")
+
+    def test_cuerpo_invalido_o_sin_data_id_es_400(self):
+        self.assertEqual(self._notificar(cuerpo="{no es json").status_code, 400)
+        self.assertEqual(self._notificar(cuerpo="[1, 2]").status_code, 400)
+        self.assertEqual(self._notificar(cuerpo="").status_code, 400)
+        self.assertEqual(self._notificar(payment_id="", query="?type=payment").status_code, 400)
+        self.obtener.assert_not_called()
+
+    # -- errores de Mercado Pago ------------------------------------------
+
+    def test_error_transitorio_es_503_para_que_mp_reintente(self):
+        self.obtener.side_effect = mp.ErrorMPTransitorio("MP no respondió", status=502)
+        self.assertEqual(self._notificar().status_code, 503)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+
+    def test_pago_inexistente_es_200(self):
+        self.obtener.side_effect = mp.ErrorMPPermanente("no existe", status=404)
+        self.assertEqual(self._notificar().status_code, 200)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+
+    def test_token_rechazado_es_500_para_que_mp_reintente(self):
+        self.obtener.side_effect = mp.ErrorMPPermanente("no autorizado", status=401)
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(self._notificar().status_code, 500)
+
+    def test_pago_de_un_turno_desconocido_es_200(self):
+        self.obtener.return_value = self._datos_mp(external_reference=str(uuid.uuid4()))
+        self.assertEqual(self._notificar().status_code, 200)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertIsNone(self.pago.mp_payment_id)
+
+    # -- aprobado -------------------------------------------------------------
+
+    def test_aprobado_con_retencion_vigente_confirma_y_manda_un_mail(self):
+        self.obtener.return_value = self._datos_mp()
+        self.assertEqual(self._notificar().status_code, 200)
+        self.obtener.assert_called_once_with("123")
+        self._refrescar()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.mp_payment_id, "123")
+        self.assertEqual(self.pago.detalle_estado, "accredited")
+        self.assertIsNotNone(self.pago.aprobado_en)
+        self.assertEqual(
+            self.pago.mp_fecha_ultima_actualizacion.replace(microsecond=0),
+            self.instante_mp.replace(microsecond=0),
+        )
+        self.assertEqual(len(self._mails_paciente()), 1)
+        evento = self._eventos(estado_nuevo=Pago.ESTADO_APROBADO).get()
+        self.assertEqual(evento.origen, EventoPago.ORIGEN_WEBHOOK)
+
+    def test_misma_notificacion_dos_veces_un_solo_mail_y_evento(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        mails = len(mail.outbox)
+        eventos = EventoPago.objects.count()
+        self.assertEqual(self._notificar(request_id="req-2").status_code, 200)
+        self.assertEqual(len(mail.outbox), mails)
+        self.assertEqual(len(self._mails_paciente()), 1)
+        self.assertEqual(EventoPago.objects.count(), eventos)
+        # Y procesando los mismos datos directo (p. ej. el rescate).
+        self.assertEqual(
+            conciliacion.procesar_pago_mp(self._datos_mp()), conciliacion.RESULTADO_SIN_CAMBIOS
+        )
+        self.assertEqual(EventoPago.objects.count(), eventos)
+
+    def test_aprobado_tardio_con_la_reserva_liberada_y_el_horario_tomado_queda_a_devolver(self):
+        self._vencer_retencion()
+        self.assertEqual(turnos_services.liberar_pagos_vencidos(), 1)
+        otro = self._crear_turno(hora=time(10, 0))
+        self.obtener.return_value = self._datos_mp()
+        self.assertEqual(self._notificar().status_code, 200)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertEqual(self.pago.mp_payment_id, "123")
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CANCELADO)
+        otro.refresh_from_db()
+        self.assertEqual(otro.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self._mails_paciente(), [])
+        evento = self._eventos().last()
+        self.assertEqual(
+            (evento.estado_anterior, evento.estado_nuevo),
+            (Pago.ESTADO_VENCIDO, Pago.ESTADO_A_DEVOLVER),
+        )
+
+    def test_aprobado_tardio_sin_liberar_con_superposicion_pasa_por_aprobado_y_a_devolver(self):
+        self._vencer_retencion()
+        self._crear_turno(hora=time(10, 30))
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertEqual(
+            list(self._eventos().values_list("estado_anterior", "estado_nuevo")),
+            [
+                (Pago.ESTADO_PENDIENTE, Pago.ESTADO_APROBADO),
+                (Pago.ESTADO_APROBADO, Pago.ESTADO_A_DEVOLVER),
+            ],
+        )
+        self.assertEqual(self._mails_paciente(), [])
+        # Repetida: nada nuevo.
+        self._notificar(request_id="req-2")
+        self.assertEqual(self._eventos().count(), 2)
+
+    def test_aprobado_tardio_con_el_horario_libre_confirma(self):
+        self._vencer_retencion()
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        self._refrescar()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(len(self._mails_paciente()), 1)
+
+    def _pagos_adicionales(self):
+        return Pago.objects.filter(turno=self.turno).exclude(pk=self.pago.pk)
+
+    def test_monto_distinto_no_toca_el_pago_y_registra_otro_a_devolver(self):
+        self.obtener.return_value = self._datos_mp(transaction_amount=1.0)
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(self._notificar().status_code, 200)
+        self._refrescar()
+        # El pago original no se toca: sigue pendiente y se puede pagar bien.
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertIsNone(self.pago.mp_payment_id)
+        self.assertFalse(self._eventos().exists())
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertIsNone(motivo_no_pagable(self.turno, self.pago))
+        self.assertEqual(pago_del_turno(self.turno), self.pago)
+        # El cobro por otro monto queda como otro pago del turno, a devolver.
+        otro = self._pagos_adicionales().get()
+        self.assertEqual(otro.mp_payment_id, "123")
+        self.assertEqual(otro.estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertEqual(otro.monto, Decimal("1.00"))
+        self.assertEqual(otro.mp_preference_id, "pref-1")
+        evento = otro.eventos.get()
+        self.assertEqual(
+            (evento.estado_anterior, evento.estado_nuevo),
+            (Pago.ESTADO_A_DEVOLVER, Pago.ESTADO_A_DEVOLVER),
+        )
+        self.assertTrue(evento.detalle.startswith(PREFIJO_PAGO_ADICIONAL))
+        self.assertIn(conciliacion.DETALLE_MONTO_DISTINTO, evento.detalle)
+        self.assertEqual(self._mails_paciente(), [])
+        # Repetida: no crea otro pago ni otro evento.
+        self._notificar(request_id="req-2")
+        self.assertEqual(self._pagos_adicionales().count(), 1)
+        self.assertEqual(otro.eventos.count(), 1)
+        # Después paga bien (otro payment id): se aprueba el pago original.
+        self.obtener.return_value = self._datos_mp(payment_id="124", segundos=60)
+        self._notificar(payment_id="124")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.mp_payment_id, "124")
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(len(self._mails_paciente()), 1)
+        otro.refresh_from_db()
+        self.assertEqual(otro.estado, Pago.ESTADO_A_DEVOLVER)
+        # Y la devolución del cobro equivocado se aplica a ese pago.
+        self.obtener.return_value = self._datos_mp(
+            "refunded", transaction_amount=1.0, transaction_amount_refunded=1.0, segundos=120
+        )
+        self._notificar(request_id="req-3")
+        otro.refresh_from_db()
+        self.assertEqual(otro.estado, Pago.ESTADO_DEVUELTO)
+
+    def test_moneda_distinta_registra_otro_pago_a_devolver(self):
+        self.obtener.return_value = self._datos_mp(currency_id="USD")
+        with self.assertLogs("pagos", "ERROR"):
+            self._notificar()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertIsNone(self.pago.mp_payment_id)
+        otro = self._pagos_adicionales().get()
+        self.assertEqual((otro.estado, otro.moneda), (Pago.ESTADO_A_DEVOLVER, "USD"))
+
+    def test_monto_distinto_en_proceso_tambien_queda_a_devolver(self):
+        self.obtener.return_value = self._datos_mp("in_process", transaction_amount=1.0)
+        with self.assertLogs("pagos", "ERROR"):
+            self._notificar()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual(self._pagos_adicionales().get().estado, Pago.ESTADO_A_DEVOLVER)
+
+    def test_monto_distinto_sin_dinero_se_ignora(self):
+        for numero, status in enumerate(("rejected", "cancelled"), start=1):
+            with self.subTest(status=status):
+                self.obtener.return_value = self._datos_mp(
+                    status, payment_id=str(200 + numero), transaction_amount=1.0
+                )
+                with self.assertLogs("pagos", "INFO") as logs:
+                    self.assertEqual(self._notificar(payment_id=str(200 + numero)).status_code, 200)
+                self.assertIn("sin dinero", "\n".join(logs.output))
+                self._refrescar()
+                self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+                self.assertIsNone(self.pago.mp_payment_id)
+                self.assertFalse(self._pagos_adicionales().exists())
+                self.assertFalse(EventoPago.objects.exists())
+
+    # -- otros estados ------------------------------------------------------
+
+    def test_rechazado_y_despues_se_puede_reintentar(self):
+        self.obtener.return_value = self._datos_mp(
+            "rejected", status_detail="cc_rejected_insufficient_amount"
+        )
+        self._notificar()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_RECHAZADO)
+        self.assertEqual(self.pago.detalle_estado, "cc_rejected_insufficient_amount")
+        self.assertIsNone(motivo_no_pagable(self.turno, self.pago))
+        # Reintento aprobado en la misma preferencia (otro payment id).
+        self.obtener.return_value = self._datos_mp("approved", payment_id="124", segundos=60)
+        self._notificar(payment_id="124")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.mp_payment_id, "124")
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        # El rechazo viejo llega tarde: no cambia nada.
+        self.obtener.return_value = self._datos_mp("rejected", payment_id="123")
+        self._notificar(payment_id="123")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.mp_payment_id, "124")
+
+    def test_en_proceso_sostiene_la_retencion(self):
+        self.obtener.return_value = self._datos_mp("in_process", status_detail="pending_contingency")
+        self._notificar()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_EN_PROCESO)
+        # La retención vence, pero el barrido no la libera.
+        mas_tarde = timezone.now() + timedelta(hours=1)
+        self.assertEqual(turnos_services.liberar_pagos_vencidos(ahora=mas_tarde), 0)
+        self.assertTrue(
+            Turno.objects.filter(
+                turnos_services.q_ocupa_horario(mas_tarde), pk=self.turno.pk
+            ).exists()
+        )
+        self._refrescar()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        # Después se aprueba.
+        self.obtener.return_value = self._datos_mp("approved", segundos=60)
+        self._notificar(request_id="req-2")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_dos_pestanas_el_aprobado_gana_al_rechazo_mas_nuevo(self):
+        # Pestaña A rechazada a T+10, pestaña B aprobada a T+8: la de A se
+        # procesa primero. La de B es "más vieja" pero es otro pago de MP, con
+        # dinero: no se descarta.
+        self.obtener.return_value = self._datos_mp("rejected", payment_id="123", segundos=600)
+        self._notificar(payment_id="123")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_RECHAZADO)
+        self.obtener.return_value = self._datos_mp("approved", payment_id="124", segundos=480)
+        self.assertEqual(self._notificar(payment_id="124").status_code, 200)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.mp_payment_id, "124")
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(len(self._mails_paciente()), 1)
+        # El rechazo de A repetido no cambia nada.
+        self.obtener.return_value = self._datos_mp("rejected", payment_id="123", segundos=600)
+        self._notificar(payment_id="123", request_id="req-2")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(Pago.objects.filter(turno=self.turno).count(), 1)
+
+    def test_entre_dos_intentos_sin_dinero_gana_el_mas_nuevo(self):
+        self.obtener.return_value = self._datos_mp("rejected", payment_id="123", segundos=600)
+        self._notificar(payment_id="123")
+        self.assertEqual(
+            conciliacion.procesar_pago_mp(
+                self._datos_mp("cancelled", payment_id="124", segundos=480)
+            ),
+            conciliacion.RESULTADO_VIEJO,
+        )
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_RECHAZADO)
+        self.assertEqual(self.pago.mp_payment_id, "123")
+
+    def test_notificacion_vieja_se_descarta(self):
+        self.obtener.return_value = self._datos_mp("approved", segundos=60)
+        self._notificar()
+        eventos = EventoPago.objects.count()
+        self.obtener.return_value = self._datos_mp("in_process", segundos=0)
+        self.assertEqual(self._notificar(request_id="req-2").status_code, 200)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(EventoPago.objects.count(), eventos)
+        self.assertEqual(
+            conciliacion.procesar_pago_mp(self._datos_mp("in_process", segundos=0)),
+            conciliacion.RESULTADO_VIEJO,
+        )
+
+    def test_transicion_no_permitida_responde_200_y_no_cambia(self):
+        self._vencer_retencion()
+        turnos_services.liberar_pagos_vencidos()
+        self.obtener.return_value = self._datos_mp("in_process")
+        self.assertEqual(self._notificar().status_code, 200)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_VENCIDO)
+
+    def test_cancelado_con_retencion_vigente_se_puede_reintentar(self):
+        self.obtener.return_value = self._datos_mp("cancelled")
+        self._notificar()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_CANCELADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertIsNone(motivo_no_pagable(self.turno, self.pago))
+        with mock.patch(
+            "pagos.services.mp.crear_preferencia", return_value=("pref-2", INIT_POINT)
+        ) as crear:
+            self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        crear.assert_called_once()
+        # La pantalla de pago lo ofrece.
+        self.client.force_login(self.paciente)
+        respuesta = self.client.get(reverse("pagos:pagar", args=[self.turno.uuid]))
+        self.assertContains(respuesta, "Leí y acepto la política de cancelación")
+        # Reintento en proceso y después aprobado (otro payment id).
+        self.obtener.return_value = self._datos_mp("in_process", payment_id="124", segundos=60)
+        self._notificar(payment_id="124")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_EN_PROCESO)
+        self.obtener.return_value = self._datos_mp("approved", payment_id="124", segundos=120)
+        self._notificar(payment_id="124", request_id="req-2")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_cancelado_y_despues_rechazado(self):
+        self.obtener.return_value = self._datos_mp("cancelled")
+        self._notificar()
+        self.obtener.return_value = self._datos_mp("rejected", payment_id="124", segundos=60)
+        self._notificar(payment_id="124")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_RECHAZADO)
+        self.assertIsNone(motivo_no_pagable(self.turno, self.pago))
+
+    def test_cancelado_con_retencion_vigente_o_vencida(self):
+        self.obtener.return_value = self._datos_mp("cancelled")
+        self._notificar()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_CANCELADO)
+
+        otro = self._crear_turno(
+            hora=time(15, 0), estado=Turno.ESTADO_PENDIENTE_PAGO,
+            retenido_hasta=timezone.now() - timedelta(minutes=1),
+        )
+        pago = Pago.objects.create(turno=otro, psicologo=self.psicologo, monto=Decimal("5000.00"))
+        datos = self._datos_mp("cancelled", payment_id="555", external_reference=str(otro.uuid))
+        conciliacion.procesar_pago_mp(datos)
+        pago.refresh_from_db()
+        self.assertEqual(pago.estado, Pago.ESTADO_VENCIDO)
+
+    def test_devoluciones_parcial_y_total(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        # Devolución parcial: MP deja el pago "approved" con monto devuelto.
+        self.obtener.return_value = self._datos_mp(
+            "approved", segundos=60, transaction_amount_refunded=2000.0,
+            status_detail="partially_refunded",
+        )
+        self._notificar(request_id="req-2")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO_PARCIAL)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("2000.00"))
+        self.obtener.return_value = self._datos_mp(
+            "refunded", segundos=120, transaction_amount_refunded=5000.0
+        )
+        self._notificar(request_id="req-3")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
+
+    def test_contracargo_es_devolucion_total(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        self.obtener.return_value = self._datos_mp("charged_back", segundos=60)
+        self._notificar(request_id="req-2")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+        self.assertEqual(self.pago.monto_devuelto, self.pago.monto)
+        evento = self._eventos(estado_nuevo=Pago.ESTADO_DEVUELTO).get()
+        self.assertEqual(evento.detalle, conciliacion.DETALLE_CONTRACARGO)
+        self.assertNotIn("Devuelto", evento.detalle)
+
+    def test_devolucion_normal_no_dice_contracargo(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        self.obtener.return_value = self._datos_mp(
+            "refunded", segundos=60, transaction_amount_refunded=5000.0
+        )
+        self._notificar(request_id="req-2")
+        evento = self._eventos(estado_nuevo=Pago.ESTADO_DEVUELTO).get()
+        self.assertEqual(evento.detalle, conciliacion.DETALLE_DEVUELTO)
+
+    def test_devolucion_sobre_pago_pendiente_o_en_proceso_no_se_aplica_y_loguea_error(self):
+        for status in ("refunded", "charged_back"):
+            with self.subTest(status=status):
+                self.obtener.return_value = self._datos_mp(
+                    status, transaction_amount_refunded=5000.0
+                )
+                with self.assertLogs("pagos", "ERROR") as logs:
+                    self.assertEqual(self._notificar().status_code, 200)
+                self.assertIn("revisar", "\n".join(logs.output))
+                self._refrescar()
+                self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+                self.assertEqual(self.pago.monto_devuelto, Decimal("0"))
+        self.assertFalse(EventoPago.objects.exists())
+        # En proceso.
+        self.obtener.return_value = self._datos_mp("in_process")
+        self._notificar()
+        self.assertEqual(
+            conciliacion.procesar_pago_mp(
+                self._datos_mp("refunded", segundos=60, transaction_amount_refunded=5000.0)
+            ),
+            conciliacion.RESULTADO_TRANSICION_INVALIDA,
+        )
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_EN_PROCESO)
+
+    def test_mediacion_registra_un_evento_sin_cambiar_el_estado(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        self.obtener.return_value = self._datos_mp(
+            "in_mediation", segundos=60, status_detail="in_mediation"
+        )
+        with self.assertLogs("pagos", "WARNING"):
+            self._notificar(request_id="req-2")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.detalle_estado, "in_mediation")
+        evento = self._eventos(detalle=conciliacion.DETALLE_MEDIACION).get()
+        self.assertEqual(
+            (evento.estado_anterior, evento.estado_nuevo),
+            (Pago.ESTADO_APROBADO, Pago.ESTADO_APROBADO),
+        )
+        # Repetida (o con otra fecha): no suma otro evento.
+        eventos = EventoPago.objects.count()
+        self._notificar(request_id="req-3")
+        self.obtener.return_value = self._datos_mp("in_mediation", segundos=90)
+        self._notificar(request_id="req-4")
+        self.assertEqual(EventoPago.objects.count(), eventos)
+
+    def test_segundo_pago_aprobado_del_mismo_turno_queda_a_devolver(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        self.obtener.return_value = self._datos_mp(payment_id="456", segundos=30)
+        self._notificar(payment_id="456")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        duplicado = Pago.objects.get(mp_payment_id="456")
+        self.assertEqual(duplicado.turno_id, self.turno.pk)
+        self.assertEqual(duplicado.estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertEqual(duplicado.monto, self.pago.monto)
+        self.assertEqual(len(self._mails_paciente()), 1)
+        evento = duplicado.eventos.order_by("pk").first()
+        self.assertTrue(evento.detalle.startswith(PREFIJO_PAGO_ADICIONAL))
+        # Repetida: no crea otro pago.
+        self._notificar(payment_id="456", request_id="req-2")
+        self.assertEqual(Pago.objects.filter(turno=self.turno).count(), 2)
+
+    def test_pantalla_de_pago_tras_doble_pago_dice_acreditado(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        self.obtener.return_value = self._datos_mp(payment_id="456", segundos=30)
+        self._notificar(payment_id="456")
+        self.assertEqual(Pago.objects.get(mp_payment_id="456").estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertEqual(pago_del_turno(self.turno), self.pago)
+        self.client.force_login(self.paciente)
+        respuesta = self.client.get(reverse("pagos:pagar", args=[self.turno.uuid]))
+        self.assertContains(respuesta, MENSAJE_PAGO_APROBADO)
+        self.assertNotContains(respuesta, MENSAJE_RESERVA_NO_PENDIENTE)
+        self.client.logout()
+        self.turno.refresh_from_db()
+        respuesta = self.client.get(
+            reverse("pagos:pagar_con_token", args=[self.turno.uuid, generar_token_pago(self.turno)])
+        )
+        self.assertContains(respuesta, MENSAJE_PAGO_APROBADO)
+
+    def test_pago_del_turno_prioriza_el_pago_principal(self):
+        # En proceso el original, y un segundo pago aprobado confirma el turno:
+        # el principal es el aprobado (aunque sea el adicional).
+        self.obtener.return_value = self._datos_mp("in_process")
+        self._notificar()
+        self.obtener.return_value = self._datos_mp(payment_id="456", segundos=30)
+        self._notificar(payment_id="456")
+        segundo = Pago.objects.get(mp_payment_id="456")
+        self.assertEqual(segundo.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(pago_del_turno(self.turno), segundo)
+        # El original se aprueba después: queda a devolver, y el principal
+        # sigue siendo el aprobado.
+        self.obtener.return_value = self._datos_mp(segundos=60)
+        self._notificar(request_id="req-2")
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertEqual(pago_del_turno(self.turno), segundo)
+
+    def test_el_mail_que_falla_no_rompe_el_webhook(self):
+        self.obtener.return_value = self._datos_mp()
+        with mock.patch(
+            "turnos.notificaciones.avisar_reserva_publica", side_effect=RuntimeError("smtp")
+        ), self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(self._notificar().status_code, 200)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+
+    def test_no_guarda_ni_loguea_el_payload(self):
+        self.obtener.return_value = self._datos_mp()
+        cuerpo = json.dumps({
+            "type": "payment", "data": {"id": "123"},
+            "payer": {"email": "dato.personal@example.com"},
+        })
+        with self.assertLogs("pagos", "INFO") as logs:
+            self._notificar(cuerpo=cuerpo)
+        self.assertNotIn("dato.personal", "\n".join(logs.output))
+        self.assertFalse(EventoPago.objects.filter(detalle__contains="dato.personal").exists())
+
+
+@override_settings(
+    MP_HABILITADO=True,
+    MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+    SITE_URL="https://psiquito.example.com",
+)
+class ReconciliarPagosTests(_NotificacionesMPMixin, TestCase):
+    def setUp(self):
+        self._preparar()
+        parche = mock.patch("pagos.mp.buscar_pagos")
+        self.buscar = parche.start()
+        self.addCleanup(parche.stop)
+
+    def _correr(self, *args):
+        salida, errores = StringIO(), StringIO()
+        with self.captureOnCommitCallbacks(execute=True):
+            call_command("reconciliar_pagos", *args, stdout=salida, stderr=errores)
+        return salida.getvalue(), errores.getvalue()
+
+    def test_aplica_un_aprobado_perdido_con_la_misma_logica_que_el_webhook(self):
+        self.buscar.return_value = [self._datos_mp()]
+        salida, _ = self._correr()
+        self.buscar.assert_called_once_with(self.turno.uuid)
+        self.pago.refresh_from_db()
+        self.turno.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(len(self._mails_paciente()), 1)
+        evento = self._eventos(estado_nuevo=Pago.ESTADO_APROBADO).get()
+        self.assertEqual(evento.origen, EventoPago.ORIGEN_SISTEMA)
+        self.assertIn("reconciliación", evento.detalle)
+        self.assertIn(conciliacion.RESULTADO_CONFIRMADO, salida)
+        # Otra corrida: el pago ya no está sin resolver, no se busca de nuevo.
+        self.buscar.reset_mock()
+        self._correr()
+        self.buscar.assert_not_called()
+        self.assertEqual(len(self._mails_paciente()), 1)
+
+    def test_dry_run_no_cambia_nada(self):
+        self.buscar.return_value = [self._datos_mp()]
+        salida, _ = self._correr("--dry-run")
+        self.assertIn("[dry-run]", salida)
+        self.assertIn("'approved'", salida)
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual(EventoPago.objects.count(), 0)
+        self.assertEqual(mail.outbox, [])
+
+    def test_aplica_en_orden_rechazado_y_despues_aprobado(self):
+        self.buscar.return_value = [
+            self._datos_mp("approved", payment_id="124", segundos=60),
+            self._datos_mp("rejected", payment_id="123"),
+        ]
+        self._correr()
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.mp_payment_id, "124")
+
+    def test_dos_pestanas_el_aprobado_mas_viejo_no_se_descarta(self):
+        # El webhook ya aplicó el rechazo de la pestaña A (T+10); la
+        # notificación del aprobado de la pestaña B (T+8) se perdió.
+        conciliacion.procesar_pago_mp(
+            self._datos_mp("rejected", payment_id="123", segundos=600)
+        )
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_RECHAZADO)
+        self.buscar.return_value = [
+            self._datos_mp("rejected", payment_id="123", segundos=600),
+            self._datos_mp("approved", payment_id="124", segundos=480),
+        ]
+        self._correr()
+        self.pago.refresh_from_db()
+        self.turno.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.mp_payment_id, "124")
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(len(self._mails_paciente()), 1)
+
+    def test_reserva_ya_liberada_queda_a_devolver(self):
+        self._vencer_retencion()
+        turnos_services.liberar_pagos_vencidos()
+        self._crear_turno(hora=time(10, 0))
+        self.buscar.return_value = [self._datos_mp()]
+        self._correr()
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_A_DEVOLVER)
+
+    def test_ignora_pagos_sin_preferencia_o_viejos(self):
+        self.pago.mp_preference_id = ""
+        self.pago.save(update_fields=["mp_preference_id"])
+        self.buscar.return_value = []
+        self._correr()
+        self.buscar.assert_not_called()
+        self.pago.mp_preference_id = "pref-1"
+        self.pago.save(update_fields=["mp_preference_id"])
+        Pago.objects.filter(pk=self.pago.pk).update(creado_en=timezone.now() - timedelta(hours=49))
+        self._correr()
+        self.buscar.assert_not_called()
+        self._correr("--horas", "50")
+        self.buscar.assert_called_once()
+
+    def test_error_de_mp_sigue_con_el_resto(self):
+        otro = self._crear_turno(
+            hora=time(15, 0), estado=Turno.ESTADO_PENDIENTE_PAGO,
+            retenido_hasta=timezone.now() + timedelta(minutes=20),
+        )
+        Pago.objects.create(
+            turno=otro, psicologo=self.psicologo, monto=Decimal("5000.00"),
+            mp_preference_id="pref-2",
+        )
+        self.buscar.side_effect = [
+            mp.ErrorMPTransitorio("MP no respondió"),
+            [self._datos_mp("approved", payment_id="777", external_reference=str(otro.uuid))],
+        ]
+        salida, errores = self._correr()
+        self.assertIn("No se pudieron buscar", errores)
+        self.assertIn("1 error", salida)
+        self.assertEqual(Pago.objects.get(turno=otro).estado, Pago.ESTADO_APROBADO)
+
+    @override_settings(MP_HABILITADO=False)
+    def test_mp_deshabilitado_es_error(self):
+        with self.assertRaises(CommandError):
+            self._correr()
+        self.buscar.assert_not_called()

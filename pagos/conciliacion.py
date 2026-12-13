@@ -1,0 +1,586 @@
+"""Aplicar a la base el estado de un pago de Mercado Pago (webhook y rescate).
+
+Un único servicio (``procesar_pago_mp``) para el webhook y para el comando
+``reconciliar_pagos``. Reglas:
+
+- NUNCA se confía en el cuerpo de la notificación: los datos vienen de
+  consultar a MP (``mp.obtener_pago`` / ``mp.buscar_pagos``), siempre SIN
+  locks tomados. Después se toman los locks en el orden obligatorio
+  (psicólogo -> turno -> pagos) y se decide todo con lo que hay en la base.
+- El pago local se ubica por ``mp_payment_id``; si ninguno lo tiene, por
+  ``external_reference`` (el uuid del turno) -> el pago principal del
+  turno (``services.elegir_pago_principal``, el mismo de ``pago_del_turno``).
+- Idempotente: una notificación repetida (o concurrente: los locks las
+  serializan) no cambia de estado, no crea eventos ni manda otro mail.
+- Una notificación con ``date_last_updated`` anterior a la última aplicada
+  se descarta, pero solo si es del mismo pago de MP (o el pago local todavía
+  no tiene ninguno). Con otro ``payment_id`` decide el estado: un pago con
+  dinero (aprobado / en proceso) nunca pierde contra el rechazo o la
+  cancelación de otro intento, aunque ese intento se haya actualizado
+  después (dos pestañas). Entre dos intentos sin dinero, sí gana el más nuevo.
+- Monto o moneda distintos de los del pago principal: el pago principal NO
+  se toca (sigue "pendiente" y el paciente puede pagar bien dentro de la
+  retención). Si el cobro de MP tiene dinero, se registra como un ``Pago``
+  adicional del turno creado directamente "a_devolver"
+  (``services.crear_pago_adicional``), se loguea como error y queda para
+  devolver a mano. Si no tiene dinero (rechazado, cancelado...), se ignora.
+  Nunca se aprueba un pago por otro monto.
+- Aprobado pero el turno ya no se puede confirmar (retención vencida con el
+  horario tomado, turno cancelado/liberado, u otro pago del mismo turno ya
+  aprobado): el pago queda "a_devolver" (la devolución es manual, P5).
+- Segundo pago con dinero para un turno cuyo pago ya tiene otro pago de MP
+  aprobado / en proceso / devuelto (p. ej. pagó dos veces la misma
+  preferencia en dos pestañas): se crea otro ``Pago`` del mismo turno para
+  ese ``mp_payment_id``, así cada cobro de MP queda registrado y se puede
+  devolver.
+
+Privacidad: a la base y a los logs van solo ids, estados, montos y el
+``status_detail`` de MP; nunca el payload.
+"""
+
+import logging
+import uuid
+from decimal import Decimal, InvalidOperation
+
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+from turnos import notificaciones
+from turnos.models import Psicologo, Turno
+from turnos.services import (
+    PAGO_TURNO_CONFIRMADO,
+    PAGO_TURNO_YA_CONFIRMADO,
+    confirmar_turno_pagado,
+)
+
+from . import mp
+from .models import CENTAVOS, EventoPago, Pago
+from .services import (
+    cambiar_estado_pago,
+    crear_pago_adicional,
+    elegir_pago_principal,
+    ids_pagos_adicionales,
+    transicion_permitida,
+)
+
+logger = logging.getLogger("pagos")
+
+# ``status`` de un pago de MP.
+MP_APROBADO = "approved"
+MP_EN_PROCESO = frozenset({"in_process", "pending", "authorized"})
+MP_RECHAZADO = "rejected"
+MP_CANCELADO = "cancelled"
+MP_CONTRACARGO = "charged_back"
+MP_DEVUELTOS = frozenset({"refunded", MP_CONTRACARGO})
+MP_EN_MEDIACION = "in_mediation"
+# Pagos de MP que tienen (o pueden llegar a tener) dinero acreditado.
+MP_CON_DINERO = frozenset({MP_APROBADO, *MP_EN_PROCESO})
+
+# Estados locales de un pago que ya tiene dinero de un pago de MP: si llega
+# OTRO pago de MP con dinero para el mismo turno, va a un ``Pago`` nuevo.
+ESTADOS_CON_DINERO = frozenset({
+    Pago.ESTADO_EN_PROCESO, Pago.ESTADO_APROBADO, Pago.ESTADO_A_DEVOLVER,
+    Pago.ESTADO_DEVUELTO_PARCIAL, Pago.ESTADO_DEVUELTO,
+})
+# Estados locales con el pago ya acreditado (un "approved" repetido no cambia nada).
+ESTADOS_ACREDITADOS = frozenset({
+    Pago.ESTADO_APROBADO, Pago.ESTADO_A_DEVOLVER,
+    Pago.ESTADO_DEVUELTO_PARCIAL, Pago.ESTADO_DEVUELTO,
+})
+
+ESTADOS_SIN_DINERO = frozenset({
+    Pago.ESTADO_RECHAZADO, Pago.ESTADO_CANCELADO, Pago.ESTADO_VENCIDO,
+})
+
+# Resultados de ``procesar_pago_mp`` (para logs, el comando y los tests).
+RESULTADO_CONFIRMADO = "confirmado"  # Pago aprobado y turno confirmado (con mail).
+RESULTADO_ACTUALIZADO = "actualizado"  # Cambió el estado del pago.
+RESULTADO_SIN_CAMBIOS = "sin_cambios"  # Ya estaba aplicado (repetida).
+RESULTADO_A_DEVOLVER = "a_devolver"  # Aprobado, pero el turno no se pudo confirmar.
+RESULTADO_VIEJO = "notificacion_vieja"  # date_last_updated anterior a la aplicada.
+RESULTADO_MONTO_NO_COINCIDE = "monto_no_coincide"
+RESULTADO_TRANSICION_INVALIDA = "transicion_invalida"
+RESULTADO_SIN_PAGO = "sin_pago"  # No hay pago local para ese pago de MP.
+RESULTADO_IGNORADO = "ignorado"  # Status desconocido u otro intento sin dinero.
+
+DETALLE_APROBADO = "Aprobado en Mercado Pago."
+DETALLE_A_DEVOLVER = (
+    "Aprobado en Mercado Pago, pero el turno ya no se pudo confirmar: devolver."
+)
+DETALLE_A_DEVOLVER_DUPLICADO = (
+    "Aprobado en Mercado Pago, pero el turno ya estaba pagado con otro pago: devolver."
+)
+DETALLE_EN_PROCESO = "Mercado Pago está procesando el pago."
+DETALLE_RECHAZADO = "Rechazado en Mercado Pago."
+DETALLE_CANCELADO = "Cancelado en Mercado Pago."
+DETALLE_DEVUELTO = "Devuelto en Mercado Pago."
+DETALLE_DEVUELTO_PARCIAL = "Devuelto en parte en Mercado Pago."
+DETALLE_CONTRACARGO = "Contracargo en Mercado Pago (desconocido por quien pagó)."
+DETALLE_CONTRACARGO_PARCIAL = "Contracargo parcial en Mercado Pago (desconocido por quien pagó)."
+DETALLE_MEDIACION = "En disputa (mediación) en Mercado Pago."
+DETALLE_SEGUNDO_PAGO = "Otro pago de Mercado Pago para el mismo turno."
+DETALLE_MONTO_DISTINTO = "Monto o moneda distintos al esperado: revisar y devolver."
+DETALLE_RECONCILIACION = " (reconciliación)"
+
+
+def _texto_id(valor):
+    """MP payment id as text (``None`` if missing or not numeric)."""
+    texto = str(valor).strip() if valor is not None else ""
+    if not texto.isdigit() or len(texto) > Pago._meta.get_field("mp_payment_id").max_length:
+        return None
+    return texto
+
+
+def _decimal(valor):
+    """``valor`` as a Decimal rounded to cents, or ``None``."""
+    if valor is None or isinstance(valor, bool):
+        return None
+    try:
+        return Decimal(str(valor)).quantize(CENTAVOS)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _fecha(valor):
+    """An aware datetime from MP's ISO 8601 text, or ``None``."""
+    if not isinstance(valor, str):
+        return None
+    try:
+        fecha = parse_datetime(valor)
+    except ValueError:
+        return None
+    if fecha is not None and timezone.is_naive(fecha):
+        return None
+    return fecha
+
+
+def _monto_coincide(pago, datos):
+    return (
+        _decimal(datos.get("transaction_amount")) == pago.monto
+        and datos.get("currency_id") == pago.moneda
+    )
+
+
+def _uuid_turno(external_reference):
+    try:
+        return uuid.UUID(str(external_reference))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _turno_id_de(payment_id, external_reference):
+    """Appointment id of an MP payment (read-only, no locks), or ``None``."""
+    turno_id = (
+        Pago.objects.filter(mp_payment_id=payment_id)
+        .values_list("turno_id", flat=True)
+        .first()
+    )
+    if turno_id is not None:
+        return turno_id
+    uuid_turno = _uuid_turno(external_reference)
+    if uuid_turno is None:
+        return None
+    return Turno.objects.filter(uuid=uuid_turno).values_list("pk", flat=True).first()
+
+
+def procesar_notificacion_pago(payment_id, origen=EventoPago.ORIGEN_WEBHOOK):
+    """Ask Mercado Pago for ``payment_id`` and apply it (``procesar_pago_mp``).
+
+    The MP call happens before (and outside) any transaction or lock.
+    ``mp.ErrorMP`` propagates (the webhook maps it to its response).
+    """
+    datos = mp.obtener_pago(payment_id)
+    return procesar_pago_mp(datos, origen)
+
+
+def procesar_pago_mp(datos, origen=EventoPago.ORIGEN_WEBHOOK, ahora=None):
+    """Apply a payment as Mercado Pago reports it (``mp.CAMPOS_PAGO``).
+
+    ``datos`` must come from asking Mercado Pago (never from a notification
+    body). Must be called without row locks held and without pending MP
+    calls inside: it opens its own transaction and takes the locks in the
+    mandatory order (psychologist -> appointment -> payments). Returns one
+    of the ``RESULTADO_*`` constants. Never raises for business cases (an
+    unknown payment, a stale notification, a transition not allowed): they
+    are logged with ids only and reported in the result, so the webhook
+    answers 200 and Mercado Pago does not retry forever.
+
+    After ``RESULTADO_CONFIRMADO`` the booking emails are queued
+    (``transaction.on_commit``); a failure there is logged, never raised.
+    """
+    ahora = ahora or timezone.now()
+    payment_id = _texto_id(datos.get("id"))
+    if payment_id is None:
+        logger.warning("Pago de Mercado Pago sin id válido: se ignora.")
+        return RESULTADO_IGNORADO
+    turno_id = _turno_id_de(payment_id, datos.get("external_reference"))
+    if turno_id is None:
+        logger.warning(
+            "Pago %s de Mercado Pago sin turno local (external_reference desconocido).",
+            payment_id,
+        )
+        return RESULTADO_SIN_PAGO
+
+    with transaction.atomic():
+        resultado, turno_confirmado = _aplicar(turno_id, payment_id, datos, origen, ahora)
+
+    if turno_confirmado is not None:
+        _avisar_turno_confirmado(turno_confirmado)
+    return resultado
+
+
+def _avisar_turno_confirmado(turno):
+    """Queue the booking emails; a failure is logged, never raised."""
+    try:
+        notificaciones.avisar_reserva_publica(
+            turno, cuenta_nueva=not turno.paciente.has_usable_password()
+        )
+    except Exception as exc:  # noqa: BLE001 - un mail no rompe el webhook
+        logger.error(
+            "No se pudo programar el aviso del turno %s confirmado por pago (%s).",
+            turno.pk, type(exc).__name__,
+        )
+
+
+def _bloquear_turno_y_pagos(turno_id):
+    """Lock psychologist -> appointment -> its payments; ``(turno, pagos)``.
+
+    ``pagos`` newest first (the order ``elegir_pago_principal`` expects). ``turno`` is
+    ``None`` if it no longer exists.
+    """
+    psicologo_id = (
+        Turno.objects.filter(pk=turno_id).values_list("psicologo_id", flat=True).first()
+    )
+    if psicologo_id is None:
+        return None, []
+    Psicologo.objects.select_for_update().filter(pk=psicologo_id).first()
+    turno = Turno.objects.select_for_update().filter(pk=turno_id).first()
+    if turno is None:
+        return None, []
+    pagos = list(
+        Pago.objects.select_for_update()
+        .filter(turno_id=turno.pk)
+        .order_by("-creado_en", "-pk")
+    )
+    return turno, pagos
+
+
+def _elegir_pago(turno, principal, payment_id, status, origen):
+    """The local payment for an MP payment no local payment has yet, or ``None``.
+
+    ``principal`` is the appointment's main payment (under the locks). It is
+    reused unless it already has another MP payment with money; then a
+    second MP payment with money gets an extra ``Pago`` (see the module
+    docstring) and one without money is ignored.
+    """
+    if principal.mp_payment_id is None or principal.estado not in ESTADOS_CON_DINERO:
+        return principal
+    if status not in MP_CON_DINERO:
+        # Otro intento sin dinero (rechazado, cancelado...) mientras el pago
+        # del turno ya tiene uno con dinero: no cambia nada.
+        logger.info(
+            "Pago %s de MP (%s) ignorado: el pago %s ya tiene otro pago de MP.",
+            payment_id, status, principal.pk,
+        )
+        return None
+    nuevo = crear_pago_adicional(
+        turno, principal.monto, principal.moneda, payment_id, Pago.ESTADO_PENDIENTE,
+        origen, detalle=DETALLE_SEGUNDO_PAGO, mp_preference_id=principal.mp_preference_id,
+    )
+    logger.warning(
+        "Segundo pago de MP (%s) para el turno %s: se registra como pago %s.",
+        payment_id, turno.pk, nuevo.pk,
+    )
+    return nuevo
+
+
+def _es_vieja(pago, payment_id, status, fecha_mp):
+    """Whether this MP data is older than what ``pago`` already has applied.
+
+    Only compared for the same MP payment (or a local payment without one):
+    for another ``payment_id`` the status decides (a payment with money
+    always wins over another attempt's rejection or cancellation), except
+    between two attempts without money, where the newest one wins.
+    """
+    if (
+        fecha_mp is None
+        or pago.mp_fecha_ultima_actualizacion is None
+        or fecha_mp >= pago.mp_fecha_ultima_actualizacion
+    ):
+        return False
+    if pago.mp_payment_id is None or pago.mp_payment_id == payment_id:
+        return True
+    return status not in MP_CON_DINERO and pago.estado in ESTADOS_SIN_DINERO
+
+
+def _aplicar(turno_id, payment_id, datos, origen, ahora):
+    """Body of ``procesar_pago_mp`` (inside its transaction): ``(resultado, turno)``.
+
+    ``turno`` is not ``None`` only when the appointment was just confirmed
+    (the caller sends the emails).
+    """
+    turno, pagos = _bloquear_turno_y_pagos(turno_id)
+    if turno is None:
+        return RESULTADO_SIN_PAGO, None
+    status = datos.get("status")
+    pago = next((pago for pago in pagos if pago.mp_payment_id == payment_id), None)
+    if pago is None:
+        if Pago.objects.filter(mp_payment_id=payment_id).exists():
+            # Lo tiene un pago de otro turno: external_reference no coincide.
+            logger.error(
+                "Pago %s de Mercado Pago asociado a otro turno: se ignora (revisar).",
+                payment_id,
+            )
+            return RESULTADO_IGNORADO, None
+        principal = elegir_pago_principal(pagos, ids_pagos_adicionales(turno.pk))
+        if principal is None:
+            logger.warning(
+                "El turno %s no tiene pagos: se ignora el pago %s de MP.", turno.pk, payment_id
+            )
+            return RESULTADO_IGNORADO, None
+        # El monto se valida ANTES de crear o tocar cualquier pago.
+        if not _monto_coincide(principal, datos):
+            return _registrar_monto_distinto(turno, principal, payment_id, datos, origen), None
+        pago = _elegir_pago(turno, principal, payment_id, status, origen)
+        if pago is None:
+            return RESULTADO_IGNORADO, None
+    elif not _monto_coincide(pago, datos):
+        # El mismo pago de MP con otro monto que el registrado: no debería
+        # pasar (MP no cambia el monto de un pago). No se toca nada.
+        logger.error(
+            "Pago %s: el pago %s de MP ahora informa otro monto o moneda; no se aplica (revisar).",
+            pago.pk, payment_id,
+        )
+        return RESULTADO_MONTO_NO_COINCIDE, None
+
+    fecha_mp = _fecha(datos.get("date_last_updated"))
+    if _es_vieja(pago, payment_id, status, fecha_mp):
+        logger.info(
+            "Notificación vieja del pago %s de MP (pago %s): se descarta.", payment_id, pago.pk
+        )
+        return RESULTADO_VIEJO, None
+
+    sufijo = DETALLE_RECONCILIACION if origen == EventoPago.ORIGEN_SISTEMA else ""
+    campos = {
+        "mp_payment_id": payment_id,
+        "detalle_estado": str(datos.get("status_detail") or "")[:100],
+    }
+    if fecha_mp is not None:
+        campos["mp_fecha_ultima_actualizacion"] = fecha_mp
+    reembolsado = _decimal(datos.get("transaction_amount_refunded")) or Decimal("0")
+
+    if status == MP_APROBADO:
+        if pago.estado in ESTADOS_ACREDITADOS:
+            if reembolsado > 0 and pago.estado != Pago.ESTADO_DEVUELTO:
+                # Una devolución parcial deja el pago "approved" en MP.
+                return _devolver(pago, datos, reembolsado, campos, origen, sufijo), None
+            return _actualizar_sin_evento(pago, campos), None
+        return _aprobar(turno, pago, datos, campos, origen, sufijo, ahora)
+
+    if status in MP_EN_PROCESO:
+        return _cambiar(pago, Pago.ESTADO_EN_PROCESO, origen, DETALLE_EN_PROCESO + sufijo, campos), None
+
+    if status == MP_RECHAZADO:
+        return _cambiar(pago, Pago.ESTADO_RECHAZADO, origen, DETALLE_RECHAZADO + sufijo, campos), None
+
+    if status == MP_CANCELADO:
+        retencion_vigente = (
+            turno.estado == Turno.ESTADO_PENDIENTE_PAGO
+            and turno.retenido_hasta is not None
+            and turno.retenido_hasta > ahora
+        )
+        nuevo = Pago.ESTADO_CANCELADO if retencion_vigente else Pago.ESTADO_VENCIDO
+        return _cambiar(pago, nuevo, origen, DETALLE_CANCELADO + sufijo, campos), None
+
+    if status in MP_DEVUELTOS:
+        if reembolsado <= 0:
+            # "refunded" es devolución total, y un contracargo se lleva todo
+            # el pago aunque MP no informe el monto devuelto.
+            reembolsado = pago.monto
+        if reembolsado > 0 and pago.estado in (Pago.ESTADO_PENDIENTE, Pago.ESTADO_EN_PROCESO):
+            # Plata devuelta de un pago que acá nunca se vio acreditado: no
+            # se aplica, pero alguien tiene que mirarlo.
+            logger.error(
+                "Pago %s en %s: MP informa %s (pago %s de MP); no se aplica, revisar.",
+                pago.pk, pago.estado, status, payment_id,
+            )
+            return RESULTADO_TRANSICION_INVALIDA, None
+        return _devolver(
+            pago, datos, reembolsado, campos, origen, sufijo,
+            contracargo=status == MP_CONTRACARGO,
+        ), None
+
+    if status == MP_EN_MEDIACION:
+        return _registrar_mediacion(pago, campos, origen, sufijo), None
+
+    logger.warning(
+        "Pago %s de MP con status desconocido (%s): no se aplica.", payment_id, status
+    )
+    return RESULTADO_IGNORADO, None
+
+
+def _actualizar_sin_evento(pago, campos):
+    """Same status: save MP's fields that changed, without an audit event."""
+    cambios = {
+        nombre: valor for nombre, valor in campos.items() if getattr(pago, nombre) != valor
+    }
+    if cambios:
+        Pago.objects.filter(pk=pago.pk).update(**cambios, actualizado_en=timezone.now())
+    return RESULTADO_SIN_CAMBIOS
+
+
+def _cambiar(pago, nuevo_estado, origen, detalle, campos):
+    """Move ``pago`` to ``nuevo_estado`` if allowed (else log and skip)."""
+    if pago.estado == nuevo_estado:
+        return _actualizar_sin_evento(pago, campos)
+    if not transicion_permitida(pago.estado, nuevo_estado):
+        # Sin dinero de por medio (p. ej. un rechazo sobre un pago ya vencido)
+        # no hace falta que alguien lo mire.
+        nivel = logging.INFO if nuevo_estado in ESTADOS_SIN_DINERO else logging.WARNING
+        logger.log(
+            nivel,
+            "Pago %s: transición no permitida %s -> %s (pago %s de MP): no se aplica.",
+            pago.pk, pago.estado, nuevo_estado, campos["mp_payment_id"],
+        )
+        return RESULTADO_TRANSICION_INVALIDA
+    cambiar_estado_pago(pago, nuevo_estado, origen, detalle=detalle, **campos)
+    return RESULTADO_ACTUALIZADO
+
+
+def _registrar_monto_distinto(turno, principal, payment_id, datos, origen):
+    """An MP payment for another amount or currency than ``principal``'s.
+
+    ``principal`` is never touched. With money (approved / in process) the
+    charge is saved as an extra payment of the appointment, created directly
+    "a_devolver" with MP's amount and currency (what has to be refunded),
+    and logged as an error. Without money it is only logged.
+    """
+    status = datos.get("status")
+    monto_mp = _decimal(datos.get("transaction_amount"))
+    moneda_mp = str(datos.get("currency_id") or "")[:3]
+    if status not in MP_CON_DINERO:
+        logger.info(
+            "Pago %s de MP (%s) con otro monto o moneda que el pago %s y sin dinero: se ignora.",
+            payment_id, status, principal.pk,
+        )
+        return RESULTADO_IGNORADO
+    campos = {"detalle_estado": str(datos.get("status_detail") or "")[:100]}
+    fecha_mp = _fecha(datos.get("date_last_updated"))
+    if fecha_mp is not None:
+        campos["mp_fecha_ultima_actualizacion"] = fecha_mp
+    fecha_aprobado = _fecha(datos.get("date_approved"))
+    if status == MP_APROBADO and fecha_aprobado is not None:
+        campos["aprobado_en"] = fecha_aprobado
+    detalle = (
+        f"{DETALLE_MONTO_DISTINTO} MP: {monto_mp} {moneda_mp}; "
+        f"esperado: {principal.monto} {principal.moneda}."
+    )
+    try:
+        nuevo = crear_pago_adicional(
+            turno, monto_mp, moneda_mp, payment_id, Pago.ESTADO_A_DEVOLVER, origen,
+            detalle=detalle, mp_preference_id=principal.mp_preference_id, **campos,
+        )
+    except ValidationError:
+        # Monto o moneda que ni siquiera se pueden guardar.
+        logger.error(
+            "Pago %s de MP con monto o moneda inválidos para el turno %s: no se registra, revisar.",
+            payment_id, turno.pk,
+        )
+        return RESULTADO_MONTO_NO_COINCIDE
+    logger.error(
+        "Pago %s de MP con otro monto o moneda que el pago %s: registrado como pago %s a devolver.",
+        payment_id, principal.pk, nuevo.pk,
+    )
+    return RESULTADO_MONTO_NO_COINCIDE
+
+
+def _registrar_mediacion(pago, campos, origen, sufijo):
+    """A dispute (mediation) in MP: an audit event, same status, only once."""
+    if pago.eventos.filter(detalle__startswith=DETALLE_MEDIACION).exists():
+        return _actualizar_sin_evento(pago, campos)
+    cambiar_estado_pago(pago, pago.estado, origen, detalle=DETALLE_MEDIACION + sufijo, **campos)
+    logger.warning(
+        "Pago %s: el pago %s de MP está en disputa (mediación).", pago.pk, campos["mp_payment_id"]
+    )
+    return RESULTADO_ACTUALIZADO
+
+
+def _aprobar(turno, pago, datos, campos, origen, sufijo, ahora):
+    """Approve ``pago`` and confirm its appointment, or leave it "a_devolver".
+
+    The amount was already checked by ``_aplicar``.
+    """
+    if not transicion_permitida(pago.estado, Pago.ESTADO_APROBADO):
+        return _cambiar(pago, Pago.ESTADO_APROBADO, origen, "", campos), None
+
+    campos_aprobado = dict(campos)
+    fecha_aprobado = _fecha(datos.get("date_approved"))
+    if fecha_aprobado is not None and pago.aprobado_en is None:
+        campos_aprobado["aprobado_en"] = fecha_aprobado
+
+    otro_aprobado = (
+        Pago.objects.filter(turno_id=turno.pk, estado=Pago.ESTADO_APROBADO)
+        .exclude(pk=pago.pk)
+        .exists()
+    )
+    if otro_aprobado:
+        resultado_turno, detalle_devolver = None, DETALLE_A_DEVOLVER_DUPLICADO
+    else:
+        # Re-entra en los locks que ya tenemos (mismo orden); no llama a MP.
+        resultado_turno, turno = confirmar_turno_pagado(turno, pago, ahora)
+        detalle_devolver = DETALLE_A_DEVOLVER
+
+    if resultado_turno in (PAGO_TURNO_CONFIRMADO, PAGO_TURNO_YA_CONFIRMADO):
+        cambiar_estado_pago(
+            pago, Pago.ESTADO_APROBADO, origen, detalle=DETALLE_APROBADO + sufijo,
+            **campos_aprobado,
+        )
+        if resultado_turno == PAGO_TURNO_CONFIRMADO:
+            return RESULTADO_CONFIRMADO, turno
+        return RESULTADO_ACTUALIZADO, None
+
+    # El turno no se pudo confirmar: el dinero hay que devolverlo (a mano).
+    if transicion_permitida(pago.estado, Pago.ESTADO_A_DEVOLVER):
+        cambiar_estado_pago(
+            pago, Pago.ESTADO_A_DEVOLVER, origen, detalle=detalle_devolver + sufijo,
+            **campos_aprobado,
+        )
+    else:
+        # Desde pendiente / en proceso / rechazado se pasa por "aprobado" (lo
+        # que pasó en MP) y después a "a_devolver": dos eventos honestos.
+        cambiar_estado_pago(
+            pago, Pago.ESTADO_APROBADO, origen, detalle=DETALLE_APROBADO + sufijo,
+            **campos_aprobado,
+        )
+        cambiar_estado_pago(
+            pago, Pago.ESTADO_A_DEVOLVER, origen, detalle=detalle_devolver + sufijo
+        )
+    logger.warning(
+        "Pago %s aprobado en MP (pago %s) pero el turno %s no se pudo confirmar: a devolver.",
+        pago.pk, campos["mp_payment_id"], turno.pk if turno else None,
+    )
+    return RESULTADO_A_DEVOLVER, None
+
+
+def _devolver(pago, datos, reembolsado, campos, origen, sufijo, contracargo=False):
+    """Refund (full or partial) reported by MP: "devuelto" / "devuelto_parcial".
+
+    ``contracargo``: a chargeback (the payer disputed it with the card
+    issuer), told apart from a refund in the event's detail.
+    """
+    total = _decimal(datos.get("transaction_amount")) or pago.monto
+    parcial = Decimal("0") < reembolsado < total
+    nuevo = Pago.ESTADO_DEVUELTO_PARCIAL if parcial else Pago.ESTADO_DEVUELTO
+    if contracargo:
+        detalle = DETALLE_CONTRACARGO_PARCIAL if parcial else DETALLE_CONTRACARGO
+    else:
+        detalle = DETALLE_DEVUELTO_PARCIAL if parcial else DETALLE_DEVUELTO
+    detalle += sufijo
+    campos = {**campos, "monto_devuelto": reembolsado}
+    if pago.estado == nuevo and pago.monto_devuelto != reembolsado:
+        # Otra devolución parcial: mismo estado, pero cambió la plata.
+        cambiar_estado_pago(pago, nuevo, origen, detalle=detalle, **campos)
+        return RESULTADO_ACTUALIZADO
+    return _cambiar(pago, nuevo, origen, detalle, campos)

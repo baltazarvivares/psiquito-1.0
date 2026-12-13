@@ -203,13 +203,53 @@ def crear_preferencia(datos, clave_idempotencia):
 
 
 def obtener_pago(payment_id):
-    """Reduced data of a payment (``CAMPOS_PAGO`` only). 404 is permanent."""
+    """Reduced data of a payment (``CAMPOS_PAGO`` only). 404 is permanent.
+
+    A response for another payment id than ``payment_id`` raises
+    ``ErrorMPPermanente`` (its data is never applied).
+    """
     _verificar_habilitado()
     sdk = _sdk()
     cuerpo = _llamar(
         "consultar el pago", lambda: sdk.payment().get(payment_id, _opciones())
     )
+    if str(cuerpo.get("id")) != str(payment_id):
+        # Nunca aplicar los datos de otro pago que el pedido.
+        logger.error("Mercado Pago devolvió otro pago que el consultado (%s).", payment_id)
+        raise ErrorMPPermanente("Mercado Pago devolvió otro pago que el consultado.")
     return {campo: cuerpo.get(campo) for campo in CAMPOS_PAGO}
+
+
+# Tope de pagos que trae ``buscar_pagos`` (los más recientes primero). Una
+# reserva tiene uno o, con reintentos tras rechazos, unos pocos.
+MAX_PAGOS_BUSQUEDA = 30
+
+
+def buscar_pagos(external_reference):
+    """Payments with this ``external_reference`` (newest first), reduced.
+
+    Each one carries ``CAMPOS_PAGO`` only. For the rescue reconciliation
+    (``reconciliar_pagos``): finds payments whose notification was lost.
+    """
+    _verificar_habilitado()
+    sdk = _sdk()
+    filtros = {
+        "external_reference": str(external_reference),
+        "sort": "date_created",
+        "criteria": "desc",
+        "limit": MAX_PAGOS_BUSQUEDA,
+    }
+    cuerpo = _llamar(
+        "buscar los pagos", lambda: sdk.payment().search(filtros, _opciones())
+    )
+    resultados = cuerpo.get("results")
+    if not isinstance(resultados, list):
+        raise ErrorMPTransitorio("Respuesta inesperada de Mercado Pago al buscar los pagos.")
+    return [
+        {campo: resultado.get(campo) for campo in CAMPOS_PAGO}
+        for resultado in resultados
+        if isinstance(resultado, dict)
+    ]
 
 
 def reembolsar(payment_id, monto=None, *, clave_idempotencia):

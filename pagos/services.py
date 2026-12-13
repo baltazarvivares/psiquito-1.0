@@ -35,6 +35,8 @@ CAMPOS_NO_EDITABLES = frozenset({"id", "turno", "psicologo", "estado", "creado_e
 #   dentro de la misma preferencia.
 # - "vencido" y "cancelado" pueden recibir un pago tardío: aprobado (si el
 #   turno todavía se puede confirmar) o "a_devolver".
+# - "cancelado" (MP canceló el intento con la retención vigente) además deja
+#   reintentar, como "rechazado": en proceso o rechazado.
 # - "devuelto" es terminal.
 TRANSICIONES_PAGO = {
     Pago.ESTADO_PENDIENTE: frozenset({
@@ -55,7 +57,10 @@ TRANSICIONES_PAGO = {
         Pago.ESTADO_DEVUELTO_PARCIAL, Pago.ESTADO_DEVUELTO,
     }),
     Pago.ESTADO_DEVUELTO: frozenset(),
-    Pago.ESTADO_CANCELADO: frozenset({Pago.ESTADO_APROBADO, Pago.ESTADO_A_DEVOLVER}),
+    Pago.ESTADO_CANCELADO: frozenset({
+        Pago.ESTADO_APROBADO, Pago.ESTADO_A_DEVOLVER, Pago.ESTADO_EN_PROCESO,
+        Pago.ESTADO_RECHAZADO,
+    }),
 }
 
 
@@ -92,6 +97,65 @@ def crear_pago(turno, monto, moneda):
     )
     pago.full_clean()
     pago.save()
+    return pago
+
+
+# Pagos "adicionales": un cobro de Mercado Pago del turno que no es su pago
+# principal (un segundo pago de la misma reserva, o uno por otro monto o
+# moneda). Se reconocen por el detalle del evento con el que se crean.
+PREFIJO_PAGO_ADICIONAL = "Cobro adicional de Mercado Pago. "
+ESTADOS_INICIALES_PAGO_ADICIONAL = frozenset({Pago.ESTADO_PENDIENTE, Pago.ESTADO_A_DEVOLVER})
+
+
+def crear_pago_adicional(turno, monto, moneda, mp_payment_id, estado, origen, detalle="", **campos):
+    """Create an extra payment of ``turno`` for an MP charge that is not its main one.
+
+    For the webhook: a second MP payment with money for the same booking
+    (created "pendiente", it then follows the normal flow) or a charge for
+    another amount or currency (created directly "a_devolver": it must be
+    refunded, and the main payment is left untouched). ``estado`` must be
+    one of ``ESTADOS_INICIALES_PAGO_ADICIONAL``; this does not go through
+    ``TRANSICIONES_PAGO`` (there is no previous status).
+
+    Validated with ``full_clean`` (``ValidationError`` propagates, nothing
+    is saved). Saves the payment and its creation event (same status before
+    and after, ``detalle`` prefixed with ``PREFIJO_PAGO_ADICIONAL``: that is
+    what ``pago_del_turno`` uses to tell it apart from the main payment).
+    The caller holds the psychologist's and the appointment's locks.
+    """
+    if estado not in ESTADOS_INICIALES_PAGO_ADICIONAL:
+        raise ValueError(f"Un pago adicional no se crea en estado {estado!r}.")
+    if origen not in dict(EventoPago.ORIGEN_CHOICES):
+        raise ValueError(f"Origen de evento desconocido: {origen!r}.")
+    for nombre in campos:
+        if nombre in CAMPOS_NO_EDITABLES:
+            raise ValueError(f"El campo {nombre!r} no se cambia acá.")
+    pago = Pago(
+        turno=turno,
+        psicologo_id=turno.psicologo_id,
+        monto=monto,
+        moneda=moneda,
+        mp_payment_id=mp_payment_id,
+        estado=estado,
+        **campos,
+    )
+    pago.full_clean()
+    with transaction.atomic():
+        pago.save()
+        EventoPago.objects.create(
+            pago=pago,
+            estado_anterior=estado,
+            estado_nuevo=estado,
+            origen=origen,
+            detalle=(PREFIJO_PAGO_ADICIONAL + (detalle or ""))[:200],
+        )
+        pago_id, turno_id = pago.pk, turno.pk
+        transaction.on_commit(
+            lambda: logger.info(
+                "Pago adicional %s del turno %s creado en %s (origen=%s).",
+                pago_id, turno_id, estado, origen,
+            )
+        )
     return pago
 
 
@@ -193,8 +257,11 @@ MARGEN_INICIO_PREFERENCIA = timedelta(minutes=1)
 DETALLE_PREFERENCIA_CREADA = "preferencia creada"
 
 # Estados del pago desde los que se puede ir a pagar: el primer intento o un
-# reintento después de un rechazo (MP deja reintentar en la misma preferencia).
-ESTADOS_PAGO_INICIABLES = (Pago.ESTADO_PENDIENTE, Pago.ESTADO_RECHAZADO)
+# reintento después de un rechazo o de un intento cancelado en MP (MP deja
+# reintentar en la misma preferencia).
+ESTADOS_PAGO_INICIABLES = (
+    Pago.ESTADO_PENDIENTE, Pago.ESTADO_RECHAZADO, Pago.ESTADO_CANCELADO,
+)
 
 MENSAJE_PAGO_APROBADO = "Este pago ya está acreditado."
 MENSAJE_PAGO_EN_PROCESO = (
@@ -216,9 +283,55 @@ class PagoNoIniciable(Exception):
     """The payment cannot be started now; ``str(exc)`` is for the user."""
 
 
+# Prioridad para elegir el pago principal de un turno (menor = primero).
+PRIORIDAD_PAGO_PRINCIPAL = {
+    Pago.ESTADO_APROBADO: 0,
+    Pago.ESTADO_EN_PROCESO: 1,
+    Pago.ESTADO_PENDIENTE: 2,
+    Pago.ESTADO_RECHAZADO: 2,
+    Pago.ESTADO_CANCELADO: 2,
+    Pago.ESTADO_VENCIDO: 2,
+}
+PRIORIDAD_PAGO_RESTO = 3  # a_devolver, devuelto_parcial, devuelto.
+
+
+def ids_pagos_adicionales(turno_id):
+    """Ids of the extra payments of an appointment (``crear_pago_adicional``)."""
+    return set(
+        EventoPago.objects.filter(
+            pago__turno_id=turno_id, detalle__startswith=PREFIJO_PAGO_ADICIONAL
+        ).values_list("pago_id", flat=True)
+    )
+
+
+def elegir_pago_principal(pagos, ids_adicionales):
+    """The main payment among ``pagos`` (newest first), or ``None``.
+
+    Extra payments (``ids_adicionales``) are left out unless approved (an
+    approved extra payment is the one that confirmed the appointment). Then
+    by status: aprobado > en_proceso > pendiente / rechazado / cancelado /
+    vencido > a_devolver / devuelto*; among equals, the newest. If every
+    payment is an extra one (should not happen), all of them are considered.
+    """
+    candidatos = [
+        pago for pago in pagos
+        if pago.pk not in ids_adicionales or pago.estado == Pago.ESTADO_APROBADO
+    ] or list(pagos)
+    return min(
+        candidatos,
+        key=lambda pago: PRIORIDAD_PAGO_PRINCIPAL.get(pago.estado, PRIORIDAD_PAGO_RESTO),
+        default=None,
+    )
+
+
 def pago_del_turno(turno):
-    """The appointment's most recent payment, or ``None``."""
-    return turno.pagos.order_by("-creado_en", "-pk").first()
+    """The appointment's main payment (``elegir_pago_principal``), or ``None``.
+
+    Not just the newest one: after a double payment the extra "a_devolver"
+    payment is newer, but the page must keep showing the approved one.
+    """
+    pagos = list(turno.pagos.order_by("-creado_en", "-pk"))
+    return elegir_pago_principal(pagos, ids_pagos_adicionales(turno.pk))
 
 
 def es_sena(pago, turno=None):
@@ -318,7 +431,7 @@ def motivo_no_pagable(turno, pago, ahora=None):
     """Message for the user if ``pago`` cannot be started now, else ``None``.
 
     Payable: the appointment is "pendiente_pago" with its hold current, and
-    the payment is "pendiente" or "rechazado" (a retry).
+    the payment is "pendiente", "rechazado" or "cancelado" (a retry).
     """
     ahora = ahora or timezone.now()
     if pago.estado == Pago.ESTADO_APROBADO:
