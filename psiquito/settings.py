@@ -21,8 +21,11 @@ from pagos.config import (
     RETENCION_MINUTOS_MAX,
     RETENCION_MINUTOS_MIN,
     origenes_csrf_confiables,
+    validar_claves_tokens,
+    validar_comision_porcentaje,
     validar_config_mp,
     validar_entero,
+    validar_marketplace,
     validar_site_url_produccion,
     validar_site_url_sin_debug,
     validar_statement_descriptor,
@@ -249,6 +252,26 @@ MP_PERMITIR_APP_USR_EN_PRUEBA = env_bool("MP_PERMITIR_APP_USR_EN_PRUEBA", False)
 MP_HABILITADO = validar_config_mp(
     MP_ENTORNO, MP_ACCESS_TOKEN, MP_WEBHOOK_SECRET, MP_PERMITIR_APP_USR_EN_PRUEBA
 )
+# Marketplace: cada profesional vincula su cuenta de MP por OAuth y Psiquito
+# cobra una comisión. MP_CLIENT_ID / MP_CLIENT_SECRET son de la aplicación
+# de Psiquito en el panel de MP. MP_TOKENS_CLAVE: una o varias claves Fernet
+# separadas por coma para cifrar los tokens de cada profesional; la primera
+# cifra y todas descifran (para rotarla, agregá la nueva adelante).
+# MP_COMISION_PORCENTAJE: comisión de Psiquito, de 0 (default) a 50.
+MP_CLIENT_ID = os.getenv("MP_CLIENT_ID", "").strip()
+MP_CLIENT_SECRET = os.getenv("MP_CLIENT_SECRET", "").strip()
+MP_TOKENS_CLAVES = validar_claves_tokens(os.getenv("MP_TOKENS_CLAVE", ""))
+MP_COMISION_PORCENTAJE = validar_comision_porcentaje(
+    os.getenv("MP_COMISION_PORCENTAJE", "0")
+)
+MP_MARKETPLACE_CONFIGURADO = validar_marketplace(
+    MP_ENTORNO, MP_CLIENT_ID, MP_CLIENT_SECRET, MP_WEBHOOK_SECRET, MP_TOKENS_CLAVES
+)
+if not MP_TOKENS_CLAVES and EJECUTANDO_TESTS:
+    # Clave fija SOLO para la suite (pública, no cifra nada real): así los
+    # tests de pagos.cifrado andan sin MP_TOKENS_CLAVE en el entorno. Se
+    # agrega después de validar_marketplace para no darlo por configurado.
+    MP_TOKENS_CLAVES = ["cHNpcXVpdG8tdGVzdHMtY2xhdmUtZmlqYS0wMDAwMDA="]
 # Texto que ve el paciente en el resumen de la tarjeta (máx. 22 caracteres).
 MP_STATEMENT_DESCRIPTOR = validar_statement_descriptor(
     os.getenv("MP_STATEMENT_DESCRIPTOR", "PSIQUITO").strip()

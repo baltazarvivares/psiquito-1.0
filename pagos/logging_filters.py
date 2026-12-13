@@ -1,9 +1,11 @@
 """Filtro de logging que oculta las credenciales de Mercado Pago.
 
 Se engancha en el handler del logger "pagos" (ver LOGGING en settings.py):
-reemplaza por "[oculto]" el MP_ACCESS_TOKEN y el MP_WEBHOOK_SECRET
-configurados y, por las dudas, cualquier cosa con pinta de credencial de MP
-(``TEST-...`` / ``APP_USR-...`` largos), aunque no sea la configurada.
+reemplaza por "[oculto]" el MP_ACCESS_TOKEN, el MP_WEBHOOK_SECRET, el
+MP_CLIENT_SECRET y las claves de MP_TOKENS_CLAVE configurados y, por las
+dudas, cualquier cosa con pinta de credencial de MP (``TEST-...`` /
+``APP_USR-...`` largos, y los refresh tokens ``TG-...``), aunque no sea la
+configurada.
 """
 
 import logging
@@ -13,8 +15,9 @@ OCULTO = "[oculto]"
 
 # Credenciales de MP: prefijo + un tramo largo de dígitos, letras y guiones
 # (p. ej. TEST-1234567890123456-121212-abc...-123456789). El mínimo de 16
-# evita tapar textos cortos normales como "TEST-1".
-PATRON_CREDENCIAL_MP = re.compile(r"\b(?:TEST|APP_USR)-[0-9A-Za-z_-]{16,}")
+# evita tapar textos cortos normales como "TEST-1". Los refresh tokens de MP
+# empiezan con TG- (p. ej. TG-5f1a2b3c4d5e6f7a8b9c0d1e-123456789).
+PATRON_CREDENCIAL_MP = re.compile(r"\b(?:TEST|APP_USR|TG)-[0-9A-Za-z_-]{16,}")
 
 
 def ocultar_secretos(texto):
@@ -24,8 +27,12 @@ def ocultar_secretos(texto):
     if not texto:
         return texto
     if settings.configured:
-        for nombre in ("MP_ACCESS_TOKEN", "MP_WEBHOOK_SECRET"):
-            secreto = getattr(settings, nombre, "")
+        secretos = [
+            getattr(settings, nombre, "")
+            for nombre in ("MP_ACCESS_TOKEN", "MP_WEBHOOK_SECRET", "MP_CLIENT_SECRET")
+        ]
+        secretos.extend(getattr(settings, "MP_TOKENS_CLAVES", None) or ())
+        for secreto in secretos:
             if secreto:
                 texto = texto.replace(secreto, OCULTO)
     return PATRON_CREDENCIAL_MP.sub(OCULTO, texto)

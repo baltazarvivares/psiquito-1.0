@@ -3250,3 +3250,300 @@ class ConfiguracionCobroVistaTests(_ActoresMixin, TestCase):
                 self.assertIn(campo, respuesta.context["form"].errors)
                 self.assertContains(respuesta, f'id="id_{campo}-error"')
         self.assertFalse(ConfiguracionCobro.objects.exists())
+
+
+# --- M1: marketplace (configuración, cifrado de tokens, cuenta de MP) ---
+
+from cryptography.fernet import Fernet  # noqa: E402
+
+from . import cifrado  # noqa: E402
+from .config import (  # noqa: E402
+    validar_claves_tokens,
+    validar_comision_porcentaje,
+    validar_marketplace,
+)
+from .logging_filters import ocultar_secretos  # noqa: E402
+from .models import CuentaMercadoPago, cuenta_utilizable_de  # noqa: E402
+
+CLAVE_A = Fernet.generate_key().decode()
+CLAVE_B = Fernet.generate_key().decode()
+ACCESS_FALSO = "APP_USR-1111111111111111-121212-accesofalso000000000000000-123456789"
+REFRESH_FALSO = "TG-5f1a2b3c4d5e6f7a8b9c0d1e-123456789"
+
+
+class OrigenesCsrfComodinTests(SimpleTestCase):
+    def test_origen_extra_con_comodin_no_arranca(self):
+        for origen in ("https://*.psiquito.com.ar", "*", "https://*"):
+            with self.subTest(origen=origen):
+                with self.assertRaises(ImproperlyConfigured):
+                    origenes_csrf_confiables("https://psiquito.com.ar", [origen])
+
+
+class ValidarMarketplaceConfigTests(SimpleTestCase):
+    def test_claves_tokens_una_o_varias(self):
+        self.assertEqual(validar_claves_tokens(""), [])
+        self.assertEqual(validar_claves_tokens(None), [])
+        self.assertEqual(validar_claves_tokens(CLAVE_A), [CLAVE_A])
+        self.assertEqual(
+            validar_claves_tokens(f" {CLAVE_A} , {CLAVE_B} ,"), [CLAVE_A, CLAVE_B]
+        )
+
+    def test_clave_invalida_no_arranca_y_no_la_muestra(self):
+        for valor in ("no-es-fernet-123", f"{CLAVE_A},no-es-fernet-123"):
+            with self.subTest(valor=valor):
+                with self.assertRaises(ImproperlyConfigured) as ctx:
+                    validar_claves_tokens(valor)
+                self.assertNotIn("no-es-fernet-123", str(ctx.exception))
+                self.assertNotIn(CLAVE_A, str(ctx.exception))
+        with self.assertRaises(ImproperlyConfigured) as ctx:
+            validar_claves_tokens(f"{CLAVE_A},xx")
+        self.assertIn("número 2", str(ctx.exception))
+
+    def test_comision_porcentaje(self):
+        self.assertEqual(validar_comision_porcentaje(""), Decimal("0"))
+        self.assertEqual(validar_comision_porcentaje(None), Decimal("0"))
+        self.assertEqual(validar_comision_porcentaje("0"), Decimal("0"))
+        self.assertEqual(validar_comision_porcentaje("7.5"), Decimal("7.50"))
+        self.assertEqual(validar_comision_porcentaje("12.25"), Decimal("12.25"))
+        self.assertEqual(validar_comision_porcentaje("50"), Decimal("50"))
+        self.assertIsInstance(validar_comision_porcentaje("5"), Decimal)
+
+    def test_comision_porcentaje_invalida(self):
+        for valor in ("-1", "50.01", "100", "abc", "5.125", "NaN", "Infinity", "5,5"):
+            with self.subTest(valor=valor):
+                with self.assertRaises(ImproperlyConfigured):
+                    validar_comision_porcentaje(valor)
+
+    def test_marketplace_completo(self):
+        for entorno in ("prueba", "produccion"):
+            self.assertTrue(
+                validar_marketplace(entorno, "123", "client-secret", "wh-secret", [CLAVE_A])
+            )
+
+    def test_marketplace_incompleto_en_prueba_queda_apagado(self):
+        self.assertFalse(validar_marketplace("prueba", "", "", "", []))
+        self.assertFalse(validar_marketplace("prueba", "123", "", "wh-secret", [CLAVE_A]))
+        self.assertFalse(validar_marketplace("prueba", "123", "client-secret", "", [CLAVE_A]))
+
+    def test_marketplace_sin_variables_en_produccion_no_es_error(self):
+        # El webhook secret solo (modelo de cuenta única) no lo activa.
+        self.assertFalse(validar_marketplace("produccion", "", "", "wh-secret", []))
+
+    def test_marketplace_incompleto_en_produccion_no_arranca_ni_muestra_secretos(self):
+        casos = (
+            ("123", "", "wh-secret", [CLAVE_A], "MP_CLIENT_SECRET"),
+            ("", "client-secret", "wh-secret", [CLAVE_A], "MP_CLIENT_ID"),
+            ("123", "client-secret", "", [CLAVE_A], "MP_WEBHOOK_SECRET"),
+            ("123", "client-secret", "wh-secret", [], "MP_TOKENS_CLAVE"),
+            ("", "", "", [CLAVE_A], "MP_CLIENT_ID"),
+        )
+        for client_id, secret, webhook, claves, falta in casos:
+            with self.subTest(falta=falta):
+                with self.assertRaises(ImproperlyConfigured) as ctx:
+                    validar_marketplace("produccion", client_id, secret, webhook, claves)
+                mensaje = str(ctx.exception)
+                self.assertIn(falta, mensaje)
+                for secreto in ("client-secret", "wh-secret", CLAVE_A):
+                    self.assertNotIn(secreto, mensaje)
+
+    def test_settings_expone_las_variables(self):
+        from django.conf import settings
+
+        self.assertIsInstance(settings.MP_COMISION_PORCENTAJE, Decimal)
+        self.assertIsInstance(settings.MP_TOKENS_CLAVES, list)
+        self.assertTrue(settings.MP_TOKENS_CLAVES)
+        self.assertIsInstance(settings.MP_MARKETPLACE_CONFIGURADO, bool)
+        self.assertIsInstance(settings.MP_CLIENT_ID, str)
+        self.assertIsInstance(settings.MP_CLIENT_SECRET, str)
+
+
+@override_settings(MP_TOKENS_CLAVES=[CLAVE_A])
+class CifradoTests(SimpleTestCase):
+    def test_ida_y_vuelta(self):
+        cifrado_ = cifrado.cifrar(ACCESS_FALSO)
+        self.assertIsInstance(cifrado_, str)
+        self.assertNotIn(ACCESS_FALSO, cifrado_)
+        self.assertNotIn("accesofalso", cifrado_)
+        self.assertEqual(cifrado.descifrar(cifrado_), ACCESS_FALSO)
+        # Fernet usa IV aleatorio: dos cifrados del mismo texto difieren.
+        self.assertNotEqual(cifrado.cifrar(ACCESS_FALSO), cifrado_)
+
+    def test_rotacion_con_dos_claves(self):
+        viejo = cifrado.cifrar(REFRESH_FALSO)  # cifrado con CLAVE_A
+        with override_settings(MP_TOKENS_CLAVES=[CLAVE_B, CLAVE_A]):
+            # La vieja sigue descifrando...
+            self.assertEqual(cifrado.descifrar(viejo), REFRESH_FALSO)
+            # ...y lo nuevo (y lo re-cifrado) queda con la primaria (B).
+            nuevo = cifrado.cifrar(REFRESH_FALSO)
+            recifrado = cifrado.recifrar(viejo)
+        with override_settings(MP_TOKENS_CLAVES=[CLAVE_B]):
+            self.assertEqual(cifrado.descifrar(nuevo), REFRESH_FALSO)
+            self.assertEqual(cifrado.descifrar(recifrado), REFRESH_FALSO)
+            with self.assertRaises(cifrado.TokenIlegible):
+                cifrado.descifrar(viejo)
+
+    def test_token_ilegible_sin_mostrar_el_valor(self):
+        with override_settings(MP_TOKENS_CLAVES=[CLAVE_B]):
+            ajeno = cifrado.cifrar(ACCESS_FALSO)
+        for valor in (ajeno, "basura", "", "ñ"):
+            with self.subTest(valor=valor[:10]):
+                with self.assertRaises(cifrado.TokenIlegible) as ctx:
+                    cifrado.descifrar(valor)
+                self.assertNotIn(ajeno, str(ctx.exception))
+                self.assertIsNone(ctx.exception.__cause__)
+                self.assertTrue(ctx.exception.__suppress_context__)
+        with self.assertRaises(cifrado.TokenIlegible):
+            cifrado.recifrar("basura")
+
+    @override_settings(MP_TOKENS_CLAVES=[])
+    def test_sin_clave_es_error_de_configuracion(self):
+        with self.assertRaises(ImproperlyConfigured):
+            cifrado.cifrar(ACCESS_FALSO)
+
+
+class OcultarTokensMarketplaceTests(SimpleTestCase):
+    @override_settings(MP_ACCESS_TOKEN="", MP_WEBHOOK_SECRET="", MP_CLIENT_SECRET="")
+    def test_oculta_access_y_refresh_tokens_con_pinta_de_mp(self):
+        texto = f"a={ACCESS_FALSO} t={TOKEN_PRUEBA} r={REFRESH_FALSO}"
+        self.assertEqual(ocultar_secretos(texto), f"a={OCULTO} t={OCULTO} r={OCULTO}")
+
+    @override_settings(MP_ACCESS_TOKEN="", MP_WEBHOOK_SECRET="", MP_CLIENT_SECRET="")
+    def test_no_tapa_textos_cortos_con_tg(self):
+        self.assertEqual(ocultar_secretos("Ver TG-12 y TEST-1"), "Ver TG-12 y TEST-1")
+
+    @override_settings(
+        MP_ACCESS_TOKEN="", MP_WEBHOOK_SECRET="",
+        MP_CLIENT_SECRET="secreto-de-la-app-9", MP_TOKENS_CLAVES=[CLAVE_A, CLAVE_B],
+    )
+    def test_oculta_client_secret_y_claves_configuradas(self):
+        texto = f"cs=secreto-de-la-app-9 k1={CLAVE_A} k2={CLAVE_B}"
+        self.assertEqual(ocultar_secretos(texto), f"cs={OCULTO} k1={OCULTO} k2={OCULTO}")
+
+
+@override_settings(MP_TOKENS_CLAVES=[CLAVE_A])
+class CuentaMercadoPagoTests(_ActoresMixin, TestCase):
+    def setUp(self):
+        self._crear_actores()
+        self.ahora = timezone.now()
+
+    def _crear_cuenta(self, expires_in=21600, ahora=None, **extra):
+        cuenta = CuentaMercadoPago(
+            psicologo=self.psicologo, mp_user_id="123456789", live_mode=False, **extra
+        )
+        cuenta.set_tokens(ACCESS_FALSO, REFRESH_FALSO, expires_in, ahora=ahora or self.ahora)
+        cuenta.save()
+        return cuenta
+
+    def test_set_tokens_cifra_y_calcula_vencimiento(self):
+        cuenta = self._crear_cuenta(expires_in=15552000)
+        cuenta.refresh_from_db()
+        self.assertEqual(cuenta.vence_en, self.ahora + timedelta(seconds=15552000))
+        for campo in (cuenta.access_token_cifrado, cuenta.refresh_token_cifrado):
+            self.assertNotIn("accesofalso", campo)
+            self.assertNotIn(REFRESH_FALSO, campo)
+        self.assertEqual(cuenta.access_token, ACCESS_FALSO)
+        self.assertEqual(cuenta.refresh_token, REFRESH_FALSO)
+        self.assertEqual(self.psicologo.cuenta_mercadopago, cuenta)
+
+    def test_set_tokens_rehabilita_una_cuenta_marcada(self):
+        cuenta = self._crear_cuenta(requiere_revincular=True, motivo_error="invalid_grant")
+        self.assertFalse(cuenta.requiere_revincular)
+        self.assertEqual(cuenta.motivo_error, "")
+
+    def test_set_tokens_acepta_expires_in_como_texto(self):
+        cuenta = self._crear_cuenta(expires_in="60")
+        self.assertEqual(cuenta.vence_en, self.ahora + timedelta(seconds=60))
+
+    def test_str_no_incluye_tokens(self):
+        cuenta = self._crear_cuenta()
+        texto = str(cuenta)
+        self.assertIn("123456789", texto)
+        for secreto in (ACCESS_FALSO, REFRESH_FALSO, cuenta.access_token_cifrado):
+            self.assertNotIn(secreto, texto)
+
+    def test_utilizable(self):
+        cuenta = self._crear_cuenta()
+        self.assertTrue(cuenta.utilizable)
+        cuenta.requiere_revincular = True
+        self.assertFalse(cuenta.utilizable)
+        vencida = self._crear_cuenta_vencida()
+        self.assertFalse(vencida.utilizable)
+
+    def _crear_cuenta_vencida(self):
+        otro = Psicologo.objects.create_user(
+            username="dr_vencido", email="dr_vencido@example.com", first_name="Vic",
+            last_name="Vencido", password="ClaveSegura123!", dni="61000091",
+            genero="otro", telefono="1100000091", matricula="MN-6091",
+        )
+        cuenta = CuentaMercadoPago(psicologo=otro, mp_user_id="999", live_mode=False)
+        cuenta.set_tokens(ACCESS_FALSO, REFRESH_FALSO, 60, ahora=self.ahora - timedelta(hours=1))
+        cuenta.save()
+        return cuenta
+
+    def test_cuenta_utilizable_de(self):
+        self.assertIsNone(cuenta_utilizable_de(self.psicologo))
+        cuenta = self._crear_cuenta()
+        self.assertEqual(cuenta_utilizable_de(self.psicologo), cuenta)
+        cuenta.requiere_revincular = True
+        cuenta.motivo_error = "invalid_grant"
+        cuenta.save()
+        self.assertIsNone(cuenta_utilizable_de(self.psicologo))
+        vencida = self._crear_cuenta_vencida()
+        self.assertIsNone(cuenta_utilizable_de(vencida.psicologo))
+
+    def test_mp_user_id_unico(self):
+        self._crear_cuenta()
+        otro = Psicologo.objects.create_user(
+            username="dr_dup", email="dr_dup@example.com", first_name="Dup",
+            last_name="Licado", password="ClaveSegura123!", dni="61000092",
+            genero="otro", telefono="1100000092", matricula="MN-6092",
+        )
+        cuenta = CuentaMercadoPago(psicologo=otro, mp_user_id="123456789", live_mode=False)
+        cuenta.set_tokens(ACCESS_FALSO, REFRESH_FALSO, 60)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            cuenta.save()
+
+    def test_token_ilegible_con_otra_clave(self):
+        cuenta = self._crear_cuenta()
+        with override_settings(MP_TOKENS_CLAVES=[CLAVE_B]):
+            with self.assertRaises(cifrado.TokenIlegible):
+                cuenta.access_token
+
+    def test_pago_nuevos_campos_por_defecto(self):
+        pago = Pago.objects.create(
+            turno=self._crear_turno(), psicologo=self.psicologo, monto=Decimal("1000"),
+        )
+        pago.refresh_from_db()
+        self.assertEqual(pago.comision, Decimal("0"))
+        self.assertEqual(pago.mp_collector_id, "")
+
+
+class CuentaMercadoPagoAdminTests(_ActoresMixin, TestCase):
+    @override_settings(MP_TOKENS_CLAVES=[CLAVE_A])
+    def test_admin_no_muestra_tokens_cifrados_y_es_solo_lectura(self):
+        from django.contrib.auth import get_user_model
+
+        self._crear_actores()
+        cuenta = CuentaMercadoPago(psicologo=self.psicologo, mp_user_id="555", live_mode=True)
+        cuenta.set_tokens(ACCESS_FALSO, REFRESH_FALSO, 3600)
+        cuenta.save()
+        admin_user = get_user_model().objects.create_superuser(
+            username="admin_mp", email="admin_mp@example.com", password="ClaveSegura123!",
+        )
+        self.client.force_login(admin_user)
+        url = reverse("admin:pagos_cuentamercadopago_change", args=[cuenta.pk])
+        respuesta = self.client.get(url)
+        self.assertEqual(respuesta.status_code, 200)
+        contenido = respuesta.content.decode()
+        self.assertIn("555", contenido)
+        for secreto in (cuenta.access_token_cifrado, cuenta.refresh_token_cifrado, ACCESS_FALSO, REFRESH_FALSO):
+            self.assertNotIn(secreto, contenido)
+        self.assertNotIn("access_token_cifrado", contenido)
+        self.assertEqual(
+            self.client.post(url, {"mp_user_id": "666"}).status_code, 403
+        )
+        cuenta.refresh_from_db()
+        self.assertEqual(cuenta.mp_user_id, "555")
+        self.assertEqual(
+            self.client.get(reverse("admin:pagos_cuentamercadopago_add")).status_code, 403
+        )

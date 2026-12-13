@@ -2,16 +2,20 @@
 
 Privacidad: acá no se guarda el payload de Mercado Pago, ni el email, el
 nombre o los datos de la tarjeta de quien paga. Solo los identificadores de
-MP, el estado y los montos.
+MP, el estado y los montos. Los tokens de la cuenta de MP de cada
+profesional se guardan solo cifrados (``CuentaMercadoPago``).
 """
 
+from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.utils import timezone
 
+from . import cifrado
 from .config import RETENCION_MINUTOS_MAX, RETENCION_MINUTOS_MIN
 
 CENTAVOS = Decimal("0.01")
@@ -137,6 +141,84 @@ def configuracion_de(psicologo):
     return ConfiguracionCobro.configuracion_de(psicologo)
 
 
+class CuentaMercadoPago(models.Model):
+    """The psychologist's own Mercado Pago account, linked by OAuth.
+
+    Payments for their appointments are collected into this account
+    (marketplace model: Psiquito only takes ``marketplace_fee``).
+
+    Privacy: the access and refresh tokens are stored ONLY encrypted
+    (``pagos.cifrado``) and are never logged, shown in the admin, or put in
+    exceptions or ``__str__``. ``motivo_error`` is a short code chosen by us,
+    never the token nor Mercado Pago's response body.
+    """
+
+    psicologo = models.OneToOneField(
+        "turnos.Psicologo",
+        on_delete=models.CASCADE,
+        related_name="cuenta_mercadopago",
+    )
+    # ``user_id`` de MP del profesional (el collector de sus pagos).
+    mp_user_id = models.CharField(max_length=32, unique=True)
+    access_token_cifrado = models.TextField()
+    refresh_token_cifrado = models.TextField()
+    vence_en = models.DateTimeField()
+    # False con credenciales de prueba (sandbox), True con las reales.
+    live_mode = models.BooleanField()
+    vinculada_en = models.DateTimeField(auto_now_add=True)
+    renovada_en = models.DateTimeField(null=True, blank=True)
+    # MP rechazó el refresh (revocó el permiso, etc.): el profesional tiene
+    # que volver a vincular la cuenta.
+    requiere_revincular = models.BooleanField(default=False)
+    # Código corto propio (p. ej. "invalid_grant"); nunca el token ni el body.
+    motivo_error = models.CharField(max_length=100, blank=True)
+
+    class Meta:
+        verbose_name = "cuenta de Mercado Pago"
+        verbose_name_plural = "cuentas de Mercado Pago"
+
+    def __str__(self):
+        return f"Cuenta de MP {self.mp_user_id} · {self.psicologo}"
+
+    @property
+    def access_token(self):
+        """Decrypted access token (raises ``cifrado.TokenIlegible``)."""
+        return cifrado.descifrar(self.access_token_cifrado)
+
+    @property
+    def refresh_token(self):
+        """Decrypted refresh token (raises ``cifrado.TokenIlegible``)."""
+        return cifrado.descifrar(self.refresh_token_cifrado)
+
+    def set_tokens(self, access_token, refresh_token, expires_in, ahora=None):
+        """Encrypt and store new tokens; ``vence_en`` = ahora + expires_in seconds.
+
+        Fresh tokens make the account usable again (clears
+        ``requiere_revincular`` and ``motivo_error``). Does not save, and does
+        not touch ``renovada_en``: the caller knows if it is a link or a
+        refresh.
+        """
+        ahora = ahora or timezone.now()
+        self.access_token_cifrado = cifrado.cifrar(access_token)
+        self.refresh_token_cifrado = cifrado.cifrar(refresh_token)
+        self.vence_en = ahora + timedelta(seconds=int(expires_in))
+        self.requiere_revincular = False
+        self.motivo_error = ""
+
+    @property
+    def utilizable(self):
+        """Whether payments can be created with it: not flagged, not expired."""
+        return not self.requiere_revincular and self.vence_en > timezone.now()
+
+
+def cuenta_utilizable_de(psicologo):
+    """The psychologist's usable Mercado Pago account, or ``None``."""
+    cuenta = CuentaMercadoPago.objects.filter(psicologo_id=psicologo.pk).first()
+    if cuenta is not None and cuenta.utilizable:
+        return cuenta
+    return None
+
+
 class Pago(models.Model):
     """A Mercado Pago charge (Checkout Pro preference) for an appointment.
 
@@ -202,6 +284,12 @@ class Pago(models.Model):
     # misma reserva, u otro monto o moneda): ``services.crear_pago_adicional``.
     # Sin índice propio: siempre se consulta junto con el turno o el psicólogo.
     es_adicional = models.BooleanField(default=False)
+    # Cuenta de MP que cobró (``collector_id`` del pago); se completa cuando
+    # MP informa el pago. Vacío en los pagos anteriores al marketplace.
+    mp_collector_id = models.CharField(max_length=32, blank=True)
+    # Comisión de Psiquito (``marketplace_fee``), calculada al crear el pago y
+    # guardada para que la preferencia sea siempre la misma.
+    comision = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0"))
 
     class Meta:
         ordering = ("-creado_en",)

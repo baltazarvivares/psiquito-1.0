@@ -5,8 +5,10 @@ recargar los settings. Los mensajes de error NUNCA incluyen el valor del
 token ni del secret: solo dicen qué variable revisar.
 """
 
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
+from cryptography.fernet import Fernet
 from django.core.exceptions import ImproperlyConfigured
 
 MP_ENTORNO_PRUEBA = "prueba"
@@ -24,6 +26,9 @@ STATEMENT_DESCRIPTOR_MAX = 22
 
 RETENCION_MINUTOS_MIN = 15
 RETENCION_MINUTOS_MAX = 60
+
+# Comisión de Psiquito (marketplace_fee), en porcentaje del monto cobrado.
+COMISION_PORCENTAJE_MAX = Decimal("50")
 
 
 def validar_config_mp(entorno, token, secret, permitir_app_usr=False):
@@ -123,6 +128,11 @@ def origenes_csrf_confiables(site_url, extra=()):
     if partes.scheme == "https" and partes.netloc:
         origenes.append(f"https://{partes.netloc}")
     for origen in extra:
+        if "*" in origen:
+            raise ImproperlyConfigured(
+                "CSRF_TRUSTED_ORIGINS no admite comodines (*): listá cada origen "
+                "completo (por ejemplo https://www.psiquito.com.ar)."
+            )
         if "://" not in origen:
             raise ImproperlyConfigured(
                 "Cada origen de CSRF_TRUSTED_ORIGINS tiene que incluir el esquema "
@@ -131,3 +141,79 @@ def origenes_csrf_confiables(site_url, extra=()):
         if origen not in origenes:
             origenes.append(origen)
     return origenes
+
+
+def validar_claves_tokens(valor):
+    """Parse MP_TOKENS_CLAVE: one or more comma-separated Fernet keys.
+
+    Returns the list of keys (empty if ``valor`` is empty). The first key
+    encrypts and all of them decrypt (key rotation, see ``pagos.cifrado``).
+    Raises ``ImproperlyConfigured`` if any item is not a valid Fernet key; the
+    message says which position, never the value.
+    """
+    claves = [clave.strip() for clave in (valor or "").split(",") if clave.strip()]
+    for posicion, clave in enumerate(claves, start=1):
+        try:
+            Fernet(clave)
+        except (ValueError, TypeError):
+            raise ImproperlyConfigured(
+                f"MP_TOKENS_CLAVE: la clave número {posicion} no es una clave "
+                "Fernet válida. Generá una con:\n"
+                '    python -c "from cryptography.fernet import Fernet; '
+                'print(Fernet.generate_key().decode())"'
+            ) from None
+    return claves
+
+
+def validar_comision_porcentaje(valor):
+    """Parse MP_COMISION_PORCENTAJE as a Decimal in [0, 50], max 2 decimals.
+
+    An empty value means no commission (``Decimal("0")``).
+    """
+    texto = (valor or "").strip() or "0"
+    try:
+        porcentaje = Decimal(texto)
+    except InvalidOperation:
+        raise ImproperlyConfigured(
+            "MP_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5)."
+        ) from None
+    if not porcentaje.is_finite():
+        raise ImproperlyConfigured(
+            "MP_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5)."
+        )
+    if not Decimal("0") <= porcentaje <= COMISION_PORCENTAJE_MAX:
+        raise ImproperlyConfigured(
+            f"MP_COMISION_PORCENTAJE debe estar entre 0 y {COMISION_PORCENTAJE_MAX}."
+        )
+    if porcentaje.as_tuple().exponent < -2 and porcentaje != porcentaje.quantize(Decimal("0.01")):
+        raise ImproperlyConfigured(
+            "MP_COMISION_PORCENTAJE puede tener hasta 2 decimales."
+        )
+    return porcentaje.quantize(Decimal("0.01"))
+
+
+def validar_marketplace(entorno, client_id, client_secret, webhook_secret, claves):
+    """Return whether the Mercado Pago marketplace is fully configured.
+
+    Complete means the application's ``client_id`` and ``client_secret``,
+    the webhook secret and at least one token key. Partially configured in
+    "prueba" just returns False (marketplace off). In "produccion", defining
+    any of the marketplace variables (client id, client secret, token key)
+    requires all of them: the error lists the missing variable names only.
+    """
+    requeridas = (
+        ("MP_CLIENT_ID", client_id),
+        ("MP_CLIENT_SECRET", client_secret),
+        ("MP_WEBHOOK_SECRET", webhook_secret),
+        ("MP_TOKENS_CLAVE", claves),
+    )
+    faltan = [nombre for nombre, valor in requeridas if not valor]
+    if not faltan:
+        return True
+    alguna_definida = bool(client_id or client_secret or claves)
+    if entorno == MP_ENTORNO_PRODUCCION and alguna_definida:
+        raise ImproperlyConfigured(
+            'Con MP_ENTORNO="produccion", para cobrar como marketplace hay que '
+            f"definir también: {', '.join(faltan)}."
+        )
+    return False
