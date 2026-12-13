@@ -19,7 +19,7 @@ dd50519 Pagos marketplace (M1): cuenta de MP por profesional, cifrado y comisió
 51c391f Base de datos: PostgreSQL obligatorio
 233cc76 Pagos marketplace (M3): cada cobro usa la cuenta del profesional
 bf406b9 Pagos marketplace (M4): guía de cobros y arreglos de la revisión de M3
-M5      Pagos marketplace (M5): cierre (bloqueos de desvincular, recifrar tokens, NOWAIT)
+8380ae7 Pagos marketplace (M5): cierre (bloqueos de desvincular, recifrar tokens, NOWAIT)
 ```
 
 Contenido:
