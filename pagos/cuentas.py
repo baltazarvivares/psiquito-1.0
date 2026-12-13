@@ -107,6 +107,15 @@ NO_UTILIZABLE_REQUIERE_REVINCULAR = "requiere_revincular"
 NO_UTILIZABLE_VENCIDA = "vencida"
 NO_UTILIZABLE_DESVINCULADA = "desvinculada"
 NO_UTILIZABLE_ILEGIBLE = "ilegible"
+# ``motivo_error`` de una cuenta que MP confirmó desautorizada (mp-connect).
+MOTIVO_DESAUTORIZADA = "desautorizada"
+
+# Resultados de ``verificar_desautorizacion``.
+DESAUTORIZACION_SIN_CUENTA = "sin_cuenta"
+DESAUTORIZACION_YA_NO_UTILIZABLE = "ya_no_utilizable"
+DESAUTORIZACION_SIGUE_VALIDA = "sigue_valida"
+DESAUTORIZACION_NO_VERIFICABLE = "no_verificable"
+DESAUTORIZACION_MARCADA = "marcada"
 
 
 class ErrorCuentaMP(Exception):
@@ -177,9 +186,25 @@ def iniciar_vinculacion(request):
     return f"{URL_AUTORIZACION}?{urlencode(parametros)}"
 
 
-def descartar_vinculacion_en_curso(request):
-    """Forget the state/verifier of the link in progress (e.g. the user cancelled)."""
+def descartar_vinculacion_en_curso(request, state):
+    """Forget the link in progress, only if ``state`` is the session's current one.
+
+    For Mercado Pago's ``?error=`` redirect (e.g. the professional
+    cancelled): a stray or forged ``?error=`` with another (or no) state
+    must not cancel a link the professional has open in another tab.
+    Constant-time comparison. Returns whether it was discarded.
+    """
+    datos = request.session.get(SESION_VINCULACION)
+    esperado = datos.get("state") if isinstance(datos, dict) else None
+    if not (
+        isinstance(esperado, str)
+        and isinstance(state, str)
+        and state
+        and hmac.compare_digest(esperado.encode("utf-8"), state.encode("utf-8"))
+    ):
+        return False
     request.session.pop(SESION_VINCULACION, None)
+    return True
 
 
 def _validar_state(request, state, ahora_ts=None):
@@ -418,7 +443,7 @@ def token_de(cuenta, ahora=None):
     try:
         actual, _renovada = _renovar(cuenta.pk, ahora)
     except mp.ErrorMP as exc:
-        cuenta.refresh_from_db()
+        _releer_o_desvinculada(cuenta)
         if cuenta.vence_en > ahora and not cuenta.requiere_revincular:
             logger.warning(
                 "No se pudo renovar el token de la cuenta de MP %s (%s): se usa el actual, "
@@ -427,12 +452,24 @@ def token_de(cuenta, ahora=None):
             )
             return _descifrar_access(cuenta)
         raise CuentaNoUtilizable(MENSAJE_CUENTA_VENCIDA, NO_UTILIZABLE_VENCIDA) from None
-    except CuentaNoUtilizable:
-        if CuentaMercadoPago.objects.filter(pk=cuenta.pk).exists():
-            cuenta.refresh_from_db()
+    except CuentaNoUtilizable as exc:
+        if exc.codigo != NO_UTILIZABLE_DESVINCULADA:
+            _releer_o_desvinculada(cuenta)
         raise
-    cuenta.refresh_from_db()
+    _releer_o_desvinculada(cuenta)
     return _descifrar_access(actual)
+
+
+def _releer_o_desvinculada(cuenta):
+    """``cuenta.refresh_from_db()``; if it was deleted meanwhile, ``CuentaNoUtilizable``.
+
+    The professional may unlink the account (another tab) between a failed
+    refresh and this re-read.
+    """
+    try:
+        cuenta.refresh_from_db()
+    except CuentaMercadoPago.DoesNotExist:
+        raise CuentaNoUtilizable(MENSAJE_SIN_CUENTA, NO_UTILIZABLE_DESVINCULADA) from None
 
 
 def marcar_requiere_revincular(cuenta, motivo):
@@ -467,6 +504,74 @@ def marcar_requiere_revincular(cuenta, motivo):
             if psicologo is not None:
                 avisar_cuenta_mp_requiere_revincular(psicologo)
     return bool(cambiadas)
+
+
+def verificar_desautorizacion(mp_user_id):
+    """Check with Mercado Pago whether the linked account ``mp_user_id`` was deauthorized.
+
+    For the "mp-connect" notification (the professional revoked Psiquito's
+    permission from their MP account). The notification body is NOT
+    trusted: the account's token is tried (``mp.token_sigue_valido``) and
+    only if MP rejects it (401/403) the account is flagged
+    (``marcar_requiere_revincular``, motivo "desautorizada", one email).
+    Returns one of the ``DESAUTORIZACION_*`` codes:
+
+    - ``SIN_CUENTA``: no linked account with that user id (ignored).
+    - ``YA_NO_UTILIZABLE``: already flagged, or ``token_de`` could not
+      give a token (e.g. the refresh got ``invalid_grant``: flagged there).
+    - ``SIGUE_VALIDA``: MP still accepts the token (ignored).
+    - ``NO_VERIFICABLE``: MP did not answer clearly (retry later).
+    - ``MARCADA``: flagged now (or by a concurrent call).
+    """
+    cuenta = CuentaMercadoPago.objects.filter(mp_user_id=str(mp_user_id)).first()
+    if cuenta is None:
+        return DESAUTORIZACION_SIN_CUENTA
+    if cuenta.requiere_revincular:
+        return DESAUTORIZACION_YA_NO_UTILIZABLE
+    try:
+        access_token = token_de(cuenta)
+    except CuentaNoUtilizable:
+        return DESAUTORIZACION_YA_NO_UTILIZABLE
+    valido = mp.token_sigue_valido(access_token)
+    if valido is None:
+        return DESAUTORIZACION_NO_VERIFICABLE
+    if valido:
+        logger.info(
+            "Aviso de desautorización de la cuenta de MP %s, pero su token sigue valiendo: "
+            "se ignora.",
+            cuenta.pk,
+        )
+        return DESAUTORIZACION_SIGUE_VALIDA
+    marcar_requiere_revincular(cuenta, MOTIVO_DESAUTORIZADA)
+    return DESAUTORIZACION_MARCADA
+
+
+# --- ¿Puede cobrar? (configuración del cobro online) ---
+
+MENSAJE_COBRO_SIN_CUENTA = (
+    "Vinculá tu cuenta de Mercado Pago (en \"Tu cuenta de Mercado Pago\", más "
+    "arriba) para cobrar las reservas online. Mientras tanto solo podés elegir "
+    "\"Sin pago\"."
+)
+MENSAJE_COBRO_REVINCULAR = (
+    "Tu cuenta de Mercado Pago necesita volver a vincularse para cobrar las "
+    "reservas online. Mientras tanto solo podés elegir \"Sin pago\"."
+)
+
+
+def motivo_no_puede_cobrar(psicologo):
+    """Why the professional cannot charge online bookings now, or ``None``.
+
+    No linked account -> ``MENSAJE_COBRO_SIN_CUENTA``; an account that is
+    flagged or expired (not ``utilizable``) -> ``MENSAJE_COBRO_REVINCULAR``.
+    Only reads the database (no token refresh).
+    """
+    cuenta = CuentaMercadoPago.objects.filter(psicologo_id=psicologo.pk).first()
+    if cuenta is None:
+        return MENSAJE_COBRO_SIN_CUENTA
+    if not cuenta.utilizable:
+        return MENSAJE_COBRO_REVINCULAR
+    return None
 
 
 # --- Desvinculación ---

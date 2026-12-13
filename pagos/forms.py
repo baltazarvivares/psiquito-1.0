@@ -4,7 +4,12 @@ from django import forms
 
 from turnos.templatetags.formato import formato_pesos_ui
 
-from .models import ConfiguracionCobro, Pago, cuenta_utilizable_de
+from .cuentas import (  # noqa: F401 - los mensajes se re-exportan (tests)
+    MENSAJE_COBRO_REVINCULAR,
+    MENSAJE_COBRO_SIN_CUENTA,
+    motivo_no_puede_cobrar,
+)
+from .models import ConfiguracionCobro, Pago
 from .panel import FILTRO_A_DEVOLVER
 from .services import saldo_a_devolver
 
@@ -163,27 +168,22 @@ class MarcarRevisadoForm(forms.Form):
 # --- Configuración del cobro online ---
 
 
-MENSAJE_COBRO_SIN_CUENTA = (
-    "Para cobrar las reservas online primero vinculá tu cuenta de Mercado Pago "
-    "(en \"Tu cuenta de Mercado Pago\", más arriba). Mientras tanto solo podés "
-    "elegir \"Sin pago\"."
-)
-
-
 class ConfiguracionCobroForm(forms.ModelForm):
     """The professional's own ``ConfiguracionCobro`` (validated by the model's ``clean``).
 
     A mode other than "sin_pago" needs a usable linked Mercado Pago account
-    (``cuenta_utilizable_de``): the payments go to that account.
+    (``cuentas.motivo_no_puede_cobrar``: one message without an account,
+    another for one that has to be linked again): the payments go to that
+    account. ``services.guardar_configuracion_cobro`` checks it again under
+    the professional's lock.
     """
 
     def clean_modo(self):
         modo = self.cleaned_data["modo"]
-        if (
-            modo != ConfiguracionCobro.MODO_SIN_PAGO
-            and cuenta_utilizable_de(self.instance.psicologo) is None
-        ):
-            raise forms.ValidationError(MENSAJE_COBRO_SIN_CUENTA)
+        if modo != ConfiguracionCobro.MODO_SIN_PAGO:
+            motivo = motivo_no_puede_cobrar(self.instance.psicologo)
+            if motivo:
+                raise forms.ValidationError(motivo)
         return modo
 
     class Meta:

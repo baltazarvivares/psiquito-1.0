@@ -25,7 +25,6 @@ from pagos.config import (
     validar_comision_porcentaje,
     validar_config_mp,
     validar_entero,
-    validar_marketplace,
     validar_site_url_produccion,
     validar_site_url_sin_debug,
     validar_statement_descriptor,
@@ -257,26 +256,18 @@ except ValueError as exc:
 if RESERVA_IP_PROXIES_CONFIABLES < 1:
     raise ImproperlyConfigured("RESERVA_IP_PROXIES_CONFIABLES debe ser 1 o más.")
 
-# Mercado Pago (Checkout Pro). Las validaciones están en pagos/config.py y
-# sus mensajes nunca muestran el token ni el secret.
-# MP_ENTORNO: "prueba" (default) o "produccion". En prueba el token tiene que
-# ser TEST-...; las credenciales APP_USR- de un usuario de prueba solo se
-# aceptan con MP_PERMITIR_APP_USR_EN_PRUEBA=true (así un token de producción
-# no se cuela por error en un entorno de prueba).
+# Mercado Pago (Checkout Pro, modelo marketplace). Las validaciones están en
+# pagos/config.py y sus mensajes nunca muestran un secret ni una clave.
+# Cada profesional vincula SU cuenta de MP por OAuth y los pagos de sus
+# pacientes entran directo a esa cuenta; Psiquito cobra una comisión.
+# MP_ENTORNO: "prueba" (default) o "produccion".
 MP_ENTORNO = os.getenv("MP_ENTORNO", "prueba").strip().lower() or "prueba"
-MP_ACCESS_TOKEN = os.getenv("MP_ACCESS_TOKEN", "").strip()
+# Clave secreta de las notificaciones (webhooks) de la aplicación de MP.
 MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET", "").strip()
-MP_PERMITIR_APP_USR_EN_PRUEBA = env_bool("MP_PERMITIR_APP_USR_EN_PRUEBA", False)
-# Sin token o sin secret los cobros quedan deshabilitados (todo sigue
-# funcionando como "sin pago").
-MP_HABILITADO = validar_config_mp(
-    MP_ENTORNO, MP_ACCESS_TOKEN, MP_WEBHOOK_SECRET, MP_PERMITIR_APP_USR_EN_PRUEBA
-)
-# Marketplace: cada profesional vincula su cuenta de MP por OAuth y Psiquito
-# cobra una comisión. MP_CLIENT_ID / MP_CLIENT_SECRET son de la aplicación
-# de Psiquito en el panel de MP. MP_TOKENS_CLAVE: una o varias claves Fernet
-# separadas por coma para cifrar los tokens de cada profesional; la primera
-# cifra y todas descifran (para rotarla, agregá la nueva adelante).
+# MP_CLIENT_ID / MP_CLIENT_SECRET son de la aplicación de Psiquito en el
+# panel de MP. MP_TOKENS_CLAVE: una o varias claves Fernet separadas por coma
+# para cifrar los tokens de cada profesional; la primera cifra y todas
+# descifran (para rotarla, agregá la nueva adelante).
 # MP_COMISION_PORCENTAJE: comisión de Psiquito, de 0 (default) a 50.
 MP_CLIENT_ID = os.getenv("MP_CLIENT_ID", "").strip()
 MP_CLIENT_SECRET = os.getenv("MP_CLIENT_SECRET", "").strip()
@@ -284,11 +275,16 @@ MP_TOKENS_CLAVES = validar_claves_tokens(os.getenv("MP_TOKENS_CLAVE", ""))
 MP_COMISION_PORCENTAJE = validar_comision_porcentaje(
     os.getenv("MP_COMISION_PORCENTAJE", "0")
 )
-# En "prueba" con la configuración a medias queda apagado y avisa al arrancar
-# (warning con los NOMBRES de las variables que faltan); en "produccion" no arranca.
-MP_MARKETPLACE_CONFIGURADO = validar_marketplace(
+# Cobros habilitados = marketplace completo (client id + client secret +
+# webhook secret + clave de tokens). En "prueba" con la configuración a
+# medias quedan apagados y avisa al arrancar (warning con los NOMBRES de las
+# variables que faltan; todo sigue funcionando como "sin pago"); en
+# "produccion" falta cualquiera y no arranca.
+MP_HABILITADO = validar_config_mp(
     MP_ENTORNO, MP_CLIENT_ID, MP_CLIENT_SECRET, MP_WEBHOOK_SECRET, MP_TOKENS_CLAVES
 )
+# Mismo valor: la vinculación de cuentas (OAuth) necesita lo mismo que cobrar.
+MP_MARKETPLACE_CONFIGURADO = MP_HABILITADO
 # Texto que ve el paciente en el resumen de la tarjeta (máx. 22 caracteres).
 MP_STATEMENT_DESCRIPTOR = validar_statement_descriptor(
     os.getenv("MP_STATEMENT_DESCRIPTOR", "PSIQUITO").strip()

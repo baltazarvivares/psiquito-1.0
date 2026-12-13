@@ -26,7 +26,7 @@
   {% if cuenta_mp and not cuenta_mp_utilizable %}
     <div class="alert alert--error" role="alert">
       <span class="alert__icono" aria-hidden="true">⚠</span>
-      <span><strong>Tu cuenta de Mercado Pago necesita volver a vincularse.</strong> Mientras tanto no podés cobrar las reservas online. Tocá "Volver a vincular" en <a href="#titulo-cuenta-mp">Tu cuenta de Mercado Pago</a>.</span>
+      <span><strong>Tu cuenta de Mercado Pago necesita volver a vincularse.</strong> Mientras tanto no podés cobrar las reservas online.{% if mp_marketplace_configurado %} Tocá "Volver a vincular" en <a href="#titulo-cuenta-mp">Tu cuenta de Mercado Pago</a>.{% endif %}</span>
     </div>
   {% endif %}
 
@@ -37,7 +37,7 @@
     {% if cuenta_mp %}
       <dl class="datos-turno">
         <div><dt>Estado</dt><dd>{% if cuenta_mp_utilizable %}Vinculada{% else %}<strong>Requiere volver a vincular</strong>{% endif %}</dd></div>
-        <div><dt>Cuenta</dt><dd><span aria-label="Usuario de Mercado Pago terminado en {{ cuenta_mp.mp_user_id|slice:'-4:' }}">{{ cuenta_mp_user_id }}</span></dd></div>
+        <div><dt>Cuenta</dt><dd><span aria-hidden="true">{{ cuenta_mp_user_id }}</span><span class="visually-hidden">Usuario de Mercado Pago terminado en {{ cuenta_mp.mp_user_id|slice:'-4:' }}</span></dd></div>
         <div><dt>Vinculada el</dt><dd>{{ cuenta_mp.vinculada_en|date:"d/m/Y" }}</dd></div>
       </dl>
       <p class="secondary-cell">Lo que cobres por las reservas online entra a esta cuenta de Mercado Pago.</p>
@@ -73,7 +73,7 @@
               {% with field=desvincular_form.confirmar %}
                 <div class="field">
                   <label class="aceptar-politica" for="{{ field.id_for_label }}">
-                    <input type="checkbox" name="{{ field.html_name }}" id="{{ field.id_for_label }}" required>
+                    <input type="checkbox" name="{{ field.html_name }}" id="{{ field.id_for_label }}">
                     <span>{{ field.label }}</span>
                   </label>
                   {% if field.errors %}

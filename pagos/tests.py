@@ -31,49 +31,54 @@ TOKEN_PRUEBA = "TEST-0000000000000000-000000-ejemplofalso00000000000000-00000000
 TOKEN_APP_USR = "APP_USR-0000000000000000-000000-ejemplofalso00000000000000-000000000"
 
 
+CLAVE_CONFIG = "clave-fernet-de-prueba"  # validar_config_mp no la parsea (ya viene validada)
+
+
 class ValidarConfigMPTests(SimpleTestCase):
-    def test_sin_token_ni_secret_queda_deshabilitado_en_prueba(self):
-        self.assertFalse(validar_config_mp("prueba", "", ""))
+    def test_sin_nada_queda_deshabilitado_en_prueba(self):
+        self.assertFalse(validar_config_mp("prueba", "", "", "", []))
 
-    def test_token_sin_secret_queda_deshabilitado_en_prueba(self):
-        self.assertFalse(validar_config_mp("prueba", TOKEN_PRUEBA, ""))
+    def test_completo_habilita_en_los_dos_entornos(self):
+        for entorno in ("prueba", "produccion"):
+            with self.subTest(entorno=entorno):
+                self.assertTrue(
+                    validar_config_mp(entorno, "123", "client-secret", "secreto", [CLAVE_CONFIG])
+                )
 
-    def test_produccion_sin_token_o_sin_secret_es_error(self):
-        for token, secret in (("", ""), (TOKEN_APP_USR, ""), ("", "secreto")):
-            with self.assertRaises(ImproperlyConfigured) as ctx:
-                validar_config_mp("produccion", token, secret)
-            self.assertNotIn(TOKEN_APP_USR, str(ctx.exception))
-            self.assertNotIn("secreto", str(ctx.exception))
+    def test_incompleto_en_prueba_queda_deshabilitado_y_avisa(self):
+        from .config import ConfiguracionIncompletaWarning
 
-    def test_prueba_con_token_test_habilita(self):
-        self.assertTrue(validar_config_mp("prueba", TOKEN_PRUEBA, "secreto"))
+        with self.assertWarns(ConfiguracionIncompletaWarning):
+            self.assertFalse(validar_config_mp("prueba", "123", "", "secreto", [CLAVE_CONFIG]))
+        # Solo el secret del webhook (sin nada del marketplace): apagado, sin aviso.
+        self.assertFalse(validar_config_mp("prueba", "", "", "secreto", []))
+
+    def test_produccion_exige_todo_y_no_muestra_valores(self):
+        casos = (
+            ("", "", "", [], "MP_CLIENT_ID"),
+            ("", "", "secreto", [], "MP_CLIENT_SECRET"),
+            ("123", "client-secret", "", [CLAVE_CONFIG], "MP_WEBHOOK_SECRET"),
+            ("123", "client-secret", "secreto", [], "MP_TOKENS_CLAVE"),
+        )
+        for client_id, client_secret, secret, claves, falta in casos:
+            with self.subTest(falta=falta):
+                with self.assertRaises(ImproperlyConfigured) as ctx:
+                    validar_config_mp("produccion", client_id, client_secret, secret, claves)
+                mensaje = str(ctx.exception)
+                self.assertIn(falta, mensaje)
+                for valor in ("client-secret", "secreto", CLAVE_CONFIG):
+                    self.assertNotIn(valor, mensaje)
 
     def test_entorno_invalido(self):
         with self.assertRaises(ImproperlyConfigured):
-            validar_config_mp("sandbox", "", "")
+            validar_config_mp("sandbox", "", "", "", [])
 
-    def test_prueba_rechaza_app_usr_sin_permiso_y_no_muestra_el_token(self):
-        with self.assertRaises(ImproperlyConfigured) as ctx:
-            validar_config_mp("prueba", TOKEN_APP_USR, "secreto")
-        self.assertNotIn(TOKEN_APP_USR, str(ctx.exception))
-        self.assertNotIn("secreto", str(ctx.exception))
+    def test_settings_sin_cuenta_unica(self):
+        from django.conf import settings
 
-    def test_prueba_acepta_app_usr_con_permiso(self):
-        self.assertTrue(
-            validar_config_mp("prueba", TOKEN_APP_USR, "secreto", permitir_app_usr=True)
-        )
-
-    def test_prueba_rechaza_prefijo_desconocido(self):
-        with self.assertRaises(ImproperlyConfigured):
-            validar_config_mp("prueba", "otro-token", "secreto", permitir_app_usr=True)
-
-    def test_produccion_rechaza_token_test_y_no_lo_muestra(self):
-        with self.assertRaises(ImproperlyConfigured) as ctx:
-            validar_config_mp("produccion", TOKEN_PRUEBA, "secreto")
-        self.assertNotIn(TOKEN_PRUEBA, str(ctx.exception))
-
-    def test_produccion_acepta_app_usr(self):
-        self.assertTrue(validar_config_mp("produccion", TOKEN_APP_USR, "secreto"))
+        self.assertFalse(hasattr(settings, "MP_ACCESS_TOKEN"))
+        self.assertFalse(hasattr(settings, "MP_PERMITIR_APP_USR_EN_PRUEBA"))
+        self.assertEqual(settings.MP_HABILITADO, settings.MP_MARKETPLACE_CONFIGURADO)
 
     def test_statement_descriptor(self):
         self.assertEqual(validar_statement_descriptor("PSIQUITO"), "PSIQUITO")
@@ -126,7 +131,7 @@ class OcultarSecretosTests(SimpleTestCase):
         self.assertTrue(OcultarSecretosMP().filter(record))
         return record
 
-    @override_settings(MP_ACCESS_TOKEN="token-configurado-1", MP_WEBHOOK_SECRET="secreto-webhook-2")
+    @override_settings(MP_CLIENT_SECRET="token-configurado-1", MP_WEBHOOK_SECRET="secreto-webhook-2")
     def test_oculta_token_y_secret_configurados_en_mensaje_y_args(self):
         record = self._filtrar("token=%s secret=%s", ("token-configurado-1", "secreto-webhook-2"))
         mensaje = record.getMessage()
@@ -134,18 +139,18 @@ class OcultarSecretosTests(SimpleTestCase):
         self.assertNotIn("secreto-webhook-2", mensaje)
         self.assertEqual(mensaje, f"token={OCULTO} secret={OCULTO}")
 
-    @override_settings(MP_ACCESS_TOKEN="", MP_WEBHOOK_SECRET="")
+    @override_settings(MP_CLIENT_SECRET="", MP_WEBHOOK_SECRET="")
     def test_oculta_credenciales_con_pinta_de_mp_aunque_no_esten_configuradas(self):
         record = self._filtrar(f"Authorization: Bearer {TOKEN_PRUEBA} y {TOKEN_APP_USR}")
         mensaje = record.getMessage()
         self.assertNotIn("ejemplofalso", mensaje)
         self.assertEqual(mensaje, f"Authorization: Bearer {OCULTO} y {OCULTO}")
 
-    @override_settings(MP_ACCESS_TOKEN="", MP_WEBHOOK_SECRET="")
+    @override_settings(MP_CLIENT_SECRET="", MP_WEBHOOK_SECRET="")
     def test_no_toca_textos_normales(self):
         self.assertEqual(self._filtrar("Pago 3: TEST-1 pendiente").getMessage(), "Pago 3: TEST-1 pendiente")
 
-    @override_settings(MP_ACCESS_TOKEN="token-configurado-1", MP_WEBHOOK_SECRET="")
+    @override_settings(MP_CLIENT_SECRET="token-configurado-1", MP_WEBHOOK_SECRET="")
     def test_oculta_el_token_en_el_traceback(self):
         try:
             raise RuntimeError("fallo con token-configurado-1")
@@ -502,6 +507,18 @@ class CrearPagoTests(_ActoresMixin, TestCase):
             guardar_configuracion_cobro(config)
         self.assertFalse(ConfiguracionCobro.objects.exists())
         config.monto_fijo = Decimal("3000")
+        # Sin cuenta de MP vinculada no puede cobrar (revalidado al guardar).
+        with self.assertRaises(ValidationError) as ctx:
+            guardar_configuracion_cobro(config)
+        self.assertIn("modo", ctx.exception.message_dict)
+        self.assertFalse(ConfiguracionCobro.objects.exists())
+        from .models import CuentaMercadoPago
+
+        CuentaMercadoPago.objects.create(
+            psicologo=self.psicologo, mp_user_id="1", access_token_cifrado="-",
+            refresh_token_cifrado="-", vence_en=timezone.now() + timedelta(days=90),
+            live_mode=False,
+        )
         guardar_configuracion_cobro(config)
         self.assertTrue(ConfiguracionCobro.objects.filter(pk=config.pk).exists())
 
@@ -532,7 +549,10 @@ from django.urls import reverse  # noqa: E402
 from django.utils import timezone  # noqa: E402
 from mercadopago.errors import MercadoPagoError, MPServerError  # noqa: E402
 
+from cryptography.fernet import Fernet  # noqa: E402
+
 from . import mp  # noqa: E402
+from .models import CuentaMercadoPago  # noqa: E402
 from .services import (  # noqa: E402
     DETALLE_PREFERENCIA_CREADA,
     MAX_EDAD_TOKEN_PAGAR,
@@ -561,7 +581,7 @@ def _respuesta(status, cuerpo):
     return {"status": status, "response": cuerpo}
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA)
+@override_settings(MP_HABILITADO=True)
 class ClienteMPTests(SimpleTestCase):
     """``pagos.mp`` with the SDK mocked (never a real call)."""
 
@@ -584,7 +604,7 @@ class ClienteMPTests(SimpleTestCase):
             "sandbox_init_point": "https://sandbox.mercadopago.com.ar/checkout/v1/redirect?pref_id=123-abc",
         })
         self.assertEqual(
-            mp.crear_preferencia({"items": []}, "pref-7"), ("123-abc", INIT_POINT)
+            mp.crear_preferencia({"items": []}, "pref-7", access_token=TOKEN_QUE_SE_NOTA), ("123-abc", INIT_POINT)
         )
         datos, opciones = self.sdk.preference.return_value.create.call_args.args
         self.assertEqual(datos, {"items": []})
@@ -594,7 +614,7 @@ class ClienteMPTests(SimpleTestCase):
     def test_crear_preferencia_sin_init_point_es_error(self):
         self.sdk.preference.return_value.create.return_value = _respuesta(201, {"id": "1"})
         with self.assertRaises(mp.ErrorMPTransitorio):
-            mp.crear_preferencia({}, "pref-1")
+            mp.crear_preferencia({}, "pref-1", access_token=TOKEN_QUE_SE_NOTA)
 
     def test_clasificacion_por_status(self):
         casos = {
@@ -610,7 +630,7 @@ class ClienteMPTests(SimpleTestCase):
                 )
                 with self.assertLogs("pagos", "WARNING") as logs:
                     with self.assertRaises(clase) as ctx:
-                        mp.crear_preferencia({}, "pref-1")
+                        mp.crear_preferencia({}, "pref-1", access_token=TOKEN_QUE_SE_NOTA)
                 self.assertEqual(ctx.exception.status, status)
                 self.assertIn(str(status), str(ctx.exception))
                 self._assert_sin_token(ctx.exception, logs.output)
@@ -628,14 +648,14 @@ class ClienteMPTests(SimpleTestCase):
                 self.sdk.payment.return_value.get.side_effect = error
                 with self.assertLogs("pagos", "WARNING") as logs:
                     with self.assertRaises(clase) as ctx:
-                        mp.obtener_pago("99")
+                        mp.obtener_pago("99", access_token=TOKEN_QUE_SE_NOTA)
                 self._assert_sin_token(ctx.exception, logs.output)
 
     def test_mensaje_de_mp_truncado(self):
         self.sdk.payment.return_value.get.return_value = _respuesta(400, {"error": "x" * 500})
         with self.assertLogs("pagos", "WARNING"):
             with self.assertRaises(mp.ErrorMPPermanente) as ctx:
-                mp.obtener_pago("99")
+                mp.obtener_pago("99", access_token=TOKEN_QUE_SE_NOTA)
         self.assertLess(len(str(ctx.exception)), 200)
 
     def test_obtener_pago_devuelve_solo_los_campos_reducidos(self):
@@ -647,7 +667,7 @@ class ClienteMPTests(SimpleTestCase):
             "transaction_amount_refunded": 0,
             "payer": {"email": "alguien@example.com"}, "card": {"last_four_digits": "1234"},
         })
-        datos = mp.obtener_pago("99")
+        datos = mp.obtener_pago("99", access_token=TOKEN_QUE_SE_NOTA)
         self.assertEqual(set(datos), set(mp.CAMPOS_PAGO))
         self.assertEqual(datos["status"], "approved")
         self.assertNotIn("alguien@example.com", json.dumps(datos))
@@ -658,37 +678,37 @@ class ClienteMPTests(SimpleTestCase):
         })
         with self.assertLogs("pagos", "ERROR"):
             with self.assertRaises(mp.ErrorMPPermanente):
-                mp.obtener_pago("99")
+                mp.obtener_pago("99", access_token=TOKEN_QUE_SE_NOTA)
         # El id puede venir como número o como texto: lo que importa es el valor.
         self.sdk.payment.return_value.get.return_value = _respuesta(200, {"id": 99})
-        self.assertEqual(mp.obtener_pago("99")["id"], 99)
+        self.assertEqual(mp.obtener_pago("99", access_token=TOKEN_QUE_SE_NOTA)["id"], 99)
 
     def test_obtener_pago_404_es_permanente(self):
         self.sdk.payment.return_value.get.return_value = _respuesta(404, {"message": "not found"})
         with self.assertLogs("pagos", "WARNING"):
             with self.assertRaises(mp.ErrorMPPermanente):
-                mp.obtener_pago("99")
+                mp.obtener_pago("99", access_token=TOKEN_QUE_SE_NOTA)
 
     def test_reembolso_total_y_parcial(self):
         crear = self.sdk.refund.return_value.create
         crear.return_value = _respuesta(201, {"id": 5, "amount": 5000, "status": "approved", "source": {}})
         self.assertEqual(
-            mp.reembolsar("99", clave_idempotencia="dev-1"),
+            mp.reembolsar("99", clave_idempotencia="dev-1", access_token=TOKEN_QUE_SE_NOTA),
             {"id": 5, "amount": 5000, "status": "approved"},
         )
         payment_id, datos, opciones = crear.call_args.args
         self.assertEqual((payment_id, datos), ("99", None))
         self.assertEqual(opciones.custom_headers, {"x-idempotency-key": "dev-1"})
 
-        mp.reembolsar("99", Decimal("1234.565"), clave_idempotencia="dev-2")
+        mp.reembolsar("99", Decimal("1234.565"), clave_idempotencia="dev-2", access_token=TOKEN_QUE_SE_NOTA)
         self.assertEqual(crear.call_args.args[1], {"amount": 1234.57})
 
     @override_settings(MP_HABILITADO=False)
     def test_deshabilitado_no_llama_al_sdk(self):
         for llamada in (
-            lambda: mp.crear_preferencia({}, "pref-1"),
-            lambda: mp.obtener_pago("1"),
-            lambda: mp.reembolsar("1", clave_idempotencia="x"),
+            lambda: mp.crear_preferencia({}, "pref-1", access_token=TOKEN_QUE_SE_NOTA),
+            lambda: mp.obtener_pago("1", access_token=TOKEN_QUE_SE_NOTA),
+            lambda: mp.reembolsar("1", clave_idempotencia="x", access_token=TOKEN_QUE_SE_NOTA),
         ):
             with self.assertRaises(mp.ErrorMPPermanente) as ctx:
                 llamada()
@@ -696,11 +716,45 @@ class ClienteMPTests(SimpleTestCase):
         self.assertFalse(self.sdk.mock_calls)
 
 
+# Cuenta de MP vinculada de ``self.psicologo`` en los tests de cobro: su
+# user id (el collector de sus pagos) y la clave con la que se cifra su token
+# (por override_settings, no depende de MP_TOKENS_CLAVE del entorno).
+VENDEDOR = "777000111"
+CLAVE_TOKENS_TESTS = Fernet.generate_key().decode()
+REFRESH_VENDEDOR = "TG-0a0a0a0a0a0a0a0a0a0a0a0a-777000111"
+
+
 class _PagoPendienteMixin(_ActoresMixin):
-    """A "pendiente_pago" appointment with its "pendiente" 5000 deposit."""
+    """A "pendiente_pago" appointment with its "pendiente" 5000 deposit.
+
+    The psychologist has a linked Mercado Pago account (``self.cuenta_mp``,
+    user id ``VENDEDOR``, access token ``TOKEN_QUE_SE_NOTA``).
+    """
+
+    def _activar_clave_tokens(self):
+        if not getattr(self, "_clave_tokens_activa", False):
+            ajuste = override_settings(MP_TOKENS_CLAVES=[CLAVE_TOKENS_TESTS])
+            ajuste.enable()
+            self.addCleanup(ajuste.disable)
+            self._clave_tokens_activa = True
+
+    def _vincular_cuenta(
+        self, psicologo=None, mp_user_id=VENDEDOR, access_token=TOKEN_QUE_SE_NOTA,
+        vence_en_dias=150, requiere_revincular=False,
+    ):
+        self._activar_clave_tokens()
+        cuenta = CuentaMercadoPago(
+            psicologo=psicologo or self.psicologo, mp_user_id=mp_user_id, live_mode=False,
+        )
+        cuenta.set_tokens(access_token, REFRESH_VENDEDOR, 60)
+        cuenta.vence_en = timezone.now() + timedelta(days=vence_en_dias)
+        cuenta.requiere_revincular = requiere_revincular
+        cuenta.save()
+        return cuenta
 
     def _crear_reserva_pendiente(self, minutos=20, **extra_pago):
         self._crear_actores()
+        self.cuenta_mp = self._vincular_cuenta()
         self.turno = self._crear_turno(
             estado=Turno.ESTADO_PENDIENTE_PAGO,
             retenido_hasta=timezone.now() + timedelta(minutes=minutos),
@@ -879,7 +933,7 @@ class IniciarPagoTests(_PagoPendienteMixin, TestCase):
         self.assertEqual(self.pago.estado, Pago.ESTADO_RECHAZADO)
 
     def test_si_la_retencion_vence_durante_la_llamada_no_guarda(self):
-        def vencer(*_args):
+        def vencer(*_args, **_kwargs):
             Turno.objects.filter(pk=self.turno.pk).update(
                 retenido_hasta=timezone.now() - timedelta(seconds=1)
             )
@@ -1062,7 +1116,8 @@ class PantallaPagarTests(_PagoPendienteMixin, TestCase):
 
     def test_init_point_guardado_no_confiable_no_redirige(self):
         Pago.objects.filter(pk=self.pago.pk).update(
-            mp_preference_id="123-abc", mp_init_point="https://evil.example.com/checkout"
+            mp_preference_id="123-abc", mp_init_point="https://evil.example.com/checkout",
+            mp_collector_id=VENDEDOR,
         )
         self.client.force_login(self.paciente)
         with self.assertLogs("pagos", "ERROR"):
@@ -1297,7 +1352,7 @@ class FirmaWebhookTests(SimpleTestCase):
         self.assertEqual(ctx.exception.motivo, firma.MOTIVO_SIN_SECRET)
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA)
+@override_settings(MP_HABILITADO=True)
 class BuscarPagosMPTests(SimpleTestCase):
     def setUp(self):
         parche = mock.patch("pagos.mp._sdk")
@@ -1310,7 +1365,7 @@ class BuscarPagosMPTests(SimpleTestCase):
             "paging": {"total": 1},
             "results": [{"id": 9, "status": "approved", "payer": {"email": "x@example.com"}}],
         })
-        pagos = mp.buscar_pagos("uuid-1")
+        pagos = mp.buscar_pagos("uuid-1", access_token=TOKEN_QUE_SE_NOTA)
         self.assertEqual(pagos[0]["id"], 9)
         self.assertNotIn("payer", pagos[0])
         self.assertEqual(set(pagos[0]), set(mp.CAMPOS_PAGO))
@@ -1320,15 +1375,15 @@ class BuscarPagosMPTests(SimpleTestCase):
         buscar = self.sdk.payment.return_value.search
         buscar.return_value = _respuesta(500, {"message": "boom"})
         with self.assertRaises(mp.ErrorMPTransitorio):
-            mp.buscar_pagos("uuid-1")
+            mp.buscar_pagos("uuid-1", access_token=TOKEN_QUE_SE_NOTA)
         buscar.return_value = _respuesta(200, {"results": "no-es-lista"})
         with self.assertRaises(mp.ErrorMPTransitorio):
-            mp.buscar_pagos("uuid-1")
+            mp.buscar_pagos("uuid-1", access_token=TOKEN_QUE_SE_NOTA)
 
     @override_settings(MP_HABILITADO=False)
     def test_deshabilitado_no_llama_al_sdk(self):
         with self.assertRaises(mp.ErrorMPPermanente):
-            mp.buscar_pagos("uuid-1")
+            mp.buscar_pagos("uuid-1", access_token=TOKEN_QUE_SE_NOTA)
         self.assertFalse(self.sdk.mock_calls)
 
 
@@ -1353,9 +1408,14 @@ class _NotificacionesMPMixin(_PagoPendienteMixin):
             "date_last_updated": fecha,
             "date_approved": fecha if status == "approved" else None,
             "transaction_amount_refunded": 0,
+            "collector_id": int(VENDEDOR),
         }
         datos.update(extra)
         return datos
+
+    def _procesar(self, datos, *args, **kwargs):
+        """``conciliacion.procesar_pago_mp`` with the psychologist's linked account."""
+        return conciliacion.procesar_pago_mp(datos, self.cuenta_mp, *args, **kwargs)
 
     def _mails_paciente(self):
         return [m for m in mail.outbox if self.paciente.email in m.to]
@@ -1370,7 +1430,6 @@ class _NotificacionesMPMixin(_PagoPendienteMixin):
 
 @override_settings(
     MP_HABILITADO=True,
-    MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
     MP_WEBHOOK_SECRET=SECRET_WEBHOOK,
     MP_WEBHOOK_TOLERANCIA_SEGUNDOS=300,
     SITE_URL="https://psiquito.example.com",
@@ -1394,7 +1453,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
             v1 = firma.calcular_firma(secret, id_firmado, request_id, ts)
             x_signature = f"ts={ts},v1={v1}"
         if query is None:
-            query = f"?source_news=webhooks&data.id={payment_id}&type={tipo}"
+            query = f"?source_news=webhooks&vendedor={VENDEDOR}&data.id={payment_id}&type={tipo}"
         if cuerpo is None:
             cuerpo = json.dumps({
                 "action": "payment.updated", "api_version": "v1", "type": tipo,
@@ -1469,9 +1528,9 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
 
     def test_tipo_payment_en_el_cuerpo_se_procesa(self):
         self.obtener.return_value = self._datos_mp()
-        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}})
+        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}, "user_id": int(VENDEDOR)})
         self.assertEqual(self._notificar(query="?data.id=123", cuerpo=cuerpo).status_code, 200)
-        self.obtener.assert_called_once_with("123")
+        self.obtener.assert_called_once_with("123", access_token=TOKEN_QUE_SE_NOTA)
 
     def test_cuerpo_invalido_o_sin_data_id_es_400(self):
         self.assertEqual(self._notificar(cuerpo="{no es json").status_code, 400)
@@ -1511,7 +1570,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
     def test_aprobado_con_retencion_vigente_confirma_y_manda_un_mail(self):
         self.obtener.return_value = self._datos_mp()
         self.assertEqual(self._notificar().status_code, 200)
-        self.obtener.assert_called_once_with("123")
+        self.obtener.assert_called_once_with("123", access_token=TOKEN_QUE_SE_NOTA)
         self._refrescar()
         self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
@@ -1585,7 +1644,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.assertEqual(EventoPago.objects.count(), eventos)
         # Y procesando los mismos datos directo (p. ej. el rescate).
         self.assertEqual(
-            conciliacion.procesar_pago_mp(self._datos_mp()), conciliacion.RESULTADO_SIN_CAMBIOS
+            self._procesar(self._datos_mp()), conciliacion.RESULTADO_SIN_CAMBIOS
         )
         self.assertEqual(EventoPago.objects.count(), eventos)
 
@@ -1797,7 +1856,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.obtener.return_value = self._datos_mp("rejected", payment_id="123", segundos=600)
         self._notificar(payment_id="123")
         self.assertEqual(
-            conciliacion.procesar_pago_mp(
+            self._procesar(
                 self._datos_mp("cancelled", payment_id="124", segundos=480)
             ),
             conciliacion.RESULTADO_VIEJO,
@@ -1816,7 +1875,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
         self.assertEqual(EventoPago.objects.count(), eventos)
         self.assertEqual(
-            conciliacion.procesar_pago_mp(self._datos_mp("in_process", segundos=0)),
+            self._procesar(self._datos_mp("in_process", segundos=0)),
             conciliacion.RESULTADO_VIEJO,
         )
 
@@ -1876,7 +1935,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         )
         pago = Pago.objects.create(turno=otro, psicologo=self.psicologo, monto=Decimal("5000.00"))
         datos = self._datos_mp("cancelled", payment_id="555", external_reference=str(otro.uuid))
-        conciliacion.procesar_pago_mp(datos)
+        self._procesar(datos)
         pago.refresh_from_db()
         self.assertEqual(pago.estado, Pago.ESTADO_VENCIDO)
 
@@ -1939,7 +1998,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.obtener.return_value = self._datos_mp("in_process")
         self._notificar()
         self.assertEqual(
-            conciliacion.procesar_pago_mp(
+            self._procesar(
                 self._datos_mp("refunded", segundos=60, transaction_amount_refunded=5000.0)
             ),
             conciliacion.RESULTADO_TRANSICION_INVALIDA,
@@ -2048,7 +2107,6 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
 
 @override_settings(
     MP_HABILITADO=True,
-    MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
     SITE_URL="https://psiquito.example.com",
 )
 class ReconciliarPagosTests(_NotificacionesMPMixin, TestCase):
@@ -2067,7 +2125,7 @@ class ReconciliarPagosTests(_NotificacionesMPMixin, TestCase):
     def test_aplica_un_aprobado_perdido_con_la_misma_logica_que_el_webhook(self):
         self.buscar.return_value = [self._datos_mp()]
         salida, _ = self._correr()
-        self.buscar.assert_called_once_with(self.turno.uuid)
+        self.buscar.assert_called_once_with(self.turno.uuid, access_token=TOKEN_QUE_SE_NOTA)
         self.pago.refresh_from_db()
         self.turno.refresh_from_db()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
@@ -2106,7 +2164,7 @@ class ReconciliarPagosTests(_NotificacionesMPMixin, TestCase):
     def test_dos_pestanas_el_aprobado_mas_viejo_no_se_descarta(self):
         # El webhook ya aplicó el rechazo de la pestaña A (T+10); la
         # notificación del aprobado de la pestaña B (T+8) se perdió.
-        conciliacion.procesar_pago_mp(
+        self._procesar(
             self._datos_mp("rejected", payment_id="123", segundos=600)
         )
         self.pago.refresh_from_db()
@@ -2291,7 +2349,7 @@ class _PanelPagosMixin(_NotificacionesMPMixin):
 
     def _preparar_panel(self):
         self._preparar()
-        conciliacion.procesar_pago_mp(self._datos_mp())
+        self._procesar(self._datos_mp())
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
         self.assertIn(self.turno.estado, pagos_services.ESTADOS_TURNO_VIGENTE)
@@ -2335,7 +2393,7 @@ class _PanelPagosMixin(_NotificacionesMPMixin):
 REEMBOLSO_OK = {"id": 555, "amount": 5000.0, "status": "approved"}
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+@override_settings(MP_HABILITADO=True,
                    SITE_URL="https://psiquito.example.com")
 class PanelPagosAccesoTests(_PanelPagosMixin, TestCase):
     def setUp(self):
@@ -2413,7 +2471,7 @@ class PanelPagosAccesoTests(_PanelPagosMixin, TestCase):
         self.assertContains(respuesta, 'name="csrfmiddlewaretoken"')
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+@override_settings(MP_HABILITADO=True,
                    SITE_URL="https://psiquito.example.com")
 class PanelPagosFiltrosTests(_PanelPagosMixin, TestCase):
     def setUp(self):
@@ -2522,9 +2580,10 @@ class PanelPagosFiltrosTests(_PanelPagosMixin, TestCase):
         self.assertLessEqual(con_7, 8)
 
     def test_paginas_del_profesional_con_contador_tienen_tope_de_consultas(self):
-        # Detalle del pago (6 hoy) e inicio de la agenda (12 hoy, con la nav y
-        # el aviso de pagos): el contador es una sola consulta en ambas.
-        for url, tope in ((self._url_detalle(), 6), (reverse("turnos:agenda"), 12)):
+        # Detalle del pago (7 hoy, con la cuenta de MP que lo cobró) e inicio de
+        # la agenda (12 hoy, con la nav y el aviso de pagos): el contador es una
+        # sola consulta en ambas.
+        for url, tope in ((self._url_detalle(), 7), (reverse("turnos:agenda"), 12)):
             with self.subTest(url=url):
                 with CaptureQueriesContext(connection) as capturadas:
                     respuesta = self.client.get(url)
@@ -2561,7 +2620,7 @@ class PanelPagosFiltrosTests(_PanelPagosMixin, TestCase):
         self.assertContains(respuesta, reverse("pagos:panel"))
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+@override_settings(MP_HABILITADO=True,
                    SITE_URL="https://psiquito.example.com")
 class DevolucionManualTests(_PanelPagosMixin, TestCase):
     def setUp(self):
@@ -2583,7 +2642,8 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
         respuesta = self._devolver()
         self.assertRedirects(respuesta, self._url_detalle(), fetch_redirect_response=False)
         self.reembolsar.assert_called_once_with(
-            "123", None, clave_idempotencia=f"refund-{self.pago.pk}-0.00-5000.00"
+            "123", None, clave_idempotencia=f"refund-{self.pago.pk}-0.00-5000.00",
+            access_token=TOKEN_QUE_SE_NOTA,
         )
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
@@ -2610,7 +2670,8 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
     def test_devolucion_parcial_y_despues_el_resto(self):
         self._devolver(monto="2000")
         self.reembolsar.assert_called_once_with(
-            "123", Decimal("2000.00"), clave_idempotencia=f"refund-{self.pago.pk}-0.00-2000.00"
+            "123", Decimal("2000.00"), clave_idempotencia=f"refund-{self.pago.pk}-0.00-2000.00",
+            access_token=TOKEN_QUE_SE_NOTA,
         )
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO_PARCIAL)
@@ -2620,6 +2681,7 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
         self.reembolsar.assert_called_once_with(
             "123", Decimal("3000.00"),
             clave_idempotencia=f"refund-{self.pago.pk}-2000.00-3000.00",
+            access_token=TOKEN_QUE_SE_NOTA,
         )
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
@@ -2660,7 +2722,7 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
         claves = []
         resultados = []
 
-        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia, access_token):
             claves.append(clave_idempotencia)
             if len(claves) == 1:
                 # El segundo envío llega mientras MP responde al primero.
@@ -2754,7 +2816,7 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
     def test_webhook_refunded_despues_de_la_devolucion_total_no_duplica(self):
         self._devolver()
         eventos = EventoPago.objects.count()
-        resultado = conciliacion.procesar_pago_mp(self._datos_mp(
+        resultado = self._procesar(self._datos_mp(
             "refunded", segundos=60, transaction_amount_refunded=5000.0
         ))
         self.assertEqual(resultado, conciliacion.RESULTADO_SIN_CAMBIOS)
@@ -2766,7 +2828,7 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
     def test_webhook_de_devolucion_parcial_despues_de_la_manual_no_suma(self):
         self._devolver(monto="2000")
         eventos = EventoPago.objects.count()
-        conciliacion.procesar_pago_mp(self._datos_mp(
+        self._procesar(self._datos_mp(
             "approved", segundos=60, transaction_amount_refunded=2000.0,
             status_detail="partially_refunded",
         ))
@@ -2781,14 +2843,14 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
         self._refrescar()
         self.assertEqual(self.pago.monto_devuelto, Decimal("2000.00"))
         eventos = EventoPago.objects.count()
-        conciliacion.procesar_pago_mp(self._datos_mp(
+        self._procesar(self._datos_mp(
             "approved", segundos=60, transaction_amount_refunded=1000.0,
         ))
         self._refrescar()
         self.assertEqual(self.pago.monto_devuelto, Decimal("2000.00"))
         self.assertEqual(EventoPago.objects.count(), eventos)
         # Una devolución hecha después en MP (más plata) sí se aplica.
-        conciliacion.procesar_pago_mp(self._datos_mp(
+        self._procesar(self._datos_mp(
             "refunded", segundos=120, transaction_amount_refunded=5000.0,
         ))
         self._refrescar()
@@ -2796,9 +2858,9 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
         self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
 
     def test_si_el_webhook_registra_antes_que_la_vista_no_se_suma_dos_veces(self):
-        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia, access_token):
             # La notificación de MP llega antes de que la vista guarde.
-            conciliacion.procesar_pago_mp(self._datos_mp(
+            self._procesar(self._datos_mp(
                 "refunded", segundos=60, transaction_amount_refunded=5000.0
             ))
             return dict(REEMBOLSO_OK)
@@ -2826,8 +2888,8 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
     def test_otra_devolucion_registrada_mientras_tanto_se_suma_la_propia(self):
         # Mientras MP procesa la del panel (2000), llega la notificación de
         # OTRA devolución de 1000 hecha desde el sitio de MP.
-        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
-            conciliacion.procesar_pago_mp(self._datos_mp(
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia, access_token):
+            self._procesar(self._datos_mp(
                 "approved", segundos=60, transaction_amount_refunded=1000.0,
             ))
             return dict(REEMBOLSO_OK)
@@ -2847,8 +2909,8 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
     def test_cambio_que_no_cierra_no_suma_y_avisa_que_falta_la_confirmacion(self):
         # Pide 3000 y mientras tanto queda registrado 2500 devuelto: sumar
         # daría 5500 (> 5000), así que no se adivina el total.
-        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
-            conciliacion.procesar_pago_mp(self._datos_mp(
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia, access_token):
+            self._procesar(self._datos_mp(
                 "approved", segundos=60, transaction_amount_refunded=2500.0,
             ))
             return dict(REEMBOLSO_OK)
@@ -2868,7 +2930,7 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
     def test_transicion_invalida_en_el_paso_3_es_devolucion_no_permitida(self):
         # El pago quedó "devuelto" (terminal) sin cambiar el monto: una
         # devolución parcial ya no puede pasar a "devuelto_parcial".
-        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia, access_token):
             Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_DEVUELTO)
             return dict(REEMBOLSO_OK)
 
@@ -2897,7 +2959,7 @@ class DevolucionManualTests(_PanelPagosMixin, TestCase):
         self.assertContains(detalle, "de hasta $ 5.000.")
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+@override_settings(MP_HABILITADO=True,
                    SITE_URL="https://psiquito.example.com")
 class MarcarDevueltoFueraDeMPTests(_PanelPagosMixin, TestCase):
     def setUp(self):
@@ -2966,7 +3028,7 @@ class MarcarDevueltoFueraDeMPTests(_PanelPagosMixin, TestCase):
         )
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+@override_settings(MP_HABILITADO=True,
                    SITE_URL="https://psiquito.example.com")
 class MediacionCierreTests(_PanelPagosMixin, TestCase):
     def setUp(self):
@@ -2974,25 +3036,25 @@ class MediacionCierreTests(_PanelPagosMixin, TestCase):
 
     def test_aprobado_despues_de_la_disputa_la_cierra_y_otra_disputa_se_registra(self):
         with self.assertLogs("pagos", "WARNING"):
-            conciliacion.procesar_pago_mp(self._datos_mp("in_mediation", segundos=60))
+            self._procesar(self._datos_mp("in_mediation", segundos=60))
         self.assertTrue(conciliacion.mediacion_abierta(self.pago))
         self.assertIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
-        conciliacion.procesar_pago_mp(self._datos_mp("approved", segundos=120))
+        self._procesar(self._datos_mp("approved", segundos=120))
         self.assertFalse(conciliacion.mediacion_abierta(self.pago))
         cierres = self._eventos(detalle=conciliacion.DETALLE_MEDIACION_CERRADA)
         self.assertEqual(cierres.count(), 1)
         self.assertNotIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
         # Repetida: no suma otro cierre.
-        conciliacion.procesar_pago_mp(self._datos_mp("approved", segundos=130))
+        self._procesar(self._datos_mp("approved", segundos=130))
         self.assertEqual(cierres.count(), 1)
         # Una disputa nueva se vuelve a registrar.
         with self.assertLogs("pagos", "WARNING"):
-            conciliacion.procesar_pago_mp(self._datos_mp("in_mediation", segundos=180))
+            self._procesar(self._datos_mp("in_mediation", segundos=180))
         self.assertEqual(self._eventos(detalle=conciliacion.DETALLE_MEDIACION).count(), 2)
         self.assertTrue(conciliacion.mediacion_abierta(self.pago))
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+@override_settings(MP_HABILITADO=True,
                    SITE_URL="https://psiquito.example.com")
 class MarcarRevisadoTests(_PanelPagosMixin, TestCase):
     def setUp(self):
@@ -3000,7 +3062,7 @@ class MarcarRevisadoTests(_PanelPagosMixin, TestCase):
 
     def _abrir_disputa(self, segundos=60):
         with self.assertLogs("pagos", "WARNING"):
-            conciliacion.procesar_pago_mp(self._datos_mp("in_mediation", segundos=segundos))
+            self._procesar(self._datos_mp("in_mediation", segundos=segundos))
 
     def _revisar(self, pago=None, detalle="", confirmar=True):
         datos = {"detalle": detalle}
@@ -3036,10 +3098,10 @@ class MarcarRevisadoTests(_PanelPagosMixin, TestCase):
         self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 0)
         self.assertNotContains(self.client.get(self._url_detalle()), "Marcar como revisado")
         # La disputa sigue abierta en MP: una notificación repetida no la reabre.
-        conciliacion.procesar_pago_mp(self._datos_mp("in_mediation", segundos=90))
+        self._procesar(self._datos_mp("in_mediation", segundos=90))
         self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 0)
         # MP la cierra y abre otra: vuelve a "A devolver".
-        conciliacion.procesar_pago_mp(self._datos_mp("approved", segundos=120))
+        self._procesar(self._datos_mp("approved", segundos=120))
         self._abrir_disputa(segundos=180)
         self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 1)
 
@@ -3117,7 +3179,7 @@ class MarcarRevisadoTests(_PanelPagosMixin, TestCase):
         self.assertFalse(self._revisiones().exists())
 
 
-@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+@override_settings(MP_HABILITADO=True,
                    SITE_URL="https://psiquito.example.com")
 class ContracargoSobreDevueltoTests(_PanelPagosMixin, TestCase):
     def setUp(self):
@@ -3127,7 +3189,7 @@ class ContracargoSobreDevueltoTests(_PanelPagosMixin, TestCase):
         self.addCleanup(parche.stop)
 
     def _contracargo(self, segundos, **extra):
-        return conciliacion.procesar_pago_mp(self._datos_mp("charged_back", segundos=segundos, **extra))
+        return self._procesar(self._datos_mp("charged_back", segundos=segundos, **extra))
 
     def _marcas(self):
         return self._eventos(detalle__startswith=conciliacion.DETALLE_CONTRACARGO_SOBRE_DEVUELTO)
@@ -3432,17 +3494,17 @@ class CifradoTests(SimpleTestCase):
 
 
 class OcultarTokensMarketplaceTests(SimpleTestCase):
-    @override_settings(MP_ACCESS_TOKEN="", MP_WEBHOOK_SECRET="", MP_CLIENT_SECRET="")
+    @override_settings(MP_WEBHOOK_SECRET="", MP_CLIENT_SECRET="")
     def test_oculta_access_y_refresh_tokens_con_pinta_de_mp(self):
         texto = f"a={ACCESS_FALSO} t={TOKEN_PRUEBA} r={REFRESH_FALSO}"
         self.assertEqual(ocultar_secretos(texto), f"a={OCULTO} t={OCULTO} r={OCULTO}")
 
-    @override_settings(MP_ACCESS_TOKEN="", MP_WEBHOOK_SECRET="", MP_CLIENT_SECRET="")
+    @override_settings(MP_WEBHOOK_SECRET="", MP_CLIENT_SECRET="")
     def test_no_tapa_textos_cortos_con_tg(self):
         self.assertEqual(ocultar_secretos("Ver TG-12 y TEST-1"), "Ver TG-12 y TEST-1")
 
     @override_settings(
-        MP_ACCESS_TOKEN="", MP_WEBHOOK_SECRET="",
+        MP_WEBHOOK_SECRET="",
         MP_CLIENT_SECRET="secreto-de-la-app-9", MP_TOKENS_CLAVES=[CLAVE_A, CLAVE_B],
     )
     def test_oculta_client_secret_y_claves_configuradas(self):
@@ -3592,7 +3654,7 @@ from django.core.management.base import CommandError  # noqa: E402
 from django.utils.html import escape  # noqa: E402
 
 from . import cuentas  # noqa: E402
-from .forms import MENSAJE_COBRO_SIN_CUENTA  # noqa: E402
+from .forms import MENSAJE_COBRO_REVINCULAR, MENSAJE_COBRO_SIN_CUENTA  # noqa: E402
 
 CLIENT_SECRET_QUE_SE_NOTA = "CLIENT-SECRET-QUE-NO-DEBE-VERSE-987654"
 # Si el code o el state aparecieran en un log o un mensaje, el test lo nota.
@@ -3603,7 +3665,7 @@ REFRESH_REVOCADO = "TG-7b7b7b7b7b7b7b7b7b7b7b7b-777"
 REDIRECT_URI = "https://psiquito.example.com/pagos/mercadopago/callback/"
 MARKETPLACE = {
     "MP_MARKETPLACE_CONFIGURADO": True,
-    # El marketplace no depende de MP_HABILITADO (cuenta única).
+    # Vincular cuentas depende de MP_MARKETPLACE_CONFIGURADO, no de MP_HABILITADO.
     "MP_HABILITADO": False,
     "MP_CLIENT_ID": "1234567890",
     "MP_CLIENT_SECRET": CLIENT_SECRET_QUE_SE_NOTA,
@@ -4347,15 +4409,26 @@ class CobroOnlineCuentaMPTests(_CuentaMPMixin, TestCase):
         self.assertContains(self.client.get(self.url), "Volver a vincular")
 
     def test_form_rechaza_cobrar_sin_cuenta_utilizable(self):
-        for preparar in (lambda: None, lambda: self._crear_cuenta(requiere_revincular=True)):
+        # Sin cuenta, y con una que hay que volver a vincular (marcada o vencida):
+        # mensajes distintos.
+        casos = (
+            (lambda: None, MENSAJE_COBRO_SIN_CUENTA),
+            (lambda: self._crear_cuenta(requiere_revincular=True), MENSAJE_COBRO_REVINCULAR),
+            (
+                lambda: CuentaMercadoPago.objects.filter(psicologo=self.psicologo).update(
+                    requiere_revincular=False, vence_en=timezone.now() - timedelta(days=1)
+                ),
+                MENSAJE_COBRO_REVINCULAR,
+            ),
+        )
+        self.assertNotEqual(MENSAJE_COBRO_SIN_CUENTA, MENSAJE_COBRO_REVINCULAR)
+        for preparar, mensaje in casos:
             preparar()
             for modo in ("sena_fija", "sena_porcentaje", "total"):
-                with self.subTest(modo=modo):
+                with self.subTest(modo=modo, mensaje=mensaje[:20]):
                     respuesta = self._post_config(modo, porcentaje="50")
                     self.assertEqual(respuesta.status_code, 200)
-                    self.assertEqual(
-                        respuesta.context["form"].errors["modo"], [MENSAJE_COBRO_SIN_CUENTA]
-                    )
+                    self.assertEqual(respuesta.context["form"].errors["modo"], [mensaje])
                     self.assertContains(respuesta, 'id="id_modo-error"')
         self.assertFalse(ConfiguracionCobro.objects.exists())
 
@@ -4511,3 +4584,706 @@ class CuentaMPAdminListaTests(_CuentaMPMixin, TestCase):
             if "turnos_psicologo" in consulta["sql"]
         ]
         self.assertLessEqual(len(con_psicologo), 1)
+
+
+# --- M3: cobros con el token del profesional (marketplace) ---
+
+from . import cuentas as cuentas_mod  # noqa: E402
+from .services import (  # noqa: E402
+    MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE,
+    MENSAJE_PROFESIONAL_SIN_COBRO,
+    DevolucionNoPermitida,
+    calcular_comision,
+    devolver_pago,
+)
+
+OTRO_VENDEDOR = "888000222"
+TOKEN_OTRO_VENDEDOR = "TOKEN-DEL-OTRO-VENDEDOR-QUE-SE-NOTA-55"
+# La función real, antes de que los tests la parcheen.
+SDK_REAL = mp._sdk
+
+
+@override_settings(MP_HABILITADO=True)
+class ClienteMPTokenPorVendedorTests(SimpleTestCase):
+    """``pagos.mp`` sends the seller's token only in each call's options."""
+
+    def setUp(self):
+        parche = mock.patch("pagos.mp._sdk")
+        self.sdk = parche.start()()
+        self.addCleanup(parche.stop)
+
+    def test_cada_llamada_lleva_el_token_del_vendedor_en_sus_opciones(self):
+        self.sdk.preference.return_value.create.return_value = _respuesta(
+            201, {"id": "1", "init_point": INIT_POINT}
+        )
+        self.sdk.payment.return_value.get.return_value = _respuesta(200, {"id": 9})
+        self.sdk.payment.return_value.search.return_value = _respuesta(200, {"results": []})
+        self.sdk.refund.return_value.create.return_value = _respuesta(201, {"id": 1})
+        mp.crear_preferencia({}, "pref-1", access_token="tok-a")
+        mp.obtener_pago("9", access_token="tok-b")
+        mp.buscar_pagos("uuid", access_token="tok-c")
+        mp.reembolsar("9", clave_idempotencia="r", access_token="tok-d")
+        opciones = (
+            self.sdk.preference.return_value.create.call_args.args[1],
+            self.sdk.payment.return_value.get.call_args.args[1],
+            self.sdk.payment.return_value.search.call_args.args[1],
+            self.sdk.refund.return_value.create.call_args.args[2],
+        )
+        self.assertEqual(
+            [o.access_token for o in opciones], ["tok-a", "tok-b", "tok-c", "tok-d"]
+        )
+
+    def test_el_cliente_del_sdk_no_lleva_un_token_propio(self):
+        with mock.patch("pagos.mp.mercadopago.SDK") as sdk_clase:
+            SDK_REAL()
+        sdk_clase.assert_called_once_with("-")
+
+    def test_sin_token_no_llama_al_sdk(self):
+        for token in ("", None, "   "):
+            for llamada in (
+                lambda: mp.crear_preferencia({}, "pref-1", access_token=token),
+                lambda: mp.obtener_pago("1", access_token=token),
+                lambda: mp.buscar_pagos("u", access_token=token),
+                lambda: mp.reembolsar("1", clave_idempotencia="x", access_token=token),
+                lambda: mp.token_sigue_valido(token),
+            ):
+                with self.subTest(token=token), self.assertRaises(mp.ErrorMPPermanente):
+                    llamada()
+        self.assertFalse(self.sdk.mock_calls)
+
+    def test_collector_id_entre_los_campos_del_pago(self):
+        self.assertIn("collector_id", mp.CAMPOS_PAGO)
+        self.sdk.payment.return_value.get.return_value = _respuesta(
+            200, {"id": 9, "collector_id": 123, "payer": {"email": "x@example.com"}}
+        )
+        datos = mp.obtener_pago("9", access_token="tok")
+        self.assertEqual(datos["collector_id"], 123)
+        self.assertNotIn("payer", datos)
+
+    def test_token_sigue_valido(self):
+        usuario = self.sdk.user.return_value.get
+        casos = (
+            (_respuesta(200, {"id": 1}), True),
+            (_respuesta(401, {"message": f"invalid token {TOKEN_QUE_SE_NOTA}"}), False),
+            (_respuesta(403, {"message": "forbidden"}), False),
+            (_respuesta(404, {"message": "not found"}), None),
+            (_respuesta(500, {"message": "boom"}), None),
+            (requests.Timeout(f"timeout {TOKEN_QUE_SE_NOTA}"), None),
+        )
+        for respuesta, esperado in casos:
+            with self.subTest(esperado=esperado):
+                if isinstance(respuesta, Exception):
+                    usuario.side_effect, usuario.return_value = respuesta, None
+                else:
+                    usuario.side_effect, usuario.return_value = None, respuesta
+                with self.assertLogs("pagos", "DEBUG") as logs:
+                    logging.getLogger("pagos").debug("inicio")
+                    self.assertIs(mp.token_sigue_valido(TOKEN_QUE_SE_NOTA), esperado)
+                self.assertNotIn(TOKEN_QUE_SE_NOTA, "\n".join(logs.output))
+        self.assertEqual(usuario.call_args.args[0].access_token, TOKEN_QUE_SE_NOTA)
+
+    def test_el_token_que_mp_repite_en_el_error_no_aparece(self):
+        self.sdk.payment.return_value.get.return_value = _respuesta(
+            400, {"message": "token raro-del-vendedor-123 invalido"}
+        )
+        with self.assertLogs("pagos", "WARNING") as logs:
+            with self.assertRaises(mp.ErrorMPPermanente) as ctx:
+                mp.obtener_pago("9", access_token="raro-del-vendedor-123")
+        self.assertNotIn("raro-del-vendedor-123", str(ctx.exception))
+        self.assertNotIn("raro-del-vendedor-123", "\n".join(logs.output))
+
+    @override_settings(MP_HABILITADO=False)
+    def test_token_sigue_valido_deshabilitado_no_llama(self):
+        with self.assertRaises(mp.ErrorMPPermanente):
+            mp.token_sigue_valido("tok")
+        self.assertFalse(self.sdk.mock_calls)
+
+
+class ComisionTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+
+    def test_comision_por_defecto_cero(self):
+        with override_settings(MP_COMISION_PORCENTAJE=Decimal("0")):
+            pago = crear_pago(self.turno, Decimal("5000.00"), "ARS")
+        self.assertEqual(pago.comision, Decimal("0.00"))
+
+    @override_settings(MP_COMISION_PORCENTAJE=Decimal("10.00"))
+    def test_comision_redondeada_y_guardada(self):
+        self.assertEqual(calcular_comision(Decimal("3333.35")), Decimal("333.34"))  # 333.335
+        self.assertEqual(calcular_comision(Decimal("3333.25")), Decimal("333.33"))  # 333.325
+        pago = crear_pago(self.turno, Decimal("3333.35"), "ARS")
+        pago.refresh_from_db()
+        self.assertEqual(pago.comision, Decimal("333.34"))
+
+    @override_settings(MP_COMISION_PORCENTAJE=Decimal("10.00"))
+    def test_pago_adicional_sin_comision(self):
+        adicional = pagos_services.crear_pago_adicional(
+            self.turno, Decimal("5000.00"), "ARS", "777", Pago.ESTADO_A_DEVOLVER,
+            EventoPago.ORIGEN_WEBHOOK, mp_collector_id=VENDEDOR,
+        )
+        adicional.refresh_from_db()
+        self.assertEqual(adicional.comision, Decimal("0"))
+        self.assertEqual(adicional.mp_collector_id, VENDEDOR)
+
+
+@override_settings(SITE_URL="https://psiquito.example.com", MP_STATEMENT_DESCRIPTOR="PSIQUITO")
+class DatosPreferenciaMarketplaceTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+
+    def test_sin_comision_no_manda_marketplace_fee(self):
+        self.assertEqual(self.pago.comision, Decimal("0"))
+        self.assertNotIn("marketplace_fee", datos_preferencia(self.pago, vendedor=VENDEDOR))
+
+    def test_con_comision_manda_marketplace_fee_en_float(self):
+        self.pago.comision = Decimal("500.00")
+        datos = datos_preferencia(self.pago, vendedor=VENDEDOR)
+        self.assertEqual(datos["marketplace_fee"], 500.0)
+        self.assertIsInstance(datos["marketplace_fee"], float)
+
+    def test_notification_url_lleva_el_vendedor(self):
+        datos = datos_preferencia(self.pago, vendedor=VENDEDOR)
+        self.assertEqual(
+            datos["notification_url"],
+            f"https://psiquito.example.com/pagos/webhook/?source_news=webhooks&vendedor={VENDEDOR}",
+        )
+
+    def test_determinista_con_comision_y_vendedor(self):
+        self.pago.comision = Decimal("333.34")
+        datos = datos_preferencia(self.pago, vendedor=VENDEDOR)
+        mas_tarde = timezone.now() + timedelta(minutes=10)
+        with mock.patch("django.utils.timezone.now", return_value=mas_tarde):
+            self.assertEqual(datos_preferencia(self.pago, vendedor=VENDEDOR), datos)
+
+
+@override_settings(MP_HABILITADO=True, SITE_URL="https://psiquito.example.com")
+class IniciarPagoMarketplaceTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+        parche = mock.patch(
+            "pagos.services.mp.crear_preferencia", return_value=("123-abc", INIT_POINT)
+        )
+        self.crear = parche.start()
+        self.addCleanup(parche.stop)
+
+    def test_usa_el_token_del_profesional_y_guarda_el_collector(self):
+        Pago.objects.filter(pk=self.pago.pk).update(comision=Decimal("500.00"))
+        self.pago.refresh_from_db()
+        self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        datos, clave = self.crear.call_args.args
+        self.assertEqual(self.crear.call_args.kwargs, {"access_token": TOKEN_QUE_SE_NOTA})
+        self.assertEqual(clave, f"pref-{self.pago.pk}")
+        self.assertEqual(datos["marketplace_fee"], 500.0)
+        self.assertIn(f"vendedor={VENDEDOR}", datos["notification_url"])
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.mp_collector_id, VENDEDOR)
+        self.assertEqual(self.pago.comision, Decimal("500.00"))
+
+    def _assert_no_iniciable_sin_cambios(self):
+        with self.assertLogs("pagos", "WARNING") as logs:
+            with self.assertRaises(PagoNoIniciable) as ctx:
+                iniciar_pago(self.pago)
+        self.assertEqual(str(ctx.exception), MENSAJE_PROFESIONAL_SIN_COBRO)
+        self.assertNotIn(TOKEN_QUE_SE_NOTA, "\n".join(logs.output))
+        self.crear.assert_not_called()
+        self.pago.refresh_from_db()
+        self.turno.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual((self.pago.mp_preference_id, self.pago.mp_collector_id), ("", ""))
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        self.assertFalse(EventoPago.objects.exists())
+
+    def test_cuenta_que_requiere_volver_a_vincular(self):
+        CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(requiere_revincular=True)
+        self._assert_no_iniciable_sin_cambios()
+
+    def test_sin_cuenta(self):
+        self.cuenta_mp.delete()
+        self._assert_no_iniciable_sin_cambios()
+
+    @override_settings(MP_MARKETPLACE_CONFIGURADO=True, MP_CLIENT_ID="1", MP_CLIENT_SECRET="s")
+    def test_renovacion_rechazada_al_pagar(self):
+        # Vence pronto: hay que renovar y MP dice invalid_grant.
+        CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(
+            vence_en=timezone.now() + timedelta(days=2)
+        )
+        error = mp.ErrorMPPermanente("x", status=400, codigo=mp.CODIGO_INVALID_GRANT)
+        with mock.patch("pagos.mp.renovar_token", side_effect=error), \
+                self.captureOnCommitCallbacks(execute=True):
+            self._assert_no_iniciable_sin_cambios()
+        self.cuenta_mp.refresh_from_db()
+        self.assertTrue(self.cuenta_mp.requiere_revincular)
+
+    def test_motivos_del_pago_antes_que_la_cuenta(self):
+        self.cuenta_mp.delete()
+        Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_APROBADO)
+        with self.assertRaises(PagoNoIniciable) as ctx:
+            iniciar_pago(self.pago)
+        self.assertEqual(str(ctx.exception), MENSAJE_PAGO_APROBADO)
+
+    def test_preferencia_de_otra_cuenta_no_se_reutiliza(self):
+        Pago.objects.filter(pk=self.pago.pk).update(
+            mp_preference_id="vieja", mp_init_point=INIT_POINT + "-vieja",
+            mp_collector_id=OTRO_VENDEDOR,
+        )
+        self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        self.crear.assert_called_once()
+        self.pago.refresh_from_db()
+        self.assertEqual(
+            (self.pago.mp_preference_id, self.pago.mp_collector_id), ("123-abc", VENDEDOR)
+        )
+
+    def test_preferencia_de_la_misma_cuenta_se_reutiliza(self):
+        Pago.objects.filter(pk=self.pago.pk).update(
+            mp_preference_id="ya", mp_init_point=INIT_POINT, mp_collector_id=VENDEDOR,
+        )
+        self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        self.crear.assert_not_called()
+
+    def test_pantalla_muestra_el_aviso_sin_500(self):
+        CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(requiere_revincular=True)
+        self.client.force_login(self.paciente)
+        with self.assertLogs("pagos", "WARNING"):
+            respuesta = self.client.post(
+                reverse("pagos:pagar", args=[self.turno.uuid]), {"acepta_politica": "on"}
+            )
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, "El profesional no puede recibir pagos online")
+
+
+@override_settings(
+    MP_HABILITADO=True,
+    MP_WEBHOOK_SECRET=SECRET_WEBHOOK,
+    MP_WEBHOOK_TOLERANCIA_SEGUNDOS=300,
+    SITE_URL="https://psiquito.example.com",
+)
+class WebhookMarketplaceTests(_NotificacionesMPMixin, TestCase):
+    def setUp(self):
+        self._preparar()
+        parche = mock.patch("pagos.mp.obtener_pago")
+        self.obtener = parche.start()
+        self.addCleanup(parche.stop)
+        self.cliente = self.client_class(enforce_csrf_checks=True)
+
+    _notificar = WebhookTests._notificar
+
+    def _otro_profesional_con_cuenta(self):
+        otro = Psicologo.objects.create_user(
+            username="dr_m3_otro", email="dr_m3_otro@example.com", password="ClaveSegura123!",
+            dni="63000001", matricula="MN-7301",
+        )
+        return otro, self._vincular_cuenta(
+            psicologo=otro, mp_user_id=OTRO_VENDEDOR, access_token=TOKEN_OTRO_VENDEDOR
+        )
+
+    def _estado(self):
+        self.pago.refresh_from_db()
+        self.turno.refresh_from_db()
+        return self.pago.estado, self.turno.estado
+
+    def test_vendedor_por_query(self):
+        self.obtener.return_value = self._datos_mp()
+        self.assertEqual(self._notificar().status_code, 200)
+        self.obtener.assert_called_once_with("123", access_token=TOKEN_QUE_SE_NOTA)
+        self.assertEqual(self._estado(), (Pago.ESTADO_APROBADO, Turno.ESTADO_CONFIRMADO))
+        self.assertEqual(self.pago.mp_collector_id, VENDEDOR)
+
+    def test_vendedor_por_el_cuerpo(self):
+        self.obtener.return_value = self._datos_mp()
+        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}, "user_id": VENDEDOR})
+        respuesta = self._notificar(query="?data.id=123&type=payment", cuerpo=cuerpo)
+        self.assertEqual(respuesta.status_code, 200)
+        self.obtener.assert_called_once_with("123", access_token=TOKEN_QUE_SE_NOTA)
+        self.assertEqual(self._estado()[0], Pago.ESTADO_APROBADO)
+
+    def test_vendedor_desconocido_o_invalido_se_ignora_con_200(self):
+        for query, user_id in (
+            ("?data.id=123&type=payment&vendedor=999999", "555"),
+            ("?data.id=123&type=payment&vendedor=abc", None),
+            ("?data.id=123&type=payment", None),
+        ):
+            cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}, "user_id": user_id})
+            with self.subTest(query=query), self.assertLogs("pagos", "WARNING") as logs:
+                self.assertEqual(self._notificar(query=query, cuerpo=cuerpo).status_code, 200)
+            self.assertIn("sin cuenta vinculada", "\n".join(logs.output))
+        self.obtener.assert_not_called()
+        self.assertEqual(self._estado()[0], Pago.ESTADO_PENDIENTE)
+
+    def test_collector_distinto_se_ignora(self):
+        self.obtener.return_value = self._datos_mp(collector_id=int(OTRO_VENDEDOR))
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(self._notificar().status_code, 200)
+        self.assertEqual(self._estado(), (Pago.ESTADO_PENDIENTE, Turno.ESTADO_PENDIENTE_PAGO))
+        self.assertIsNone(self.pago.mp_payment_id)
+
+    def test_sin_collector_se_ignora(self):
+        datos = self._datos_mp()
+        del datos["collector_id"]
+        self.obtener.return_value = datos
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(self._notificar().status_code, 200)
+        self.assertEqual(self._estado()[0], Pago.ESTADO_PENDIENTE)
+
+    def test_turno_de_otro_profesional_se_ignora(self):
+        self._otro_profesional_con_cuenta()
+        # La cuenta del otro profesional informa un pago con el uuid de ESTE turno.
+        self.obtener.return_value = self._datos_mp(collector_id=int(OTRO_VENDEDOR))
+        query = f"?data.id=123&type=payment&vendedor={OTRO_VENDEDOR}"
+        with self.assertLogs("pagos", "ERROR") as logs:
+            self.assertEqual(self._notificar(query=query).status_code, 200)
+        self.obtener.assert_called_once_with("123", access_token=TOKEN_OTRO_VENDEDOR)
+        self.assertIn("de otro profesional", "\n".join(logs.output))
+        self.assertEqual(self._estado(), (Pago.ESTADO_PENDIENTE, Turno.ESTADO_PENDIENTE_PAGO))
+
+    def test_cuenta_no_utilizable_es_500(self):
+        CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(requiere_revincular=True)
+        with self.assertLogs("pagos", "WARNING") as logs:
+            self.assertEqual(self._notificar().status_code, 500)
+        self.obtener.assert_not_called()
+        self.assertNotIn(TOKEN_QUE_SE_NOTA, "\n".join(logs.output))
+        self.assertEqual(self._estado()[0], Pago.ESTADO_PENDIENTE)
+
+    def test_404_con_un_vendedor_prueba_el_siguiente(self):
+        self._otro_profesional_con_cuenta()
+        self.obtener.side_effect = [
+            mp.ErrorMPPermanente("no existe", status=404), self._datos_mp(),
+        ]
+        query = f"?data.id=123&type=payment&vendedor={OTRO_VENDEDOR}"
+        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}, "user_id": int(VENDEDOR)})
+        self.assertEqual(self._notificar(query=query, cuerpo=cuerpo).status_code, 200)
+        self.assertEqual(
+            [llamada.kwargs["access_token"] for llamada in self.obtener.call_args_list],
+            [TOKEN_OTRO_VENDEDOR, TOKEN_QUE_SE_NOTA],
+        )
+        self.assertEqual(self._estado()[0], Pago.ESTADO_APROBADO)
+
+    def test_404_con_todos_es_200(self):
+        self._otro_profesional_con_cuenta()
+        self.obtener.side_effect = mp.ErrorMPPermanente("no existe", status=404)
+        query = f"?data.id=123&type=payment&vendedor={OTRO_VENDEDOR}"
+        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}, "user_id": VENDEDOR})
+        with self.assertLogs("pagos", "WARNING"):
+            self.assertEqual(self._notificar(query=query, cuerpo=cuerpo).status_code, 200)
+        self.assertEqual(self.obtener.call_count, 2)
+
+    def test_mismo_vendedor_en_query_y_cuerpo_se_consulta_una_vez(self):
+        self.obtener.side_effect = mp.ErrorMPPermanente("no existe", status=404)
+        cuerpo = json.dumps({"type": "payment", "data": {"id": "123"}, "user_id": int(VENDEDOR)})
+        with self.assertLogs("pagos", "WARNING"):
+            self.assertEqual(self._notificar(cuerpo=cuerpo).status_code, 200)
+        self.obtener.assert_called_once()
+
+    def test_pago_adicional_guarda_el_collector(self):
+        self.obtener.return_value = self._datos_mp(transaction_amount=1.0)
+        with self.assertLogs("pagos", "ERROR"):
+            self._notificar()
+        adicional = Pago.objects.get(turno=self.turno, es_adicional=True)
+        self.assertEqual(adicional.mp_collector_id, VENDEDOR)
+        self.assertEqual(adicional.estado, Pago.ESTADO_A_DEVOLVER)
+
+    def test_pago_con_collector_de_otra_cuenta_no_se_aplica(self):
+        Pago.objects.filter(pk=self.pago.pk).update(mp_collector_id=OTRO_VENDEDOR)
+        self.obtener.return_value = self._datos_mp()
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(self._notificar().status_code, 200)
+        self.assertEqual(self._estado()[0], Pago.ESTADO_PENDIENTE)
+
+    def test_procesar_pago_mp_exige_la_cuenta(self):
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(
+                self._procesar(self._datos_mp(collector_id="no-numerico")),
+                conciliacion.RESULTADO_IGNORADO,
+            )
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self._procesar(self._datos_mp()), conciliacion.RESULTADO_CONFIRMADO)
+
+    # -- mp-connect ------------------------------------------------------------
+
+    def _mp_connect(self, accion="application.deauthorized", user_id=VENDEDOR, **kwargs):
+        cuerpo = json.dumps({
+            "type": "mp-connect", "action": accion, "user_id": user_id,
+            "data": {"id": "123"},
+        })
+        return self._notificar(tipo="mp-connect", cuerpo=cuerpo, **kwargs)
+
+    def _mails_profesional(self):
+        return [m for m in mail.outbox if self.psicologo.email in m.to]
+
+    def test_desautorizacion_con_token_invalido_marca_la_cuenta(self):
+        with mock.patch("pagos.mp.token_sigue_valido", return_value=False) as verificar:
+            respuesta = self._mp_connect()
+        self.assertEqual(respuesta.status_code, 200)
+        verificar.assert_called_once_with(TOKEN_QUE_SE_NOTA)
+        self.cuenta_mp.refresh_from_db()
+        self.assertTrue(self.cuenta_mp.requiere_revincular)
+        self.assertEqual(self.cuenta_mp.motivo_error, cuentas_mod.MOTIVO_DESAUTORIZADA)
+        self.assertEqual(len(self._mails_profesional()), 1)
+        # Repetida: ya está marcada, no se consulta ni se manda otro mail.
+        with mock.patch("pagos.mp.token_sigue_valido") as verificar:
+            self.assertEqual(self._mp_connect(request_id="req-2").status_code, 200)
+        verificar.assert_not_called()
+        self.assertEqual(len(self._mails_profesional()), 1)
+
+    def test_desautorizacion_falsa_con_token_valido_no_marca(self):
+        with mock.patch("pagos.mp.token_sigue_valido", return_value=True):
+            self.assertEqual(self._mp_connect().status_code, 200)
+        self.cuenta_mp.refresh_from_db()
+        self.assertFalse(self.cuenta_mp.requiere_revincular)
+        self.assertEqual(self._mails_profesional(), [])
+
+    def test_desautorizacion_sin_respuesta_clara_es_503(self):
+        with mock.patch("pagos.mp.token_sigue_valido", return_value=None):
+            self.assertEqual(self._mp_connect().status_code, 503)
+        self.cuenta_mp.refresh_from_db()
+        self.assertFalse(self.cuenta_mp.requiere_revincular)
+
+    def test_mp_connect_que_no_corresponde_responde_200_sin_consultar(self):
+        with mock.patch("pagos.mp.token_sigue_valido") as verificar:
+            self.assertEqual(self._mp_connect(accion="application.authorized").status_code, 200)
+            self.assertEqual(self._mp_connect(user_id="999999").status_code, 200)
+            with self.assertLogs("pagos", "WARNING"):
+                self.assertEqual(self._mp_connect(user_id="no-es-id").status_code, 200)
+        verificar.assert_not_called()
+        self.obtener.assert_not_called()
+
+    def test_mp_connect_exige_la_firma(self):
+        with mock.patch("pagos.mp.token_sigue_valido") as verificar:
+            with self.assertLogs("pagos", "WARNING"):
+                self.assertEqual(self._mp_connect(secret="otro").status_code, 401)
+        verificar.assert_not_called()
+
+
+@override_settings(MP_HABILITADO=True, SITE_URL="https://psiquito.example.com")
+class ReconciliarMarketplaceTests(_NotificacionesMPMixin, TestCase):
+    def setUp(self):
+        self._preparar()
+        parche = mock.patch("pagos.mp.buscar_pagos", return_value=[])
+        self.buscar = parche.start()
+        self.addCleanup(parche.stop)
+
+    _correr = ReconciliarPagosTests._correr
+
+    def test_sin_cuenta_avisa_y_sigue(self):
+        self.cuenta_mp.delete()
+        salida, errores = self._correr()
+        self.buscar.assert_not_called()
+        self.assertIn("no tiene una cuenta de Mercado Pago vinculada", errores)
+        self.assertIn("1 error", salida)
+
+    def test_cuenta_no_utilizable_avisa_y_sigue(self):
+        CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(requiere_revincular=True)
+        salida, errores = self._correr()
+        self.buscar.assert_not_called()
+        self.assertIn("no se puede usar (requiere_revincular)", errores)
+        self.assertNotIn(TOKEN_QUE_SE_NOTA, salida + errores)
+
+    def test_con_cuenta_aplica_y_guarda_el_collector(self):
+        self.buscar.return_value = [self._datos_mp()]
+        self._correr()
+        self.buscar.assert_called_once_with(self.turno.uuid, access_token=TOKEN_QUE_SE_NOTA)
+        self.pago.refresh_from_db()
+        self.assertEqual(
+            (self.pago.estado, self.pago.mp_collector_id), (Pago.ESTADO_APROBADO, VENDEDOR)
+        )
+
+    def test_pago_cobrado_por_otra_cuenta_se_saltea(self):
+        Pago.objects.filter(pk=self.pago.pk).update(mp_collector_id=OTRO_VENDEDOR)
+        _salida, errores = self._correr()
+        self.buscar.assert_not_called()
+        self.assertIn(f"Pago {self.pago.pk}", errores)
+        self.assertIn("otra cuenta", errores)
+
+    def test_resultados_de_otra_cuenta_se_ignoran(self):
+        self.buscar.return_value = [self._datos_mp(collector_id=int(OTRO_VENDEDOR))]
+        with self.assertLogs("pagos", "ERROR"):
+            salida, _ = self._correr()
+        self.assertIn(conciliacion.RESULTADO_IGNORADO, salida)
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+
+
+@override_settings(MP_HABILITADO=True, SITE_URL="https://psiquito.example.com")
+class DevolucionMarketplaceTests(_PanelPagosMixin, TestCase):
+    def setUp(self):
+        self._preparar_panel()
+        self.assertEqual(self.pago.mp_collector_id, VENDEDOR)
+        parche = mock.patch("pagos.mp.reembolsar", return_value=dict(REEMBOLSO_OK))
+        self.reembolsar = parche.start()
+        self.addCleanup(parche.stop)
+
+    def _cambiar_de_cuenta(self):
+        self.cuenta_mp.delete()
+        self.cuenta_mp = self._vincular_cuenta(
+            mp_user_id=OTRO_VENDEDOR, access_token=TOKEN_OTRO_VENDEDOR
+        )
+
+    def test_devuelve_con_la_cuenta_que_cobro(self):
+        resultado = devolver_pago(self.pago, self.psicologo)
+        self.assertEqual(resultado.resultado, pagos_services.DEVOLUCION_REGISTRADA)
+        self.assertEqual(self.reembolsar.call_args.kwargs["access_token"], TOKEN_QUE_SE_NOTA)
+
+    def test_pago_sin_collector_usa_la_cuenta_actual(self):
+        Pago.objects.filter(pk=self.pago.pk).update(mp_collector_id="")
+        self.pago.refresh_from_db()
+        devolver_pago(self.pago, self.psicologo)
+        self.assertEqual(self.reembolsar.call_args.kwargs["access_token"], TOKEN_QUE_SE_NOTA)
+
+    def _assert_no_devolvible(self):
+        self.assertEqual(
+            pagos_services.motivo_no_devolvible(self.pago), MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE
+        )
+        with self.assertRaises(DevolucionNoPermitida) as ctx:
+            devolver_pago(self.pago, self.psicologo)
+        self.assertEqual(str(ctx.exception), MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE)
+        self.reembolsar.assert_not_called()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+
+    def test_cuenta_cambiada_no_devuelve(self):
+        self._cambiar_de_cuenta()
+        self._assert_no_devolvible()
+
+    def test_cuenta_desvinculada_no_devuelve(self):
+        self.cuenta_mp.delete()
+        self._assert_no_devolvible()
+
+    def test_cuenta_que_requiere_volver_a_vincular_no_devuelve(self):
+        CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(requiere_revincular=True)
+        self._assert_no_devolvible()
+
+    def test_cuenta_de_otro_profesional_con_ese_user_id_no_sirve(self):
+        self.cuenta_mp.delete()
+        otro = Psicologo.objects.create_user(
+            username="dr_m3_dev", email="dr_m3_dev@example.com", password="ClaveSegura123!",
+            dni="63000002", matricula="MN-7302",
+        )
+        self._vincular_cuenta(psicologo=otro, mp_user_id=VENDEDOR)
+        self._assert_no_devolvible()
+
+    def test_token_no_utilizable_al_devolver(self):
+        error = cuentas_mod.CuentaNoUtilizable("x", cuentas_mod.NO_UTILIZABLE_VENCIDA)
+        with mock.patch("pagos.services.cuentas.token_de", side_effect=error), \
+                self.assertLogs("pagos", "WARNING"):
+            with self.assertRaises(DevolucionNoPermitida) as ctx:
+                devolver_pago(self.pago, self.psicologo)
+        self.assertEqual(str(ctx.exception), MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE)
+        self.reembolsar.assert_not_called()
+
+    def test_detalle_muestra_el_motivo_y_ofrece_marcar_devuelto(self):
+        Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_A_DEVOLVER)
+        self._cambiar_de_cuenta()
+        respuesta = self.client.get(self._url_detalle())
+        self.assertContains(respuesta, escape(MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE))
+        self.assertNotContains(respuesta, 'action="%s"' % self._url_devolver())
+        self.assertContains(respuesta, 'action="%s"' % self._url_marcar())
+        respuesta = self.client.post(
+            self._url_devolver(), {"confirmar": "on", "monto_devuelto_esperado": "0.00"}
+        )
+        self.assertIn(MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE, _mensajes(respuesta))
+        self.reembolsar.assert_not_called()
+        self.client.post(
+            self._url_marcar(),
+            {"detalle": "Transferencia", "confirmar": "on", "monto_devuelto_esperado": "0.00"},
+        )
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+
+
+@override_settings(**MARKETPLACE)
+class RevisionM2Tests(_CuentaMPMixin, TestCase):
+    """Fixes from the M2 review (8a-8f)."""
+
+    def setUp(self):
+        self._crear_actores()
+        self.url_config = reverse("pagos:configuracion_cobro")
+        self.url_callback = reverse("pagos:mp_callback")
+
+    # 8a: guardar con la cuenta desvinculada en otra pestaña.
+    def test_guardar_revalida_la_cuenta_bajo_lock(self):
+        self.client.force_login(self.psicologo)
+        # El form la vio vinculada; al guardar ya no está.
+        with mock.patch("pagos.forms.motivo_no_puede_cobrar", return_value=None):
+            respuesta = self.client.post(self.url_config, {
+                "modo": "sena_fija", "monto_fijo": "3000", "minutos_retencion": "20",
+                "politica_cancelacion": "",
+            })
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.context["form"].errors["modo"], [MENSAJE_COBRO_SIN_CUENTA])
+        self.assertFalse(ConfiguracionCobro.objects.exists())
+
+    def test_guardar_bloquea_al_profesional(self):
+        self._crear_cuenta()
+        config = ConfiguracionCobro(
+            psicologo=self.psicologo, modo="sena_fija", monto_fijo=Decimal("3000"),
+        )
+        with CaptureQueriesContext(connection) as consultas:
+            guardar_configuracion_cobro(config)
+        self.assertTrue(any("FOR UPDATE" in c["sql"] for c in consultas.captured_queries))
+
+    # 8c: la cuenta se borra entre el error de renovación y la relectura.
+    def test_token_de_con_cuenta_borrada_durante_la_renovacion(self):
+        cuenta = self._crear_cuenta(vence_en_dias=2)
+
+        def renovar(_refresh):
+            CuentaMercadoPago.objects.filter(pk=cuenta.pk).delete()
+            raise mp.ErrorMPTransitorio("MP no respondió")
+
+        with mock.patch("pagos.mp.renovar_token", side_effect=renovar):
+            with self.assertRaises(cuentas_mod.CuentaNoUtilizable) as ctx:
+                cuentas_mod.token_de(cuenta)
+        self.assertEqual(ctx.exception.codigo, cuentas_mod.NO_UTILIZABLE_DESVINCULADA)
+
+    # 8d: ?error= solo descarta el state en curso si es el de la sesión.
+    def test_error_con_otro_state_no_descarta_la_vinculacion_en_curso(self):
+        self.client.force_login(self.psicologo)
+        self.client.post(reverse("pagos:mp_vincular"))
+        state = self.client.session[cuentas_mod.SESION_VINCULACION]["state"]
+        for params in ({"error": "access_denied", "state": "otro"}, {"error": "access_denied"}):
+            with self.subTest(params=params):
+                self.client.get(self.url_callback, params)
+                self.assertEqual(
+                    self.client.session[cuentas_mod.SESION_VINCULACION]["state"], state
+                )
+        self.client.get(self.url_callback, {"error": "access_denied", "state": state})
+        self.assertNotIn(cuentas_mod.SESION_VINCULACION, self.client.session)
+
+    # 8e: callback sin sesión: al login sin code ni state.
+    def test_callback_sin_sesion_no_lleva_code_ni_state_al_login(self):
+        respuesta = self.client.get(
+            self.url_callback, {"code": CODE_QUE_SE_NOTA, "state": "state-que-se-nota"}
+        )
+        self.assertEqual(respuesta.status_code, 302)
+        destino = respuesta["Location"]
+        self.assertIn(reverse("usuarios:login"), destino)
+        self.assertNotIn(CODE_QUE_SE_NOTA, destino)
+        self.assertNotIn("state-que-se-nota", destino)
+        self.assertNotIn("code", destino)
+        from urllib.parse import parse_qs, urlsplit
+
+        self.assertEqual(parse_qs(urlsplit(destino).query), {"next": [self.url_config]})
+        self.assertIn(pagos_views.MENSAJE_VINCULACION_SIN_SESION, _mensajes(respuesta))
+
+    # 8f: template de "Cobro online".
+    def test_template_id_enmascarado_y_textos(self):
+        self._crear_cuenta(requiere_revincular=True)
+        self.client.force_login(self.psicologo)
+        respuesta = self.client.get(self.url_config)
+        self.assertContains(
+            respuesta,
+            '<span class="visually-hidden">Usuario de Mercado Pago terminado en 6789</span>',
+        )
+        self.assertNotContains(respuesta, 'aria-label="Usuario de Mercado Pago')
+        self.assertContains(respuesta, "Tocá \"Volver a vincular\"")
+        with override_settings(MP_MARKETPLACE_CONFIGURADO=False):
+            respuesta = self.client.get(self.url_config)
+        self.assertContains(respuesta, "necesita volver a vincularse")
+        self.assertNotContains(respuesta, "Tocá \"Volver a vincular\"")
+
+    def test_checkbox_de_desvincular_sin_required(self):
+        self._crear_cuenta()
+        self.client.force_login(self.psicologo)
+        contenido = self.client.get(self.url_config).content.decode()
+        checkbox = re.search(r'<input type="checkbox" name="confirmar"[^>]*>', contenido)
+        self.assertIsNotNone(checkbox)
+        self.assertNotIn("required", checkbox.group(0))

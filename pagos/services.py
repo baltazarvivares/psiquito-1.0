@@ -10,19 +10,20 @@ psicólogo o el turno tiene que bloquearlos ANTES de llamarla.
 
 import logging
 from datetime import timedelta
-from decimal import Decimal
-from urllib.parse import urlsplit
+from decimal import ROUND_HALF_UP, Decimal
+from urllib.parse import urlencode, urlsplit
 
 from django.conf import settings
 from django.core import signing
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.urls import reverse
 from django.utils import timezone
 
 from turnos.models import Psicologo, Turno
 
-from . import mp
-from .models import CENTAVOS, EventoPago, Pago
+from . import cuentas, mp
+from .models import CENTAVOS, ConfiguracionCobro, CuentaMercadoPago, EventoPago, Pago
 
 logger = logging.getLogger("pagos")
 
@@ -85,11 +86,18 @@ def transicion_permitida(estado_anterior, estado_nuevo):
     )
 
 
+def calcular_comision(monto):
+    """Psiquito's fee for ``monto``: ``MP_COMISION_PORCENTAJE`` percent, half-up to cents."""
+    porcentaje = Decimal(settings.MP_COMISION_PORCENTAJE)
+    return (Decimal(monto) * porcentaje / 100).quantize(CENTAVOS, rounding=ROUND_HALF_UP)
+
+
 def crear_pago(turno, monto, moneda):
     """Create the "pendiente" payment of ``turno`` (validated with ``full_clean``).
 
-    The psychologist is always the appointment's one; amount and currency
-    are fixed now (later changes to the configuration do not affect it).
+    The psychologist is always the appointment's one; amount, currency and
+    Psiquito's fee (``calcular_comision``, sent as ``marketplace_fee``) are
+    fixed now (later changes to the configuration do not affect it).
     """
     pago = Pago(
         turno=turno,
@@ -97,6 +105,7 @@ def crear_pago(turno, monto, moneda):
         monto=monto,
         moneda=moneda,
         estado=Pago.ESTADO_PENDIENTE,
+        comision=calcular_comision(monto),
     )
     pago.full_clean()
     pago.save()
@@ -143,6 +152,8 @@ def crear_pago_adicional(turno, monto, moneda, mp_payment_id, estado, origen, de
         mp_payment_id=mp_payment_id,
         estado=estado,
         es_adicional=True,
+        # No sale de una preferencia nuestra: sin comisión propia.
+        comision=Decimal("0"),
         **campos,
     )
     pago.full_clean()
@@ -166,9 +177,27 @@ def crear_pago_adicional(turno, monto, moneda, mp_payment_id, estado, origen, de
 
 
 def guardar_configuracion_cobro(configuracion):
-    """Validate (``full_clean``) and save a ``ConfiguracionCobro``."""
+    """Validate (``full_clean``) and save a ``ConfiguracionCobro``.
+
+    Atomic, under the professional's lock (the one ``cuentas.desvincular``
+    takes): a mode that charges is checked again against the linked account
+    (``cuentas.motivo_no_puede_cobrar``), so unlinking in another tab
+    between the form's validation and the save cannot leave the professional
+    charging without an account. Raises ``ValidationError`` (on ``modo``,
+    message for the professional) and nothing is saved.
+    """
     configuracion.full_clean()
-    configuracion.save()
+    with transaction.atomic():
+        psicologo = (
+            Psicologo.objects.select_for_update()
+            .filter(pk=configuracion.psicologo_id)
+            .first()
+        )
+        if configuracion.modo != ConfiguracionCobro.MODO_SIN_PAGO and psicologo is not None:
+            motivo = cuentas.motivo_no_puede_cobrar(psicologo)
+            if motivo:
+                raise ValidationError({"modo": motivo})
+        configuracion.save()
     return configuracion
 
 
@@ -261,6 +290,11 @@ CUOTAS_MAXIMAS = 1
 MARGEN_INICIO_PREFERENCIA = timedelta(minutes=1)
 
 DETALLE_PREFERENCIA_CREADA = "preferencia creada"
+
+MENSAJE_PROFESIONAL_SIN_COBRO = (
+    "El profesional no puede recibir pagos online en este momento. Probá de nuevo "
+    "en unos minutos o comunicate con el profesional."
+)
 
 # Estados del pago desde los que se puede ir a pagar: el primer intento o un
 # reintento después de un rechazo o de un intento cancelado en MP (MP deja
@@ -359,16 +393,19 @@ def _url_absoluta(nombre, *args):
     return settings.SITE_URL + reverse(nombre, args=args)
 
 
-def datos_preferencia(pago, turno=None):
+def datos_preferencia(pago, turno=None, vendedor=""):
     """Body of the Checkout Pro preference of ``pago`` (no personal data).
 
     One generic item ("Seña de turno" / "Pago de turno"), the appointment's
     ``uuid`` as ``external_reference``, back URLs to ``pagos:retorno``, an
     expiration equal to the hold's end, no payer and no clinical data.
+    ``marketplace_fee`` (Psiquito's fee) only when ``pago.comision`` is more
+    than zero. ``vendedor`` (the seller's MP user id) goes in the
+    ``notification_url`` as a hint for the webhook (which account to ask).
 
-    Deterministic for a given payment (nothing depends on the current time):
-    retries reuse the idempotency key ``pref-<pago.pk>``, and Mercado Pago
-    expects the same body for the same key.
+    Deterministic for a given payment and seller (nothing depends on the
+    current time): retries reuse the idempotency key ``pref-<pago.pk>``,
+    and Mercado Pago expects the same body for the same key.
     """
     turno = turno or pago.turno
     datos = {
@@ -406,13 +443,22 @@ def datos_preferencia(pago, turno=None):
         # paga). Metadata sin nada clínico: solo el id interno del pago.
         "metadata": {"pago_id": pago.pk},
     }
+    if pago.comision and pago.comision > 0:
+        # Comisión de Psiquito: MP la descuenta del cobro y la acredita en la
+        # cuenta de la aplicación. Con 0 no se manda.
+        datos["marketplace_fee"] = mp.a_float_centavos(pago.comision)
     if _site_url_es_https():
         # MP rechaza la preferencia si hay auto_return con back_urls http.
         datos["auto_return"] = "approved"
         # MP solo notifica a URLs https. "source_news=webhooks": que mande
         # solo notificaciones de tipo webhook (no las IPN viejas).
+        # "vendedor": la cuenta de MP con la que el webhook consulta el pago
+        # (solo una pista: el pago se valida con lo que responde MP).
+        parametros = {"source_news": "webhooks"}
+        if vendedor:
+            parametros["vendedor"] = str(vendedor)
         datos["notification_url"] = (
-            _url_absoluta("pagos:webhook") + "?source_news=webhooks"
+            _url_absoluta("pagos:webhook") + "?" + urlencode(parametros)
         )
     else:
         # En local se usa un túnel https como SITE_URL para recibir los avisos.
@@ -457,28 +503,51 @@ def _bloquear_pago(pago):
     return turno, pago
 
 
-def _preferencia_reutilizable(pago):
-    return bool(pago.mp_preference_id and pago.mp_init_point)
+def _preferencia_reutilizable(pago, vendedor):
+    """A saved preference and link, created for the same seller's account."""
+    return bool(
+        pago.mp_preference_id
+        and pago.mp_init_point
+        and pago.mp_collector_id == str(vendedor)
+    )
+
+
+def _sin_cobro_online(pago, motivo):
+    logger.warning(
+        "El pago %s no se puede iniciar: la cuenta de MP del profesional %s no se puede "
+        "usar (%s).",
+        pago.pk, pago.psicologo_id, motivo,
+    )
+    return PagoNoIniciable(MENSAJE_PROFESIONAL_SIN_COBRO)
 
 
 def iniciar_pago(pago, ahora=None):
     """Return the Checkout Pro link of ``pago``, creating the preference once.
 
-    Raises ``PagoNoIniciable`` (message for the user) when the appointment
-    or the payment is not payable (``motivo_no_pagable``), and lets
-    ``mp.ErrorMP`` through when Mercado Pago fails (nothing is saved then:
-    the status never changes here).
+    The preference is created with the professional's linked Mercado Pago
+    account (``cuentas.token_de``): the money goes there. Raises
+    ``PagoNoIniciable`` (message for the user) when the appointment or the
+    payment is not payable (``motivo_no_pagable``) or the professional has
+    no usable account (``MENSAJE_PROFESIONAL_SIN_COBRO``; nothing changes,
+    the hold expires on its own), and lets ``mp.ErrorMP`` through when
+    Mercado Pago fails (nothing is saved then: the status never changes
+    here).
 
     Three steps, so Mercado Pago is never called while holding row locks:
 
     1. Under the locks (psychologist -> appointment -> payment): validate.
-       If the payment already has a preference and link (the hold is still
-       current, so the preference has not expired), reuse it.
-    2. Without locks: create the preference (idempotency key
+       If the payment already has a preference and link for the same
+       account (the hold is still current, so the preference has not
+       expired), reuse it. A preference of another account is never reused
+       (should not happen: switching accounts is blocked while a hold is
+       current).
+    2. Without locks: get the account's token (it may be refreshed, an
+       HTTP call) and create the preference (idempotency key
        ``pref-<pago.pk>``; the body is deterministic for the payment, so a
        retry sends the same key with the same body).
-    3. Under the locks again: re-validate and save id and link, with an
-       audit event (origin "sistema", same status).
+    3. Under the locks again: re-validate and save id, link and the
+       collecting account (``mp_collector_id``), with an audit event
+       (origin "sistema", same status).
 
     Accepted race: two requests may both pass step 1 and create two
     preferences for the same payment. It is harmless: the webhook validates
@@ -486,16 +555,26 @@ def iniciar_pago(pago, ahora=None):
     preference, and the idempotency key makes MP return the same preference
     for the second call anyway. Only the first one to reach step 3 is saved.
     """
+    cuenta = CuentaMercadoPago.objects.filter(psicologo_id=pago.psicologo_id).first()
     with transaction.atomic():
         turno, pago_bloqueado = _bloquear_pago(pago)
         motivo = motivo_no_pagable(turno, pago_bloqueado, ahora)
         if motivo:
             raise PagoNoIniciable(motivo)
-        if _preferencia_reutilizable(pago_bloqueado):
+        if cuenta is None:
+            raise _sin_cobro_online(pago, cuentas.NO_UTILIZABLE_DESVINCULADA)
+        if cuenta.utilizable and _preferencia_reutilizable(pago_bloqueado, cuenta.mp_user_id):
             return pago_bloqueado.mp_init_point
-        datos = datos_preferencia(pago_bloqueado, turno)
+        datos = datos_preferencia(pago_bloqueado, turno, vendedor=cuenta.mp_user_id)
 
-    preference_id, init_point = mp.crear_preferencia(datos, f"pref-{pago.pk}")
+    # Fuera de los locks: renovar el token puede llamar a MP.
+    try:
+        access_token = cuentas.token_de(cuenta)
+    except cuentas.CuentaNoUtilizable as exc:
+        raise _sin_cobro_online(pago, exc.codigo) from None
+    preference_id, init_point = mp.crear_preferencia(
+        datos, f"pref-{pago.pk}", access_token=access_token
+    )
 
     with transaction.atomic():
         turno, pago_bloqueado = _bloquear_pago(pago)
@@ -504,7 +583,7 @@ def iniciar_pago(pago, ahora=None):
         motivo = motivo_no_pagable(turno, pago_bloqueado)
         if motivo:
             raise PagoNoIniciable(motivo)
-        if _preferencia_reutilizable(pago_bloqueado):
+        if _preferencia_reutilizable(pago_bloqueado, cuenta.mp_user_id):
             # Otro request guardó la suya primero: usamos esa.
             return pago_bloqueado.mp_init_point
         cambiar_estado_pago(
@@ -514,6 +593,7 @@ def iniciar_pago(pago, ahora=None):
             detalle=DETALLE_PREFERENCIA_CREADA,
             mp_preference_id=preference_id,
             mp_init_point=init_point,
+            mp_collector_id=cuenta.mp_user_id,
         )
     return init_point
 
@@ -613,6 +693,11 @@ MENSAJE_SIN_PAGO_MP = (
     "Este pago no tiene un cobro de Mercado Pago asociado: no se puede devolver "
     "por Mercado Pago."
 )
+MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE = (
+    "La cuenta de Mercado Pago que cobró este pago ya no está vinculada (o necesita "
+    "volver a vincularse): vinculala de nuevo o registrá la devolución como hecha por "
+    "fuera de MP."
+)
 MENSAJE_MP_DESHABILITADO_DEVOLUCION = (
     "Los cobros con Mercado Pago están deshabilitados en este sitio, así que no "
     "se puede devolver por Mercado Pago."
@@ -672,10 +757,29 @@ def saldo_a_devolver(pago):
     return max(pago.monto - pago.monto_devuelto, Decimal("0"))
 
 
+def cuenta_que_cobro(pago):
+    """The linked MP account to refund ``pago`` with, or ``None``.
+
+    The professional's account whose ``mp_user_id`` is the payment's
+    ``mp_collector_id`` (the account that has the money); for a payment
+    without a collector (older than the marketplace), the professional's
+    current account. Only accounts of the payment's professional.
+    """
+    cuentas_del_profesional = CuentaMercadoPago.objects.filter(psicologo_id=pago.psicologo_id)
+    if pago.mp_collector_id:
+        cuentas_del_profesional = cuentas_del_profesional.filter(
+            mp_user_id=pago.mp_collector_id
+        )
+    return cuentas_del_profesional.first()
+
+
 def motivo_no_devolvible(pago):
     """Message if ``pago`` cannot be refunded through MP now, else ``None``.
 
-    Does not check ``MP_HABILITADO`` (the page shows that apart).
+    Includes the collecting account (``cuenta_que_cobro``): missing, flagged
+    or expired -> ``MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE`` (an "a_devolver"
+    payment can still be marked as refunded outside MP). Does not check
+    ``MP_HABILITADO`` (the page shows that apart).
     """
     if pago.estado not in ESTADOS_DEVOLVIBLES:
         return MENSAJE_NO_DEVOLVIBLE
@@ -683,6 +787,9 @@ def motivo_no_devolvible(pago):
         return MENSAJE_NADA_POR_DEVOLVER
     if not pago.mp_payment_id:
         return MENSAJE_SIN_PAGO_MP
+    cuenta = cuenta_que_cobro(pago)
+    if cuenta is None or not cuenta.utilizable:
+        return MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE
     return None
 
 
@@ -751,6 +858,12 @@ def devolver_pago(pago, actor, monto=None, monto_devuelto_esperado=None):
          and ``DEVOLUCION_SIN_CONFIRMAR`` is returned (MP's notification
          fixes it).
 
+    The refund is made with the account that collected the payment
+    (``cuenta_que_cobro``); its token is obtained (maybe refreshed, an HTTP
+    call) before step 1, outside the locks. No such account, or one that
+    cannot be used -> ``DevolucionNoPermitida`` with
+    ``MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE``.
+
     Raises ``DevolucionNoPermitida`` (message for the user; also when the
     payment's status no longer allows the transition in step 3) and lets
     ``mp.ErrorMPTransitorio`` / ``mp.ErrorMPPermanente`` through; on any
@@ -761,8 +874,30 @@ def devolver_pago(pago, actor, monto=None, monto_devuelto_esperado=None):
     if not settings.MP_HABILITADO:
         raise DevolucionNoPermitida(MENSAJE_MP_DESHABILITADO_DEVOLUCION)
 
+    # Sin locks: los motivos del pago primero (mensajes más útiles), después
+    # la cuenta que cobró y su token (renovarlo puede llamar a MP).
+    actual = Pago.objects.filter(pk=pago.pk).first()
+    if actual is None:
+        raise DevolucionNoPermitida(MENSAJE_PAGO_CAMBIO)
+    _validar_devolucion(actual, monto, monto_devuelto_esperado)
+    cuenta = cuenta_que_cobro(actual)
+    if cuenta is None:
+        raise DevolucionNoPermitida(MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE)
+    try:
+        access_token = cuentas.token_de(cuenta)
+    except cuentas.CuentaNoUtilizable as exc:
+        logger.warning(
+            "No se puede devolver el pago %s: la cuenta de MP que lo cobró no se puede "
+            "usar (%s).",
+            pago.pk, exc.codigo,
+        )
+        raise DevolucionNoPermitida(MENSAJE_CUENTA_QUE_COBRO_NO_DISPONIBLE) from None
+
     with transaction.atomic():
         _turno, bloqueado = _bloquear_pago(pago)
+        if bloqueado.mp_collector_id and bloqueado.mp_collector_id != cuenta.mp_user_id:
+            # El collector se completó mientras tanto con otra cuenta.
+            raise DevolucionNoPermitida(MENSAJE_PAGO_CAMBIO)
         monto = _validar_devolucion(bloqueado, monto, monto_devuelto_esperado)
         devuelto_antes = bloqueado.monto_devuelto
         payment_id = bloqueado.mp_payment_id
@@ -772,6 +907,7 @@ def devolver_pago(pago, actor, monto=None, monto_devuelto_esperado=None):
     reembolso = mp.reembolsar(
         payment_id, monto_mp,
         clave_idempotencia=clave_devolucion(pago.pk, devuelto_antes, monto),
+        access_token=access_token,
     )
     status = reembolso.get("status")
     if status in MP_REEMBOLSO_EN_PROCESO:

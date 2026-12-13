@@ -38,7 +38,7 @@ from .models import (
     normalizar_nombre_obra_social,
     slug_disponible,
 )
-from pagos.models import EventoPago, Pago, configuracion_de
+from pagos.models import EventoPago, Pago, configuracion_de, cuenta_utilizable_de
 from pagos.services import TransicionPagoInvalida, cambiar_estado_pago, crear_pago
 
 
@@ -1884,8 +1884,11 @@ def cobro_online(psicologo, precio):
     Only public bookings of patients ask for a payment (never appointments
     made by the professional). The amount comes from the psychologist's
     ``ConfiguracionCobro``. When the configuration asks for a payment but
-    Mercado Pago is not configured (``MP_HABILITADO`` off), the booking goes
-    on without payment and a warning is logged (only the psychologist's id).
+    Mercado Pago is not configured (``MP_HABILITADO`` off) or the
+    psychologist has no usable linked Mercado Pago account
+    (``cuenta_utilizable_de``: the money would have nowhere to go), the
+    booking goes on without payment (it is never blocked for this) and a
+    warning is logged (only the psychologist's id).
     """
     configuracion = configuracion_de(psicologo)
     monto = configuracion.monto_a_cobrar(precio)
@@ -1895,6 +1898,13 @@ def cobro_online(psicologo, precio):
         logger_pagos.warning(
             "El psicólogo %s cobra las reservas online pero Mercado Pago no está "
             "habilitado: la reserva sigue sin pago.",
+            psicologo.pk,
+        )
+        return None
+    if cuenta_utilizable_de(psicologo) is None:
+        logger_pagos.warning(
+            "El psicólogo %s cobra las reservas online pero no tiene una cuenta de "
+            "Mercado Pago utilizable: la reserva sigue sin pago.",
             psicologo.pk,
         )
         return None

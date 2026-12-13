@@ -4,9 +4,12 @@ Un único servicio (``procesar_pago_mp``) para el webhook y para el comando
 ``reconciliar_pagos``. Reglas:
 
 - NUNCA se confía en el cuerpo de la notificación: los datos vienen de
-  consultar a MP (``mp.obtener_pago`` / ``mp.buscar_pagos``), siempre SIN
-  locks tomados. Después se toman los locks en el orden obligatorio
-  (psicólogo -> turno -> pagos) y se decide todo con lo que hay en la base.
+  consultar a MP (``mp.obtener_pago`` / ``mp.buscar_pagos``) con el token de
+  la cuenta vinculada del profesional (marketplace), siempre SIN locks
+  tomados. Después se toman los locks en el orden obligatorio (psicólogo ->
+  turno -> pagos) y se decide todo con lo que hay en la base.
+- El pago tiene que ser de esa cuenta (``collector_id``) y de un turno de
+  ESE profesional; si no, se ignora (y se loguea solo con ids).
 - El pago local se ubica por ``mp_payment_id``; si ninguno lo tiene, por
   ``external_reference`` (el uuid del turno) -> el pago principal del
   turno (``services.elegir_pago_principal``, el mismo de ``pago_del_turno``).
@@ -56,8 +59,8 @@ from turnos.services import (
     confirmar_turno_pagado,
 )
 
-from . import mp
-from .models import CENTAVOS, EventoPago, Pago
+from . import cuentas, mp
+from .models import CENTAVOS, CuentaMercadoPago, EventoPago, Pago
 from .services import (
     cambiar_estado_pago,
     crear_pago_adicional,
@@ -104,6 +107,10 @@ RESULTADO_MONTO_NO_COINCIDE = "monto_no_coincide"
 RESULTADO_TRANSICION_INVALIDA = "transicion_invalida"
 RESULTADO_SIN_PAGO = "sin_pago"  # No hay pago local para ese pago de MP.
 RESULTADO_IGNORADO = "ignorado"  # Status desconocido u otro intento sin dinero.
+# Notificaciones (``procesar_notificacion_pago``): ninguna cuenta vinculada
+# entre los vendedores de la notificación, o MP no conoce el pago en ninguna.
+RESULTADO_VENDEDOR_DESCONOCIDO = "vendedor_desconocido"
+RESULTADO_PAGO_DESCONOCIDO = "pago_desconocido"
 
 DETALLE_APROBADO = "Aprobado en Mercado Pago."
 DETALLE_A_DEVOLVER = (
@@ -172,37 +179,105 @@ def _uuid_turno(external_reference):
         return None
 
 
-def _turno_id_de(payment_id, external_reference):
-    """Appointment id of an MP payment (read-only, no locks), or ``None``."""
-    turno_id = (
+def _turno_de(payment_id, external_reference):
+    """``(turno_id, psicologo_id)`` of an MP payment (read-only, no locks), or ``None``."""
+    fila = (
         Pago.objects.filter(mp_payment_id=payment_id)
-        .values_list("turno_id", flat=True)
+        .values_list("turno_id", "turno__psicologo_id")
         .first()
     )
-    if turno_id is not None:
-        return turno_id
+    if fila is not None:
+        return fila
     uuid_turno = _uuid_turno(external_reference)
     if uuid_turno is None:
         return None
-    return Turno.objects.filter(uuid=uuid_turno).values_list("pk", flat=True).first()
+    return Turno.objects.filter(uuid=uuid_turno).values_list("pk", "psicologo_id").first()
 
 
-def procesar_notificacion_pago(payment_id, origen=EventoPago.ORIGEN_WEBHOOK):
-    """Ask Mercado Pago for ``payment_id`` and apply it (``procesar_pago_mp``).
+# Largo máximo de un user id de MP (``CuentaMercadoPago.mp_user_id``).
+MAX_USER_ID = CuentaMercadoPago._meta.get_field("mp_user_id").max_length
 
-    The MP call happens before (and outside) any transaction or lock.
-    ``mp.ErrorMP`` propagates (the webhook maps it to its response).
+
+def _user_id(valor):
+    """An MP user id as text (digits only), or ``None``."""
+    if valor is None or isinstance(valor, bool):
+        return None
+    texto = str(valor).strip()
+    if not texto.isdigit() or not texto.isascii() or len(texto) > MAX_USER_ID:
+        return None
+    return texto
+
+
+def vendedores_candidatos(*valores):
+    """Valid MP user ids among ``valores``, in order and without duplicates."""
+    candidatos = []
+    for valor in valores:
+        user_id = _user_id(valor)
+        if user_id is not None and user_id not in candidatos:
+            candidatos.append(user_id)
+    return candidatos
+
+
+def procesar_notificacion_pago(payment_id, vendedores, origen=EventoPago.ORIGEN_WEBHOOK):
+    """Ask Mercado Pago for ``payment_id`` with each candidate seller's token and apply it.
+
+    ``vendedores``: candidate MP user ids (``vendedores_candidatos``; from
+    the notification, so only a hint). For each one that is a linked
+    account, in order: its token (``cuentas.token_de``) -> ``mp.obtener_pago``
+    -> ``procesar_pago_mp``. A 400/404 (MP does not know the payment in that
+    account) tries the next one. MP calls happen before (and outside) any
+    transaction or lock.
+
+    Returns ``RESULTADO_VENDEDOR_DESCONOCIDO`` (none is a linked account),
+    ``RESULTADO_PAGO_DESCONOCIDO`` (no account knows the payment) or
+    ``procesar_pago_mp``'s result. Raises ``cuentas.CuentaNoUtilizable``
+    when an account could not be used and no other one had the payment (the
+    webhook answers 500 so MP retries; ``reconciliar_pagos`` rescues it
+    after the account is linked again), ``mp.ErrorMPTransitorio`` and other
+    ``mp.ErrorMPPermanente``.
     """
-    datos = mp.obtener_pago(payment_id)
-    return procesar_pago_mp(datos, origen)
+    por_user_id = {
+        cuenta.mp_user_id: cuenta
+        for cuenta in CuentaMercadoPago.objects.filter(mp_user_id__in=list(vendedores))
+    }
+    candidatas = [por_user_id[user_id] for user_id in vendedores if user_id in por_user_id]
+    if not candidatas:
+        return RESULTADO_VENDEDOR_DESCONOCIDO
+    no_utilizable = None
+    for cuenta in candidatas:
+        try:
+            access_token = cuentas.token_de(cuenta)
+        except cuentas.CuentaNoUtilizable as exc:
+            logger.warning(
+                "No se puede consultar el pago %s de MP: la cuenta de MP %s no se puede "
+                "usar (%s).",
+                payment_id, cuenta.pk, exc.codigo,
+            )
+            no_utilizable = exc
+            continue
+        try:
+            datos = mp.obtener_pago(payment_id, access_token=access_token)
+        except mp.ErrorMPPermanente as exc:
+            if exc.status in (400, 404):
+                continue
+            raise
+        return procesar_pago_mp(datos, cuenta, origen)
+    if no_utilizable is not None:
+        raise no_utilizable
+    return RESULTADO_PAGO_DESCONOCIDO
 
 
-def procesar_pago_mp(datos, origen=EventoPago.ORIGEN_WEBHOOK, ahora=None):
+def procesar_pago_mp(datos, cuenta, origen=EventoPago.ORIGEN_WEBHOOK, ahora=None):
     """Apply a payment as Mercado Pago reports it (``mp.CAMPOS_PAGO``).
 
-    ``datos`` must come from asking Mercado Pago (never from a notification
-    body). Must be called without row locks held and without pending MP
-    calls inside: it opens its own transaction and takes the locks in the
+    ``datos`` must come from asking Mercado Pago with ``cuenta``'s token
+    (never from a notification body). The payment must belong to that
+    account (``collector_id == cuenta.mp_user_id``) and to an appointment of
+    ``cuenta``'s professional; otherwise ``RESULTADO_IGNORADO`` (logged with
+    ids). The applied payment gets ``mp_collector_id`` if it had none.
+
+    Must be called without row locks held and without pending MP calls
+    inside: it opens its own transaction and takes the locks in the
     mandatory order (psychologist -> appointment -> payments). Returns one
     of the ``RESULTADO_*`` constants. Never raises for business cases (an
     unknown payment, a stale notification, a transition not allowed): they
@@ -217,16 +292,31 @@ def procesar_pago_mp(datos, origen=EventoPago.ORIGEN_WEBHOOK, ahora=None):
     if payment_id is None:
         logger.warning("Pago de Mercado Pago sin id válido: se ignora.")
         return RESULTADO_IGNORADO
-    turno_id = _turno_id_de(payment_id, datos.get("external_reference"))
-    if turno_id is None:
+    if _user_id(datos.get("collector_id")) != cuenta.mp_user_id:
+        logger.error(
+            "Pago %s de MP de otra cuenta que la consultada (cuenta de MP %s): se ignora.",
+            payment_id, cuenta.pk,
+        )
+        return RESULTADO_IGNORADO
+    turno = _turno_de(payment_id, datos.get("external_reference"))
+    if turno is None:
         logger.warning(
             "Pago %s de Mercado Pago sin turno local (external_reference desconocido).",
             payment_id,
         )
         return RESULTADO_SIN_PAGO
+    turno_id, psicologo_id = turno
+    if psicologo_id != cuenta.psicologo_id:
+        logger.error(
+            "Pago %s de MP (cuenta de MP %s) para el turno %s de otro profesional: se ignora.",
+            payment_id, cuenta.pk, turno_id,
+        )
+        return RESULTADO_IGNORADO
 
     with transaction.atomic():
-        resultado, turno_confirmado = _aplicar(turno_id, payment_id, datos, origen, ahora)
+        resultado, turno_confirmado = _aplicar(
+            turno_id, payment_id, datos, cuenta.mp_user_id, origen, ahora
+        )
 
     if turno_confirmado is not None:
         _avisar_turno_confirmado(turno_confirmado)
@@ -271,7 +361,7 @@ def _bloquear_turno_y_pagos(turno_id):
     return turno, pagos
 
 
-def _elegir_pago(turno, principal, payment_id, status, origen):
+def _elegir_pago(turno, principal, payment_id, status, collector, origen):
     """The local payment for an MP payment no local payment has yet, or ``None``.
 
     ``principal`` is the appointment's main payment (under the locks). It is
@@ -292,6 +382,7 @@ def _elegir_pago(turno, principal, payment_id, status, origen):
     nuevo = crear_pago_adicional(
         turno, principal.monto, principal.moneda, payment_id, Pago.ESTADO_PENDIENTE,
         origen, detalle=DETALLE_SEGUNDO_PAGO, mp_preference_id=principal.mp_preference_id,
+        mp_collector_id=collector,
     )
     logger.warning(
         "Segundo pago de MP (%s) para el turno %s: se registra como pago %s.",
@@ -319,8 +410,11 @@ def _es_vieja(pago, payment_id, status, fecha_mp):
     return status not in MP_CON_DINERO and pago.estado in ESTADOS_SIN_DINERO
 
 
-def _aplicar(turno_id, payment_id, datos, origen, ahora):
+def _aplicar(turno_id, payment_id, datos, collector, origen, ahora):
     """Body of ``procesar_pago_mp`` (inside its transaction): ``(resultado, turno)``.
+
+    ``collector``: the MP user id of the account that collected the payment
+    (already checked against ``datos``).
 
     ``turno`` is not ``None`` only when the appointment was just confirmed
     (the caller sends the emails).
@@ -346,8 +440,10 @@ def _aplicar(turno_id, payment_id, datos, origen, ahora):
             return RESULTADO_IGNORADO, None
         # El monto se valida ANTES de crear o tocar cualquier pago.
         if not _monto_coincide(principal, datos):
-            return _registrar_monto_distinto(turno, principal, payment_id, datos, origen), None
-        pago = _elegir_pago(turno, principal, payment_id, status, origen)
+            return _registrar_monto_distinto(
+                turno, principal, payment_id, datos, collector, origen
+            ), None
+        pago = _elegir_pago(turno, principal, payment_id, status, collector, origen)
         if pago is None:
             return RESULTADO_IGNORADO, None
     elif not _monto_coincide(pago, datos):
@@ -358,6 +454,16 @@ def _aplicar(turno_id, payment_id, datos, origen, ahora):
             pago.pk, payment_id,
         )
         return RESULTADO_MONTO_NO_COINCIDE, None
+
+    if pago.mp_collector_id and pago.mp_collector_id != collector:
+        # La preferencia de este pago se creó con otra cuenta de MP: no
+        # debería pasar (cambiar de cuenta está bloqueado con pagos en curso).
+        logger.error(
+            "Pago %s: el pago %s de MP es de otra cuenta que la que creó la preferencia; "
+            "no se aplica (revisar).",
+            pago.pk, payment_id,
+        )
+        return RESULTADO_IGNORADO, None
 
     fecha_mp = _fecha(datos.get("date_last_updated"))
     if _es_vieja(pago, payment_id, status, fecha_mp):
@@ -373,6 +479,8 @@ def _aplicar(turno_id, payment_id, datos, origen, ahora):
     }
     if fecha_mp is not None:
         campos["mp_fecha_ultima_actualizacion"] = fecha_mp
+    if not pago.mp_collector_id:
+        campos["mp_collector_id"] = collector
     reembolsado = _decimal(datos.get("transaction_amount_refunded")) or Decimal("0")
 
     if status == MP_APROBADO:
@@ -457,7 +565,7 @@ def _cambiar(pago, nuevo_estado, origen, detalle, campos):
     return RESULTADO_ACTUALIZADO
 
 
-def _registrar_monto_distinto(turno, principal, payment_id, datos, origen):
+def _registrar_monto_distinto(turno, principal, payment_id, datos, collector, origen):
     """An MP payment for another amount or currency than ``principal``'s.
 
     ``principal`` is never touched. With money (approved / in process) the
@@ -474,7 +582,10 @@ def _registrar_monto_distinto(turno, principal, payment_id, datos, origen):
             payment_id, status, principal.pk,
         )
         return RESULTADO_IGNORADO
-    campos = {"detalle_estado": str(datos.get("status_detail") or "")[:100]}
+    campos = {
+        "detalle_estado": str(datos.get("status_detail") or "")[:100],
+        "mp_collector_id": collector,
+    }
     fecha_mp = _fecha(datos.get("date_last_updated"))
     if fecha_mp is not None:
         campos["mp_fecha_ultima_actualizacion"] = fecha_mp

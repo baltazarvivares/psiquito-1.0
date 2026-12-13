@@ -7,6 +7,8 @@ import logging
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.views import redirect_to_login
+from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.http import (
     Http404,
@@ -223,6 +225,9 @@ def retorno(request, estado):
 # Largo máximo aceptado de ``data.id`` (el de ``Pago.mp_payment_id``).
 MAX_DATA_ID = 32
 TIPO_PAGO = "payment"
+# Vinculación / desvinculación de la aplicación por parte de un vendedor.
+TIPO_MP_CONNECT = "mp-connect"
+TIPOS_ACEPTADOS = frozenset({TIPO_PAGO, TIPO_MP_CONNECT})
 
 
 def _tipo_notificacion(request, cuerpo):
@@ -245,13 +250,20 @@ def webhook(request):
        ``data.id``, see ``pagos.firma``) missing, wrong or out of
        ``MP_WEBHOOK_TOLERANCIA_SEGUNDOS`` -> 401, nothing else is read.
     3. Body that is not a JSON object -> 400. Types other than "payment"
-       -> 200, ignored. Missing or non-numeric ``data.id`` -> 400.
-    4. The body is never trusted: the payment is fetched from Mercado Pago
-       (``conciliacion.procesar_notificacion_pago``) and applied. 200 when
-       processed or deliberately discarded (stale, unknown payment, a
-       transition not allowed); 503 on a transient MP error and 500 on
-       other MP errors (e.g. a rejected token), so MP retries; a payment MP
-       does not know (404/400) -> 200.
+       and "mp-connect" -> 200, ignored.
+    4. "mp-connect": see ``_mp_connect``.
+    5. "payment": missing or non-numeric ``data.id`` -> 400. The body is
+       never trusted: the seller candidates (query ``vendedor``, which our
+       preferences put in ``notification_url``, and the body's ``user_id``)
+       are only a hint to pick which linked account's token asks Mercado
+       Pago for the payment (``conciliacion.procesar_notificacion_pago``),
+       and the payment is applied only if it belongs to that account and
+       to one of its professional's appointments. 200 when processed or
+       deliberately discarded (stale, unknown payment or seller, a
+       transition not allowed); 503 on a transient MP error; 500 when the
+       account cannot be used (needs a new link: ``reconciliar_pagos``
+       rescues it later) or on other MP errors (e.g. a rejected token), so
+       MP retries; a payment MP does not know (404/400) -> 200.
 
     Logs carry only ids and reasons: never the headers, the signature nor
     the payload.
@@ -281,29 +293,75 @@ def webhook(request):
         return HttpResponse(status=400)
 
     tipo = _tipo_notificacion(request, cuerpo)
-    if tipo != TIPO_PAGO:
+    if tipo not in TIPOS_ACEPTADOS:
         logger.info("Notificación de Mercado Pago de tipo %r ignorada.", tipo[:30])
         return HttpResponse(status=200)
+    if tipo == TIPO_MP_CONNECT:
+        return _mp_connect(cuerpo)
 
     payment_id = firma.normalizar_data_id(data_id)
     if not payment_id.isdigit() or len(payment_id) > MAX_DATA_ID:
         logger.warning("Notificación de pago de Mercado Pago sin data.id válido.")
         return HttpResponse(status=400)
 
+    vendedores = conciliacion.vendedores_candidatos(
+        request.GET.get("vendedor"), cuerpo.get("user_id")
+    )
     try:
-        resultado = conciliacion.procesar_notificacion_pago(payment_id)
+        resultado = conciliacion.procesar_notificacion_pago(payment_id, vendedores)
+    except cuentas.CuentaNoUtilizable:
+        # Ya logueado: que MP reintente; si la cuenta vuelve a vincularse,
+        # ``reconciliar_pagos`` lo rescata.
+        logger.error(
+            "No se pudo consultar el pago %s: la cuenta de MP del profesional no se puede usar.",
+            payment_id,
+        )
+        return HttpResponse(status=500)
     except mp.ErrorMPTransitorio:
         # Ya logueado en ``mp``: que MP reintente.
         return HttpResponse(status=503)
-    except mp.ErrorMPPermanente as exc:
-        if exc.status in (400, 404):
-            logger.warning("Mercado Pago no conoce el pago %s: notificación ignorada.", payment_id)
-            return HttpResponse(status=200)
+    except mp.ErrorMPPermanente:
         # Token rechazado u otro error de configuración: que MP reintente
         # (y queda el comando ``reconciliar_pagos`` de rescate).
         logger.error("No se pudo consultar el pago %s a Mercado Pago.", payment_id)
         return HttpResponse(status=500)
-    logger.info("Notificación del pago %s de Mercado Pago: %s.", payment_id, resultado)
+    if resultado == conciliacion.RESULTADO_VENDEDOR_DESCONOCIDO:
+        logger.warning(
+            "Notificación del pago %s de Mercado Pago de un vendedor sin cuenta vinculada "
+            "(%s): ignorada.",
+            payment_id, ", ".join(vendedores) or "sin vendedor",
+        )
+    elif resultado == conciliacion.RESULTADO_PAGO_DESCONOCIDO:
+        logger.warning("Mercado Pago no conoce el pago %s: notificación ignorada.", payment_id)
+    else:
+        logger.info("Notificación del pago %s de Mercado Pago: %s.", payment_id, resultado)
+    return HttpResponse(status=200)
+
+
+def _es_desautorizacion(cuerpo):
+    accion = cuerpo.get("action")
+    return isinstance(accion, str) and "deauthoriz" in accion.lower()
+
+
+def _mp_connect(cuerpo):
+    """A seller linked or unlinked Psiquito's application ("mp-connect").
+
+    Only a deauthorization of a linked account does something, and the body
+    is not trusted: ``cuentas.verificar_desautorizacion`` asks Mercado Pago
+    with the account's token and flags the account only if MP rejects it.
+    MP could not tell -> 503 (MP retries). Anything else -> 200.
+    """
+    if not _es_desautorizacion(cuerpo):
+        logger.info("Notificación mp-connect que no es una desautorización: ignorada.")
+        return HttpResponse(status=200)
+    candidatos = conciliacion.vendedores_candidatos(cuerpo.get("user_id"))
+    if not candidatos:
+        logger.warning("Notificación de desautorización de Mercado Pago sin user_id válido.")
+        return HttpResponse(status=200)
+    resultado = cuentas.verificar_desautorizacion(candidatos[0])
+    if resultado == cuentas.DESAUTORIZACION_NO_VERIFICABLE:
+        return HttpResponse(status=503)
+    logger.info("Notificación de desautorización de Mercado Pago: %s.", resultado)
     return HttpResponse(status=200)
 
 
@@ -601,9 +659,14 @@ def configuracion_cobro(request):
     if request.method == "POST":
         form = ConfiguracionCobroForm(request.POST, instance=configuracion_de(psicologo))
         if form.is_valid():
-            guardar_configuracion_cobro(form.instance)
-            messages.success(request, "Se guardó la configuración del cobro online.")
-            return redirect("pagos:configuracion_cobro")
+            try:
+                guardar_configuracion_cobro(form.instance)
+            except ValidationError as exc:
+                # La cuenta se desvinculó mientras tanto (otra pestaña).
+                form.add_error(None, exc)
+            else:
+                messages.success(request, "Se guardó la configuración del cobro online.")
+                return redirect("pagos:configuracion_cobro")
     return _render_configuracion(request, psicologo, form=form)
 
 
@@ -620,6 +683,11 @@ MENSAJE_VINCULACION_ERROR_MP = (
 MENSAJE_VINCULACION_OK = (
     "Listo: vinculaste tu cuenta de Mercado Pago. Ya podés elegir qué cobrar al reservar."
 )
+MENSAJE_VINCULACION_SIN_SESION = (
+    "Tu sesión se había cerrado antes de terminar la vinculación con Mercado Pago, así "
+    "que la cuenta no se vinculó. Volvé a tocar \"Vincular Mercado Pago\"."
+)
+# El login no muestra mensajes: este se ve en "Cobro online" al volver a entrar.
 MENSAJE_DESVINCULACION_OK = (
     "Desvinculaste tu cuenta de Mercado Pago y las reservas online quedaron sin pago. "
     "Si querés, revocá también el permiso de Psiquito desde tu cuenta de Mercado Pago."
@@ -642,21 +710,28 @@ def vincular_mercadopago(request):
 
 
 @never_cache
-@login_required
 @require_GET
 def callback_mercadopago(request):
     """Mercado Pago's OAuth redirect: ``?code=&state=`` or ``?error=``.
 
     Always ends on "Cobro online" with a message. The state is checked and
     consumed by ``cuentas.completar_vinculacion``; on ``?error=`` (e.g. the
-    professional cancelled) the link in progress is discarded.
+    professional cancelled) the link in progress is discarded only if the
+    state received is the session's current one. Without a session (it
+    expired while on MP's site) it goes to the login with a message and
+    ``next`` = "Cobro online", never carrying the code or the state (they
+    would end up in the login URL, the browser history and logs; the link
+    in progress was in the lost session anyway).
     """
+    if not request.user.is_authenticated:
+        messages.info(request, MENSAJE_VINCULACION_SIN_SESION)
+        return redirect_to_login(reverse("pagos:configuracion_cobro"))
     psicologo, denegado = _psicologo_o_403(request)
     if denegado:
         return denegado
     error = request.GET.get("error", "")
     if error:
-        cuentas.descartar_vinculacion_en_curso(request)
+        cuentas.descartar_vinculacion_en_curso(request, request.GET.get("state", ""))
         if error == "access_denied":
             messages.info(request, MENSAJE_VINCULACION_CANCELADA)
         else:

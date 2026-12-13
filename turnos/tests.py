@@ -8802,7 +8802,7 @@ class InterfazRedisenoL3Tests(_CambiosPacienteMixin, TestCase):
 
 # --- Tanda P2: reserva con pago y retención del horario ----------------------
 
-from pagos.models import ConfiguracionCobro, EventoPago, Pago  # noqa: E402
+from pagos.models import ConfiguracionCobro, CuentaMercadoPago, EventoPago, Pago  # noqa: E402
 from pagos.services import (  # noqa: E402
     TransicionPagoInvalida,
     cambiar_estado_pago,
@@ -8826,6 +8826,12 @@ class _ReservaConPagoMixin(_AgendaPublicaMixin):
             modo=ConfiguracionCobro.MODO_SENA_FIJA,
             monto_fijo=Decimal("5000"),
             minutos_retencion=20,
+        )
+        # Cuenta de MP vinculada y utilizable (la reserva no descifra el token).
+        self.cuenta_mp = CuentaMercadoPago.objects.create(
+            psicologo=self.psicologo, mp_user_id="555000111", access_token_cifrado="-",
+            refresh_token_cifrado="-", vence_en=timezone.now() + timedelta(days=150),
+            live_mode=False,
         )
         self.ahora = timezone.now()
 
@@ -8947,6 +8953,27 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
         self.config.save()
         _respuesta, turno = self._reservar_con_pago()
         self.assertEqual(turno.pagos.get().monto, Decimal("6000.00"))
+
+    def test_sin_cuenta_de_mp_utilizable_sigue_sin_pago_y_avisa_en_el_log(self):
+        for preparar in (
+            lambda: CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(
+                requiere_revincular=True
+            ),
+            lambda: CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).update(
+                requiere_revincular=False, vence_en=timezone.now() - timedelta(minutes=1)
+            ),
+            lambda: CuentaMercadoPago.objects.filter(pk=self.cuenta_mp.pk).delete(),
+        ):
+            preparar()
+            Turno.objects.filter(psicologo=self.psicologo).delete()
+            with self.assertLogs("pagos", "WARNING") as logs:
+                self._reservar()
+            turno = Turno.objects.get(psicologo=self.psicologo)
+            self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+            self.assertFalse(Pago.objects.exists())
+            texto = "\n".join(logs.output)
+            self.assertIn("no tiene una cuenta de Mercado Pago utilizable", texto)
+            self.assertNotIn("nueva.paciente", texto)
 
     @override_settings(MP_HABILITADO=False)
     def test_mp_deshabilitado_sigue_sin_pago_y_avisa_en_el_log(self):

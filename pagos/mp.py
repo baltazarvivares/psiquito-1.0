@@ -2,6 +2,11 @@
 
 Todo lo demás (services, vistas, tests) pasa por estas funciones. Reglas:
 
+- Modelo marketplace: las funciones de cobro (preferencia, consulta,
+  búsqueda, devolución) reciben el ``access_token`` de la cuenta del
+  profesional (``pagos.cuentas.token_de``) y lo mandan SOLO en las
+  opciones de esa llamada (``RequestOptions``); el cliente del SDK no lleva
+  ningún token propio. El token nunca se loguea ni va en una excepción.
 - Si ``MP_HABILITADO`` está apagado, ninguna función de cobro llama al SDK:
   lanzan ``ErrorMPPermanente("Cobros deshabilitados")``. Las de OAuth
   (``intercambiar_codigo``, ``renovar_token``) dependen en cambio de
@@ -26,7 +31,7 @@ from django.conf import settings
 from mercadopago.config import RequestOptions
 from mercadopago.errors import MercadoPagoError
 
-from .logging_filters import ocultar_secretos
+from .logging_filters import OCULTO, ocultar_secretos
 
 logger = logging.getLogger("pagos")
 
@@ -42,6 +47,7 @@ MAX_TEXTO_ERROR = 80
 CENTAVOS = Decimal("0.01")
 
 MENSAJE_DESHABILITADO = "Cobros deshabilitados"
+MENSAJE_SIN_TOKEN = "Falta el token de la cuenta de Mercado Pago."
 
 # Campos de un pago que se devuelven (``obtener_pago``).
 CAMPOS_PAGO = (
@@ -54,6 +60,8 @@ CAMPOS_PAGO = (
     "date_last_updated",
     "date_approved",
     "transaction_amount_refunded",
+    # Cuenta de MP que cobró: tiene que ser la del profesional del turno.
+    "collector_id",
 )
 CAMPOS_REEMBOLSO = ("id", "amount", "status")
 
@@ -89,13 +97,25 @@ def a_float_centavos(monto):
 
 
 def _sdk():
-    """A new SDK client with the configured access token."""
-    return mercadopago.SDK(settings.MP_ACCESS_TOKEN)
+    """A new SDK client without a token of its own.
+
+    The SDK insists on a token string; ``"-"`` is only a placeholder; every
+    call passes the seller's token in its ``RequestOptions`` (``_opciones``),
+    which is what the SDK uses.
+    """
+    return mercadopago.SDK("-")
 
 
-def _opciones(clave_idempotencia=None):
-    """Per-call request options: short timeout, few retries, idempotency key."""
+def _verificar_token(access_token):
+    """The seller's token must be a non-empty string (never echoed)."""
+    if not isinstance(access_token, str) or not access_token.strip():
+        raise ErrorMPPermanente(MENSAJE_SIN_TOKEN)
+
+
+def _opciones(access_token, clave_idempotencia=None):
+    """Per-call options: the seller's token, short timeout, few retries, idempotency key."""
     opciones = RequestOptions(
+        access_token=access_token,
         connection_timeout=TIMEOUT_SEGUNDOS,
         max_retries=REINTENTOS,
     )
@@ -111,21 +131,28 @@ def _verificar_habilitado():
         raise ErrorMPPermanente(MENSAJE_DESHABILITADO)
 
 
-def _texto_corto(cuerpo):
-    """Short ``error``/``message`` of an MP error body, truncated (or ``""``)."""
+def _texto_corto(cuerpo, secreto=None):
+    """Short ``error``/``message`` of an MP error body, truncated (or ``""``).
+
+    ``secreto`` (the seller's token used in the call) is redacted too: it is
+    not in the settings, so the logging filter would not know it.
+    """
     if not isinstance(cuerpo, dict):
         return ""
     for clave in ("error", "message"):
         valor = cuerpo.get(clave)
         if isinstance(valor, str) and valor.strip():
             # Por si MP repitiera una credencial en el mensaje.
-            return ocultar_secretos(valor.strip())[:MAX_TEXTO_ERROR]
+            valor = valor.strip()
+            if secreto:
+                valor = valor.replace(secreto, OCULTO)
+            return ocultar_secretos(valor)[:MAX_TEXTO_ERROR]
     return ""
 
 
-def _error_por_status(status, cuerpo, operacion):
+def _error_por_status(status, cuerpo, operacion, secreto=None):
     """``ErrorMPTransitorio``/``ErrorMPPermanente`` for an HTTP error status."""
-    texto = _texto_corto(cuerpo)
+    texto = _texto_corto(cuerpo, secreto)
     mensaje = f"Mercado Pago respondió {status} al {operacion}"
     if texto:
         mensaje = f"{mensaje} ({texto})"
@@ -146,12 +173,13 @@ def _es_invalid_grant(status, cuerpo):
     )
 
 
-def _llamar(operacion, funcion):
+def _llamar(operacion, funcion, secreto=None):
     """Run an SDK call and return its ``response`` dict (2xx only).
 
     Network errors and timeouts (``requests``), the SDK's typed errors and
     non-2xx statuses are translated; nothing of the original exception is
-    chained or logged beyond its class name.
+    chained or logged beyond its class name. ``secreto``: the token used in
+    the call, redacted from MP's error text.
     """
     try:
         resultado = funcion()
@@ -180,14 +208,17 @@ def _llamar(operacion, funcion):
     status = resultado.get("status") or 0
     cuerpo = resultado.get("response")
     if not 200 <= status < 300:
-        raise _error_por_status(status, cuerpo, operacion)
+        raise _error_por_status(status, cuerpo, operacion, secreto)
     if not isinstance(cuerpo, dict):
         raise ErrorMPTransitorio(f"Respuesta inesperada de Mercado Pago al {operacion}.")
     return cuerpo
 
 
-def crear_preferencia(datos, clave_idempotencia):
+def crear_preferencia(datos, clave_idempotencia, *, access_token):
     """Create a Checkout Pro preference; return ``(preference_id, init_point)``.
+
+    ``access_token`` is the professional's (the seller's): the payment goes
+    to that account.
 
     Always ``init_point``, also in the "prueba" environment, even if the
     response carries ``sandbox_init_point``: Mercado Pago's current Checkout
@@ -198,6 +229,7 @@ def crear_preferencia(datos, clave_idempotencia):
     ``sandbox_init_point`` is the legacy sandbox flow.
     """
     _verificar_habilitado()
+    _verificar_token(access_token)
     sdk = _sdk()
 
     def _crear():
@@ -210,9 +242,9 @@ def crear_preferencia(datos, clave_idempotencia):
                 "ignore", message="notification_url is deprecated",
                 category=DeprecationWarning,
             )
-            return sdk.preference().create(datos, _opciones(clave_idempotencia))
+            return sdk.preference().create(datos, _opciones(access_token, clave_idempotencia))
 
-    cuerpo = _llamar("crear la preferencia", _crear)
+    cuerpo = _llamar("crear la preferencia", _crear, access_token)
     preference_id = cuerpo.get("id")
     init_point = cuerpo.get("init_point")
     if not preference_id or not init_point:
@@ -220,16 +252,19 @@ def crear_preferencia(datos, clave_idempotencia):
     return str(preference_id), str(init_point)
 
 
-def obtener_pago(payment_id):
+def obtener_pago(payment_id, *, access_token):
     """Reduced data of a payment (``CAMPOS_PAGO`` only). 404 is permanent.
 
-    A response for another payment id than ``payment_id`` raises
-    ``ErrorMPPermanente`` (its data is never applied).
+    Asked with the seller's ``access_token``: MP answers 404 for a payment
+    of another account. A response for another payment id than
+    ``payment_id`` raises ``ErrorMPPermanente`` (its data is never applied).
     """
     _verificar_habilitado()
+    _verificar_token(access_token)
     sdk = _sdk()
     cuerpo = _llamar(
-        "consultar el pago", lambda: sdk.payment().get(payment_id, _opciones())
+        "consultar el pago", lambda: sdk.payment().get(payment_id, _opciones(access_token)),
+        access_token,
     )
     if str(cuerpo.get("id")) != str(payment_id):
         # Nunca aplicar los datos de otro pago que el pedido.
@@ -243,13 +278,16 @@ def obtener_pago(payment_id):
 MAX_PAGOS_BUSQUEDA = 30
 
 
-def buscar_pagos(external_reference):
+def buscar_pagos(external_reference, *, access_token):
     """Payments with this ``external_reference`` (newest first), reduced.
 
-    Each one carries ``CAMPOS_PAGO`` only. For the rescue reconciliation
-    (``reconciliar_pagos``): finds payments whose notification was lost.
+    Each one carries ``CAMPOS_PAGO`` only. Searched with the seller's
+    ``access_token`` (only that account's payments). For the rescue
+    reconciliation (``reconciliar_pagos``): finds payments whose
+    notification was lost.
     """
     _verificar_habilitado()
+    _verificar_token(access_token)
     sdk = _sdk()
     filtros = {
         "external_reference": str(external_reference),
@@ -258,7 +296,8 @@ def buscar_pagos(external_reference):
         "limit": MAX_PAGOS_BUSQUEDA,
     }
     cuerpo = _llamar(
-        "buscar los pagos", lambda: sdk.payment().search(filtros, _opciones())
+        "buscar los pagos", lambda: sdk.payment().search(filtros, _opciones(access_token)),
+        access_token,
     )
     resultados = cuerpo.get("results")
     if not isinstance(resultados, list):
@@ -270,22 +309,52 @@ def buscar_pagos(external_reference):
     ]
 
 
-def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+def reembolsar(payment_id, monto=None, *, clave_idempotencia, access_token):
     """Refund a payment: in full without ``monto``, partially with it.
 
-    ``monto`` (``Decimal`` or number) is sent as a float of the value
-    rounded to cents. Returns the refund's ``id``, ``amount`` and ``status``.
+    ``access_token`` must be the one of the account that collected the
+    payment. ``monto`` (``Decimal`` or number) is sent as a float of the
+    value rounded to cents. Returns the refund's ``id``, ``amount`` and
+    ``status``.
     """
     _verificar_habilitado()
+    _verificar_token(access_token)
     sdk = _sdk()
     datos = None
     if monto is not None:
         datos = {"amount": a_float_centavos(monto)}
     cuerpo = _llamar(
         "devolver el pago",
-        lambda: sdk.refund().create(payment_id, datos, _opciones(clave_idempotencia)),
+        lambda: sdk.refund().create(
+            payment_id, datos, _opciones(access_token, clave_idempotencia)
+        ),
+        access_token,
     )
     return {campo: cuerpo.get(campo) for campo in CAMPOS_REEMBOLSO}
+
+
+def token_sigue_valido(access_token):
+    """Whether Mercado Pago still accepts ``access_token`` (``GET /users/me``).
+
+    ``True``: it answered 2xx. ``False``: 401/403 (revoked or expired: the
+    account has to be linked again). ``None``: anything else (network,
+    429, 5xx or another 4xx): nothing can be concluded now. Never raises
+    for MP errors and never logs the token. Needs ``MP_HABILITADO``.
+    """
+    _verificar_habilitado()
+    _verificar_token(access_token)
+    sdk = _sdk()
+    try:
+        _llamar(
+            "verificar la cuenta", lambda: sdk.user().get(_opciones(access_token)), access_token
+        )
+    except ErrorMPPermanente as exc:
+        if exc.status in (401, 403):
+            return False
+        return None
+    except ErrorMPTransitorio:
+        return None
+    return True
 
 
 # --- OAuth (marketplace): vincular y renovar la cuenta de cada profesional ---

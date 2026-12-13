@@ -6,7 +6,16 @@ vencido o cancelado), busca en Mercado Pago los pagos de su turno
 (``external_reference`` = uuid del turno) y aplica cada uno con la MISMA
 lógica que el webhook (``pagos.conciliacion.procesar_pago_mp``, origen
 "sistema"). Cubre las notificaciones que se perdieron (incluidas las que
-llegaron cuando el webhook todavía era provisorio y respondía 503).
+llegaron cuando el webhook todavía era provisorio y respondía 503, y las
+que respondió 500 porque la cuenta del profesional necesitaba volver a
+vincularse).
+
+Marketplace: cada turno se busca con el token de la cuenta de Mercado Pago
+vinculada de su profesional (``pagos.cuentas.token_de``). Sin cuenta, o con
+una que no se puede usar (hay que volver a vincularla), avisa por stderr y
+sigue con el resto. Un pago local cuya preferencia se creó con OTRA cuenta
+(``mp_collector_id`` distinto del de la cuenta actual) se saltea con aviso:
+esa cuenta ya no está vinculada.
 
 Relación con ``limpiar_retenciones`` (``liberar_pagos_vencidos``): el barrido
 no libera turnos con un pago "en proceso" o "aprobado", pero si se perdió la
@@ -32,9 +41,9 @@ from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
-from pagos import mp
+from pagos import cuentas, mp
 from pagos.conciliacion import procesar_pago_mp
-from pagos.models import EventoPago, Pago
+from pagos.models import CuentaMercadoPago, EventoPago, Pago
 
 ESTADOS_A_RECONCILIAR = (
     Pago.ESTADO_PENDIENTE,
@@ -92,14 +101,44 @@ class Command(BaseCommand):
 
         # Varios pagos locales pueden ser del mismo turno: se busca una vez.
         turnos = {}
+        pagos_por_turno = {}
         for pago in pagos_a_reconciliar(horas):
             turnos.setdefault(pago.turno_id, pago.turno)
+            pagos_por_turno.setdefault(pago.turno_id, []).append(pago)
 
         revisados = errores = 0
         resultados = {}
         for turno in turnos.values():
+            cuenta = CuentaMercadoPago.objects.filter(psicologo_id=turno.psicologo_id).first()
+            if cuenta is None:
+                errores += 1
+                self.stderr.write(
+                    f"Turno {turno.pk}: su profesional no tiene una cuenta de Mercado Pago "
+                    "vinculada; no se busca."
+                )
+                continue
+            ajenos = [
+                pago for pago in pagos_por_turno[turno.pk]
+                if pago.mp_collector_id and pago.mp_collector_id != cuenta.mp_user_id
+            ]
+            for pago in ajenos:
+                self.stderr.write(
+                    f"Pago {pago.pk} (turno {turno.pk}): se cobró con otra cuenta de Mercado "
+                    "Pago que la vinculada ahora; se saltea."
+                )
+            if len(ajenos) == len(pagos_por_turno[turno.pk]):
+                continue
             try:
-                pagos_mp = mp.buscar_pagos(turno.uuid)
+                access_token = cuentas.token_de(cuenta)
+            except cuentas.CuentaNoUtilizable as exc:
+                errores += 1
+                self.stderr.write(
+                    f"Turno {turno.pk}: la cuenta de Mercado Pago de su profesional no se "
+                    f"puede usar ({exc.codigo}); no se busca."
+                )
+                continue
+            try:
+                pagos_mp = mp.buscar_pagos(turno.uuid, access_token=access_token)
             except mp.ErrorMP:
                 # Ya logueado en ``mp`` (sin datos sensibles); sigue con el resto.
                 errores += 1
@@ -113,7 +152,7 @@ class Command(BaseCommand):
                         f"en estado {datos.get('status')!r}."
                     )
                     continue
-                resultado = procesar_pago_mp(datos, EventoPago.ORIGEN_SISTEMA)
+                resultado = procesar_pago_mp(datos, cuenta, EventoPago.ORIGEN_SISTEMA)
                 resultados[resultado] = resultados.get(resultado, 0) + 1
                 self.stdout.write(
                     f"Turno {turno.pk}: pago {datos.get('id')} de MP -> {resultado}."
