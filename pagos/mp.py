@@ -2,8 +2,10 @@
 
 Todo lo demás (services, vistas, tests) pasa por estas funciones. Reglas:
 
-- Si ``MP_HABILITADO`` está apagado, ninguna función llama al SDK: lanzan
-  ``ErrorMPPermanente("Cobros deshabilitados")``.
+- Si ``MP_HABILITADO`` está apagado, ninguna función de cobro llama al SDK:
+  lanzan ``ErrorMPPermanente("Cobros deshabilitados")``. Las de OAuth
+  (``intercambiar_codigo``, ``renovar_token``) dependen en cambio de
+  ``MP_MARKETPLACE_CONFIGURADO``.
 - Los errores se traducen a ``ErrorMPTransitorio`` (timeout, red, 429, 5xx:
   conviene reintentar más tarde) o ``ErrorMPPermanente`` (otros 4xx).
 - Los mensajes de las excepciones y los logs llevan solo el código HTTP y,
@@ -57,10 +59,15 @@ CAMPOS_REEMBOLSO = ("id", "amount", "status")
 
 
 class ErrorMP(Exception):
-    """Base error of a Mercado Pago call (message never carries secrets)."""
+    """Base error of a Mercado Pago call (message never carries secrets).
 
-    def __init__(self, mensaje, status=None):
+    ``codigo`` is a short code chosen by us (e.g. ``"invalid_grant"``) when
+    the caller has to tell a specific error apart; ``None`` otherwise.
+    """
+
+    def __init__(self, mensaje, status=None, codigo=None):
         self.status = status
+        self.codigo = codigo
         super().__init__(mensaje)
 
 
@@ -125,7 +132,18 @@ def _error_por_status(status, cuerpo, operacion):
     transitorio = not status or status == 429 or status >= 500
     clase = ErrorMPTransitorio if transitorio else ErrorMPPermanente
     logger.warning("%s.", mensaje)
-    return clase(mensaje, status=status)
+    codigo = CODIGO_INVALID_GRANT if _es_invalid_grant(status, cuerpo) else None
+    return clase(mensaje, status=status, codigo=codigo)
+
+
+def _es_invalid_grant(status, cuerpo):
+    """A 400/401 whose ``error`` or ``message`` says ``invalid_grant`` (OAuth)."""
+    if status not in (400, 401) or not isinstance(cuerpo, dict):
+        return False
+    return any(
+        isinstance(cuerpo.get(clave), str) and "invalid_grant" in cuerpo[clave].lower()
+        for clave in ("error", "message")
+    )
 
 
 def _llamar(operacion, funcion):
@@ -268,3 +286,155 @@ def reembolsar(payment_id, monto=None, *, clave_idempotencia):
         lambda: sdk.refund().create(payment_id, datos, _opciones(clave_idempotencia)),
     )
     return {campo: cuerpo.get(campo) for campo in CAMPOS_REEMBOLSO}
+
+
+# --- OAuth (marketplace): vincular y renovar la cuenta de cada profesional ---
+
+MENSAJE_MARKETPLACE_NO_CONFIGURADO = "Vinculación de cuentas de Mercado Pago no configurada"
+# Códigos propios (``ErrorMP.codigo``) de los errores de OAuth.
+CODIGO_NO_CONFIGURADO = "no_configurado"
+# MP rechazó el refresh token (vencido, revocado o ya usado): la cuenta
+# tiene que volver a vincularse.
+CODIGO_INVALID_GRANT = "invalid_grant"
+# La respuesta del canje no trae refresh token (p. ej. la aplicación de MP no
+# tiene el permiso offline_access).
+CODIGO_SIN_REFRESH_TOKEN = "sin_refresh_token"
+CODIGO_RESPUESTA_INCOMPLETA = "respuesta_incompleta"
+# Vigencia del access token según la documentación de MP (180 días), por si
+# la respuesta no trae ``expires_in``.
+EXPIRES_IN_POR_DEFECTO = 180 * 24 * 60 * 60
+# Largo máximo de ``user_id`` (``CuentaMercadoPago.mp_user_id``).
+MAX_USER_ID = 32
+
+
+def _sdk_oauth():
+    """SDK client for ``/oauth/token`` (credentials go in the body).
+
+    The SDK insists on a bearer token; ``_opciones_oauth`` removes the
+    ``Authorization`` header, so the client secret is only a placeholder
+    here and travels just in the body, as in Mercado Pago's OAuth docs.
+    """
+    return mercadopago.SDK(settings.MP_CLIENT_SECRET or "-")
+
+
+def _opciones_oauth():
+    """Options for the token endpoint: short timeout and NO automatic retries.
+
+    The authorization code is single-use and the refresh token rotates: a
+    blind retry after a lost response would send an already-used value and
+    get ``invalid_grant``. ``Authorization: None`` makes ``requests`` drop
+    the header the SDK always adds.
+    """
+    opciones = RequestOptions(connection_timeout=TIMEOUT_SEGUNDOS, max_retries=0)
+    opciones.custom_headers = {"Authorization": None}
+    return opciones
+
+
+def _verificar_marketplace():
+    if not settings.MP_MARKETPLACE_CONFIGURADO:
+        raise ErrorMPPermanente(
+            MENSAJE_MARKETPLACE_NO_CONFIGURADO, codigo=CODIGO_NO_CONFIGURADO
+        )
+
+
+def _datos_token(cuerpo, operacion):
+    """Validated, reduced token response (only the fields the app uses).
+
+    Raises ``ErrorMPPermanente`` (with ``codigo``) when ``access_token``,
+    ``refresh_token`` or ``user_id`` are missing; the message names the
+    missing field, never a value.
+    """
+    access_token = cuerpo.get("access_token")
+    refresh_token = cuerpo.get("refresh_token")
+    user_id = cuerpo.get("user_id")
+    if not isinstance(access_token, str) or not access_token.strip():
+        logger.error("Mercado Pago no devolvió el access token al %s.", operacion)
+        raise ErrorMPPermanente(
+            f"Mercado Pago no devolvió el access token al {operacion}.",
+            codigo=CODIGO_RESPUESTA_INCOMPLETA,
+        )
+    if not isinstance(refresh_token, str) or not refresh_token.strip():
+        logger.error(
+            "Mercado Pago no devolvió el refresh token al %s (¿falta el permiso "
+            "offline_access en la aplicación?).",
+            operacion,
+        )
+        raise ErrorMPPermanente(
+            f"Mercado Pago no devolvió el refresh token al {operacion}.",
+            codigo=CODIGO_SIN_REFRESH_TOKEN,
+        )
+    if isinstance(user_id, bool) or not isinstance(user_id, (int, str)):
+        user_id = ""
+    user_id = str(user_id).strip()
+    if not user_id.isdigit() or len(user_id) > MAX_USER_ID:
+        logger.error("Mercado Pago no devolvió un user_id válido al %s.", operacion)
+        raise ErrorMPPermanente(
+            f"Mercado Pago no devolvió el usuario al {operacion}.",
+            codigo=CODIGO_RESPUESTA_INCOMPLETA,
+        )
+    expires_in = cuerpo.get("expires_in")
+    if isinstance(expires_in, bool) or not str(expires_in).strip().isdigit():
+        expires_in = 0
+    if int(expires_in) <= 0:
+        logger.warning(
+            "Mercado Pago no devolvió expires_in al %s: se asumen 180 días.", operacion
+        )
+        expires_in = EXPIRES_IN_POR_DEFECTO
+    live_mode = cuerpo.get("live_mode")
+    return {
+        "access_token": access_token.strip(),
+        "refresh_token": refresh_token.strip(),
+        "user_id": user_id,
+        "expires_in": int(expires_in),
+        # None si MP no lo informa: quien llama decide (la vinculación lo rechaza).
+        "live_mode": live_mode if isinstance(live_mode, bool) else None,
+        "scope": cuerpo.get("scope") if isinstance(cuerpo.get("scope"), str) else "",
+    }
+
+
+def intercambiar_codigo(code, code_verifier, redirect_uri):
+    """Exchange an OAuth authorization ``code`` (PKCE) for the seller's tokens.
+
+    Returns ``access_token``, ``refresh_token``, ``user_id`` (digits, as
+    str), ``expires_in`` (seconds), ``live_mode`` (bool or ``None``) and
+    ``scope``. ``redirect_uri`` must be exactly the one used in the
+    authorization URL. ``test_token`` asks for test credentials in the
+    "prueba" environment. Needs ``MP_MARKETPLACE_CONFIGURADO`` (not
+    ``MP_HABILITADO``). The code is single-use: never retried.
+    """
+    _verificar_marketplace()
+    sdk = _sdk_oauth()
+    datos = {
+        "client_id": settings.MP_CLIENT_ID,
+        "client_secret": settings.MP_CLIENT_SECRET,
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "code_verifier": code_verifier,
+        "test_token": "true" if settings.MP_ENTORNO == "prueba" else "false",
+    }
+    operacion = "vincular la cuenta"
+    cuerpo = _llamar(operacion, lambda: sdk.oauth().create(datos, _opciones_oauth()))
+    return _datos_token(cuerpo, operacion)
+
+
+def renovar_token(refresh_token):
+    """Get new tokens with ``refresh_token`` (which Mercado Pago rotates).
+
+    Same return value as ``intercambiar_codigo``: the caller MUST store the
+    new refresh token. A 400/401 with ``invalid_grant`` (refresh token
+    expired, revoked or already used) raises ``ErrorMPPermanente`` with
+    ``codigo == CODIGO_INVALID_GRANT``: the account has to be linked again.
+    Never retried automatically (the token rotates).
+    """
+    _verificar_marketplace()
+    sdk = _sdk_oauth()
+    datos = {
+        "client_id": settings.MP_CLIENT_ID,
+        "client_secret": settings.MP_CLIENT_SECRET,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    }
+    operacion = "renovar el token"
+    cuerpo = _llamar(operacion, lambda: sdk.oauth().refresh(datos, _opciones_oauth()))
+    return _datos_token(cuerpo, operacion)

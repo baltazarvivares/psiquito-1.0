@@ -25,16 +25,17 @@ from turnos.models import Turno
 from turnos.services import ESTADOS_RETENCION
 from turnos.templatetags.formato import formato_pesos_ui
 
-from . import conciliacion, firma, mp, panel
+from . import conciliacion, cuentas, firma, mp, panel
 from .forms import (
     AceptarPoliticaForm,
     ConfiguracionCobroForm,
+    DesvincularCuentaMPForm,
     DevolucionForm,
     FiltroPagosForm,
     MarcarDevueltoForm,
     MarcarRevisadoForm,
 )
-from .models import ConfiguracionCobro, Pago, configuracion_de
+from .models import ConfiguracionCobro, CuentaMercadoPago, Pago, configuracion_de
 from .services import (
     DEVOLUCION_EN_PROCESO,
     DEVOLUCION_SIN_CONFIRMAR,
@@ -561,28 +562,140 @@ def marcar_revisado_vista(request, id_pago):
     return redirect("pagos:detalle", pago.pk)
 
 
-@login_required
-def configuracion_cobro(request):
-    """The professional's online-booking charge settings (``ConfiguracionCobro``)."""
-    psicologo, denegado = _psicologo_o_403(request)
-    if denegado:
-        return denegado
-    configuracion = configuracion_de(psicologo)
-    if request.method == "POST":
-        form = ConfiguracionCobroForm(request.POST, instance=configuracion)
-        if form.is_valid():
-            guardar_configuracion_cobro(form.instance)
-            messages.success(request, "Se guardó la configuración del cobro online.")
-            return redirect("pagos:configuracion_cobro")
-    else:
-        form = ConfiguracionCobroForm(instance=configuracion)
+def _render_configuracion(request, psicologo, form=None, desvincular_form=None, status=200):
+    """The "Cobro online" page: the linked MP account and the charge settings."""
+    if form is None:
+        form = ConfiguracionCobroForm(instance=configuracion_de(psicologo))
+    cuenta = CuentaMercadoPago.objects.filter(psicologo_id=psicologo.pk).first()
+    motivo_desvincular = None
+    if cuenta is not None:
+        motivo_desvincular = cuentas.motivo_no_desvinculable(psicologo)
+        if motivo_desvincular is None and desvincular_form is None:
+            desvincular_form = DesvincularCuentaMPForm()
     return render(
         request,
         "pagos/configuracion_cobro.html",
         {
             "psicologo": psicologo,
             "form": form,
+            "cuenta_mp": cuenta,
+            "cuenta_mp_utilizable": cuenta is not None and cuenta.utilizable,
+            "cuenta_mp_user_id": cuentas.enmascarar_user_id(cuenta.mp_user_id) if cuenta else "",
+            "motivo_no_desvinculable": motivo_desvincular,
+            "desvincular_form": desvincular_form,
+            "mp_marketplace_configurado": settings.MP_MARKETPLACE_CONFIGURADO,
             "mp_habilitado": settings.MP_HABILITADO,
             "seccion": "cobro",
         },
+        status=status,
     )
+
+
+@login_required
+def configuracion_cobro(request):
+    """The professional's online-booking charge settings (``ConfiguracionCobro``)."""
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    form = None
+    if request.method == "POST":
+        form = ConfiguracionCobroForm(request.POST, instance=configuracion_de(psicologo))
+        if form.is_valid():
+            guardar_configuracion_cobro(form.instance)
+            messages.success(request, "Se guardó la configuración del cobro online.")
+            return redirect("pagos:configuracion_cobro")
+    return _render_configuracion(request, psicologo, form=form)
+
+
+# --- Cuenta de Mercado Pago del profesional (OAuth) ---
+#
+# Nunca se loguean el code ni el state que vuelven de Mercado Pago.
+
+MENSAJE_VINCULACION_CANCELADA = (
+    "Cancelaste la vinculación: tu cuenta de Mercado Pago no se vinculó."
+)
+MENSAJE_VINCULACION_ERROR_MP = (
+    "Mercado Pago no completó la vinculación. Volvé a intentarlo en unos minutos."
+)
+MENSAJE_VINCULACION_OK = (
+    "Listo: vinculaste tu cuenta de Mercado Pago. Ya podés elegir qué cobrar al reservar."
+)
+MENSAJE_DESVINCULACION_OK = (
+    "Desvinculaste tu cuenta de Mercado Pago y las reservas online quedaron sin pago. "
+    "Si querés, revocá también el permiso de Psiquito desde tu cuenta de Mercado Pago."
+)
+
+
+@login_required
+@require_POST
+def vincular_mercadopago(request):
+    """Start linking the professional's Mercado Pago account (redirect to MP's OAuth)."""
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    try:
+        url = cuentas.iniciar_vinculacion(request)
+    except cuentas.VinculacionFallida as exc:
+        messages.error(request, str(exc))
+        return redirect("pagos:configuracion_cobro")
+    return HttpResponseRedirect(url)
+
+
+@never_cache
+@login_required
+@require_GET
+def callback_mercadopago(request):
+    """Mercado Pago's OAuth redirect: ``?code=&state=`` or ``?error=``.
+
+    Always ends on "Cobro online" with a message. The state is checked and
+    consumed by ``cuentas.completar_vinculacion``; on ``?error=`` (e.g. the
+    professional cancelled) the link in progress is discarded.
+    """
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    error = request.GET.get("error", "")
+    if error:
+        cuentas.descartar_vinculacion_en_curso(request)
+        if error == "access_denied":
+            messages.info(request, MENSAJE_VINCULACION_CANCELADA)
+        else:
+            # Solo un código corto y saneado, por si viniera cualquier cosa.
+            codigo = "".join(c for c in error[:40] if c.isalnum() or c == "_")
+            logger.warning(
+                "Mercado Pago devolvió error %r al vincular la cuenta del profesional %s.",
+                codigo, psicologo.pk,
+            )
+            messages.error(request, MENSAJE_VINCULACION_ERROR_MP)
+        return redirect("pagos:configuracion_cobro")
+    try:
+        cuentas.completar_vinculacion(
+            request, psicologo, request.GET.get("code", ""), request.GET.get("state", "")
+        )
+    except cuentas.VinculacionFallida as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, MENSAJE_VINCULACION_OK)
+    return redirect("pagos:configuracion_cobro")
+
+
+@login_required
+@require_POST
+def desvincular_mercadopago(request):
+    """Unlink the professional's Mercado Pago account (explicit confirmation required)."""
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    form = DesvincularCuentaMPForm(request.POST)
+    if not form.is_valid():
+        return _render_configuracion(request, psicologo, desvincular_form=form, status=400)
+    try:
+        desvinculada = cuentas.desvincular(psicologo, request.user)
+    except cuentas.DesvinculacionNoPermitida as exc:
+        messages.error(request, str(exc))
+    else:
+        if desvinculada:
+            messages.success(request, MENSAJE_DESVINCULACION_OK)
+        else:
+            messages.info(request, cuentas.MENSAJE_SIN_CUENTA)
+    return redirect("pagos:configuracion_cobro")

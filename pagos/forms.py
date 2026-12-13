@@ -4,7 +4,7 @@ from django import forms
 
 from turnos.templatetags.formato import formato_pesos_ui
 
-from .models import ConfiguracionCobro, Pago
+from .models import ConfiguracionCobro, Pago, cuenta_utilizable_de
 from .panel import FILTRO_A_DEVOLVER
 from .services import saldo_a_devolver
 
@@ -163,8 +163,28 @@ class MarcarRevisadoForm(forms.Form):
 # --- Configuración del cobro online ---
 
 
+MENSAJE_COBRO_SIN_CUENTA = (
+    "Para cobrar las reservas online primero vinculá tu cuenta de Mercado Pago "
+    "(en \"Tu cuenta de Mercado Pago\", más arriba). Mientras tanto solo podés "
+    "elegir \"Sin pago\"."
+)
+
+
 class ConfiguracionCobroForm(forms.ModelForm):
-    """The professional's own ``ConfiguracionCobro`` (validated by the model's ``clean``)."""
+    """The professional's own ``ConfiguracionCobro`` (validated by the model's ``clean``).
+
+    A mode other than "sin_pago" needs a usable linked Mercado Pago account
+    (``cuenta_utilizable_de``): the payments go to that account.
+    """
+
+    def clean_modo(self):
+        modo = self.cleaned_data["modo"]
+        if (
+            modo != ConfiguracionCobro.MODO_SIN_PAGO
+            and cuenta_utilizable_de(self.instance.psicologo) is None
+        ):
+            raise forms.ValidationError(MENSAJE_COBRO_SIN_CUENTA)
+        return modo
 
     class Meta:
         model = ConfiguracionCobro
@@ -188,3 +208,21 @@ class ConfiguracionCobroForm(forms.ModelForm):
             "porcentaje": forms.NumberInput(attrs={"step": "0.01", "min": "1", "max": "100", "inputmode": "decimal"}),
             "politica_cancelacion": forms.Textarea(attrs={"rows": 4}),
         }
+
+
+class DesvincularCuentaMPForm(forms.Form):
+    """Explicit confirmation to unlink the professional's Mercado Pago account."""
+
+    confirmar = forms.BooleanField(
+        label=(
+            "Confirmo que quiero desvincular mi cuenta de Mercado Pago y dejar de "
+            "cobrar las reservas online"
+        ),
+        required=True,
+        error_messages={"required": "Marcá la confirmación para desvincular la cuenta."},
+    )
+
+    def __init__(self, *args, **kwargs):
+        # Ids propios: no chocan con los del formulario de configuración.
+        kwargs.setdefault("auto_id", "id_desvincular_%s")
+        super().__init__(*args, **kwargs)

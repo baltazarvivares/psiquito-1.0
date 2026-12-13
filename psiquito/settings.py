@@ -264,14 +264,11 @@ MP_TOKENS_CLAVES = validar_claves_tokens(os.getenv("MP_TOKENS_CLAVE", ""))
 MP_COMISION_PORCENTAJE = validar_comision_porcentaje(
     os.getenv("MP_COMISION_PORCENTAJE", "0")
 )
+# En "prueba" con la configuración a medias queda apagado y avisa al arrancar
+# (warning con los NOMBRES de las variables que faltan); en "produccion" no arranca.
 MP_MARKETPLACE_CONFIGURADO = validar_marketplace(
     MP_ENTORNO, MP_CLIENT_ID, MP_CLIENT_SECRET, MP_WEBHOOK_SECRET, MP_TOKENS_CLAVES
 )
-if not MP_TOKENS_CLAVES and EJECUTANDO_TESTS:
-    # Clave fija SOLO para la suite (pública, no cifra nada real): así los
-    # tests de pagos.cifrado andan sin MP_TOKENS_CLAVE en el entorno. Se
-    # agrega después de validar_marketplace para no darlo por configurado.
-    MP_TOKENS_CLAVES = ["cHNpcXVpdG8tdGVzdHMtY2xhdmUtZmlqYS0wMDAwMDA="]
 # Texto que ve el paciente en el resumen de la tarjeta (máx. 22 caracteres).
 MP_STATEMENT_DESCRIPTOR = validar_statement_descriptor(
     os.getenv("MP_STATEMENT_DESCRIPTOR", "PSIQUITO").strip()

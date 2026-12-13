@@ -35,4 +35,9 @@ urlpatterns = [
     ),
     # Configuración del cobro de las reservas online.
     path("configuracion/", views.configuracion_cobro, name="configuracion_cobro"),
+    # Cuenta de Mercado Pago del profesional (OAuth). La URL del callback
+    # tiene que coincidir EXACTO con la registrada en la aplicación de MP.
+    path("mercadopago/vincular/", views.vincular_mercadopago, name="mp_vincular"),
+    path("mercadopago/callback/", views.callback_mercadopago, name="mp_callback"),
+    path("mercadopago/desvincular/", views.desvincular_mercadopago, name="mp_desvincular"),
 ]

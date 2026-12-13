@@ -457,3 +457,37 @@ def avisar_serie_agendada(resultado):
         paciente.email,
         resultado.turnos[0].pk,
     )
+
+
+def avisar_cuenta_mp_requiere_revincular(psicologo):
+    """Tell the professional their Mercado Pago account must be linked again.
+
+    Queued with ``transaction.on_commit`` (immediately if there is no
+    transaction); an SMTP failure is logged, never raised. The caller sends
+    it only once per flag transition (``pagos.cuentas.marcar_requiere_revincular``).
+    The email carries no token nor Mercado Pago data: just the link to
+    "Cobro online".
+    """
+    if not psicologo.is_active or not psicologo.email:
+        return
+    contexto = {
+        "psicologo": psicologo,
+        "url_cobro_online": url_absoluta(reverse("pagos:configuracion_cobro")),
+    }
+    destinatario, psicologo_id = psicologo.email, psicologo.pk
+
+    def _enviar_aviso():
+        try:
+            _enviar(
+                "Tu cuenta de Mercado Pago necesita volver a vincularse",
+                "cuenta_mp_revincular",
+                contexto,
+                destinatario,
+            )
+        except Exception:
+            logger.exception(
+                "No se pudo enviar el mail 'cuenta_mp_revincular' al profesional %s.",
+                psicologo_id,
+            )
+
+    transaction.on_commit(_enviar_aviso)

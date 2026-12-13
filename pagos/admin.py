@@ -14,6 +14,8 @@ class CuentaMercadoPagoAdmin(admin.ModelAdmin):
     """
 
     list_display = ("psicologo", "mp_user_id", "live_mode", "vence_en", "requiere_revincular", "vinculada_en")
+    # ``Psicologo.__str__`` usa nombre y apellido (de Persona, que el join trae).
+    list_select_related = ("psicologo",)
     list_filter = ("live_mode", "requiere_revincular")
     search_fields = ("mp_user_id",)
     exclude = CAMPOS_TOKENS_CIFRADOS

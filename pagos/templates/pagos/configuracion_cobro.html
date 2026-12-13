@@ -23,6 +23,74 @@
     </div>
   {% endif %}
 
+  {% if cuenta_mp and not cuenta_mp_utilizable %}
+    <div class="alert alert--error" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span><strong>Tu cuenta de Mercado Pago necesita volver a vincularse.</strong> Mientras tanto no podés cobrar las reservas online. Tocá "Volver a vincular" en <a href="#titulo-cuenta-mp">Tu cuenta de Mercado Pago</a>.</span>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-cuenta-mp">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-cuenta-mp">Tu cuenta de Mercado Pago</h2>
+    </div>
+    {% if cuenta_mp %}
+      <dl class="datos-turno">
+        <div><dt>Estado</dt><dd>{% if cuenta_mp_utilizable %}Vinculada{% else %}<strong>Requiere volver a vincular</strong>{% endif %}</dd></div>
+        <div><dt>Cuenta</dt><dd><span aria-label="Usuario de Mercado Pago terminado en {{ cuenta_mp.mp_user_id|slice:'-4:' }}">{{ cuenta_mp_user_id }}</span></dd></div>
+        <div><dt>Vinculada el</dt><dd>{{ cuenta_mp.vinculada_en|date:"d/m/Y" }}</dd></div>
+      </dl>
+      <p class="secondary-cell">Lo que cobres por las reservas online entra a esta cuenta de Mercado Pago.</p>
+    {% else %}
+      <p class="secondary-cell">Todavía no vinculaste tu cuenta. Para cobrar una seña o el turno al reservar, vinculá tu cuenta de Mercado Pago: lo que cobres entra directo a esa cuenta.</p>
+    {% endif %}
+
+    {% if mp_marketplace_configurado %}
+      {% if not cuenta_mp or not cuenta_mp_utilizable %}
+        <form method="post" action="{% url 'pagos:mp_vincular' %}" class="form-actions">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-primary">{% if cuenta_mp %}Volver a vincular{% else %}Vincular Mercado Pago{% endif %}</button>
+        </form>
+        <p class="secondary-cell">Te llevamos a Mercado Pago para que autorices a Psiquito y después volvés acá.</p>
+      {% endif %}
+    {% elif not cuenta_mp %}
+      <div class="alert alert--info" role="status">
+        <span class="alert__icono" aria-hidden="true">ℹ</span>
+        <span>La vinculación con Mercado Pago todavía no está disponible en este sitio.</span>
+      </div>
+    {% endif %}
+
+    {% if cuenta_mp %}
+      {% if motivo_no_desvinculable %}
+        <p class="secondary-cell" id="desvincular-bloqueado">No podés desvincular la cuenta todavía: {{ motivo_no_desvinculable }}</p>
+      {% elif desvincular_form %}
+        <details class="create-panel"{% if desvincular_form.errors %} open{% endif %}>
+          <summary>Desvincular mi cuenta de Mercado Pago</summary>
+          <div class="create-panel__body">
+            <p class="secondary-cell">Las reservas online pasan a "Sin pago" (se conservan tus montos y tu política). Para dejar de dar acceso por completo, revocá también el permiso de Psiquito desde tu cuenta de Mercado Pago.</p>
+            <form method="post" action="{% url 'pagos:mp_desvincular' %}" novalidate>
+              {% csrf_token %}
+              {% with field=desvincular_form.confirmar %}
+                <div class="field">
+                  <label class="aceptar-politica" for="{{ field.id_for_label }}">
+                    <input type="checkbox" name="{{ field.html_name }}" id="{{ field.id_for_label }}" required>
+                    <span>{{ field.label }}</span>
+                  </label>
+                  {% if field.errors %}
+                    <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+                  {% endif %}
+                </div>
+              {% endwith %}
+              <div class="form-actions">
+                <button type="submit" class="btn btn-danger">Desvincular</button>
+              </div>
+            </form>
+          </div>
+        </details>
+      {% endif %}
+    {% endif %}
+  </section>
+
   <section class="card" aria-labelledby="titulo-cobro">
     <div class="card__header">
       <h2 class="card__title" id="titulo-cobro">Tu configuración</h2>

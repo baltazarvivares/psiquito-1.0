@@ -5,6 +5,7 @@ recargar los settings. Los mensajes de error NUNCA incluyen el valor del
 token ni del secret: solo dicen qué variable revisar.
 """
 
+import warnings
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
@@ -29,6 +30,10 @@ RETENCION_MINUTOS_MAX = 60
 
 # Comisión de Psiquito (marketplace_fee), en porcentaje del monto cobrado.
 COMISION_PORCENTAJE_MAX = Decimal("50")
+
+
+class ConfiguracionIncompletaWarning(UserWarning):
+    """A partially configured optional feature (it stays off)."""
 
 
 def validar_config_mp(entorno, token, secret, permitir_app_usr=False):
@@ -197,9 +202,11 @@ def validar_marketplace(entorno, client_id, client_secret, webhook_secret, clave
 
     Complete means the application's ``client_id`` and ``client_secret``,
     the webhook secret and at least one token key. Partially configured in
-    "prueba" just returns False (marketplace off). In "produccion", defining
-    any of the marketplace variables (client id, client secret, token key)
-    requires all of them: the error lists the missing variable names only.
+    "prueba" returns False (marketplace off) and, if any of the marketplace
+    variables (client id, client secret, token key) is defined, warns with
+    ``ConfiguracionIncompletaWarning`` naming the missing ones. In
+    "produccion", defining any of them requires all: the error lists the
+    missing variable names. Never a value, in the warning nor in the error.
     """
     requeridas = (
         ("MP_CLIENT_ID", client_id),
@@ -215,5 +222,12 @@ def validar_marketplace(entorno, client_id, client_secret, webhook_secret, clave
         raise ImproperlyConfigured(
             'Con MP_ENTORNO="produccion", para cobrar como marketplace hay que '
             f"definir también: {', '.join(faltan)}."
+        )
+    if alguna_definida:
+        warnings.warn(
+            "La vinculación de cuentas de Mercado Pago (marketplace) queda apagada: "
+            f"falta definir {', '.join(faltan)}.",
+            ConfiguracionIncompletaWarning,
+            stacklevel=2,
         )
     return False
