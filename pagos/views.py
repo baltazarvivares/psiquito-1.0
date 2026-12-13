@@ -627,7 +627,7 @@ def _render_configuracion(request, psicologo, form=None, desvincular_form=None, 
     cuenta = CuentaMercadoPago.objects.filter(psicologo_id=psicologo.pk).first()
     motivo_desvincular = None
     if cuenta is not None:
-        motivo_desvincular = cuentas.motivo_no_desvinculable(psicologo)
+        motivo_desvincular = cuentas.motivo_no_desvinculable(psicologo, cuenta=cuenta)
         if motivo_desvincular is None and desvincular_form is None:
             desvincular_form = DesvincularCuentaMPForm()
     return render(

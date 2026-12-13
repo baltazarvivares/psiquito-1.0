@@ -16,7 +16,7 @@ from urllib.parse import urlencode, urlsplit
 from django.conf import settings
 from django.core import signing
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.urls import reverse
 from django.utils import timezone
 
@@ -314,6 +314,10 @@ MENSAJE_RESERVA_VENCIDA = (
     "horario nuevo en la agenda del profesional."
 )
 MENSAJE_PAGO_NO_DISPONIBLE = "Este pago ya no se puede completar."
+# La cuenta del profesional está bloqueada (se está renovando su token).
+MENSAJE_PAGO_PREPARANDOSE = (
+    "Estamos terminando de preparar el pago. Probá de nuevo en unos segundos."
+)
 
 # Hosts a los que se puede redirigir a pagar (y sus subdominios).
 DOMINIOS_MERCADO_PAGO = ("mercadopago.com.ar", "mercadopago.com", "mercadolibre.com")
@@ -493,6 +497,17 @@ def motivo_no_pagable(turno, pago, ahora=None):
     return None
 
 
+# SQLSTATE de PostgreSQL "lock_not_available" (``FOR UPDATE NOWAIT``).
+SQLSTATE_LOCK_NO_DISPONIBLE = "55P03"
+
+
+def _es_lock_no_disponible(exc):
+    """Whether ``exc`` (an ``OperationalError``) is a ``NOWAIT`` lock that was busy."""
+    causa = exc.__cause__
+    codigo = getattr(causa, "sqlstate", None) or getattr(causa, "pgcode", None)
+    return codigo == SQLSTATE_LOCK_NO_DISPONIBLE
+
+
 def _bloquear_pago(pago):
     """Lock psychologist -> appointment -> payment (the mandatory order).
 
@@ -565,7 +580,11 @@ def iniciar_pago(pago, ahora=None):
        and ``mp_user_id``, that created the preference: if it was unlinked
        or switched meanwhile, ``PagoNoIniciable`` and nothing is saved) and
        save id, link and the collecting account (``mp_collector_id``),
-       with an audit event (origin "sistema", same status).
+       with an audit event (origin "sistema", same status). The account
+       row is locked with ``NOWAIT``: if it is busy (a token refresh holds
+       it while calling Mercado Pago), ``PagoNoIniciable``
+       (``MENSAJE_PAGO_PREPARANDOSE``) right away and nothing is saved,
+       instead of keeping the payment and appointment locks while waiting.
 
     Accepted race: two requests may both pass step 1 and create two
     preferences for the same payment. It is harmless: the webhook validates
@@ -604,12 +623,25 @@ def iniciar_pago(pago, ahora=None):
             raise PagoNoIniciable(motivo)
         # La cuenta pudo desvincularse o cambiar por otra mientras tanto: la
         # preferencia cobraría en una cuenta que ya no es la del profesional.
-        actual = (
-            CuentaMercadoPago.objects.select_for_update()
-            .filter(psicologo_id=pago.psicologo_id)
-            .values_list("pk", "mp_user_id")
-            .first()
-        )
+        try:
+            # Savepoint: en PostgreSQL el error del NOWAIT aborta la
+            # transacción; así se deshace solo hasta acá.
+            with transaction.atomic():
+                actual = (
+                    CuentaMercadoPago.objects.select_for_update(nowait=True)
+                    .filter(psicologo_id=pago.psicologo_id)
+                    .values_list("pk", "mp_user_id")
+                    .first()
+                )
+        except OperationalError as exc:
+            if not _es_lock_no_disponible(exc):
+                raise
+            logger.info(
+                "El pago %s no se guardó: la cuenta de MP %s estaba bloqueada "
+                "(renovación, re-cifrado, vinculación o desvinculación en curso).",
+                pago.pk, cuenta.pk,
+            )
+            raise PagoNoIniciable(MENSAJE_PAGO_PREPARANDOSE) from None
         if actual != (cuenta.pk, cuenta.mp_user_id):
             raise _sin_cobro_online(pago, cuentas.NO_UTILIZABLE_DESVINCULADA)
         if _preferencia_reutilizable(pago_bloqueado, cuenta.mp_user_id):

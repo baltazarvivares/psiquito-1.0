@@ -18,6 +18,8 @@ dd50519 Pagos marketplace (M1): cuenta de MP por profesional, cifrado y comisió
 5f92341 Pagos marketplace (M2): vincular, renovar y desvincular la cuenta de MP
 51c391f Base de datos: PostgreSQL obligatorio
 233cc76 Pagos marketplace (M3): cada cobro usa la cuenta del profesional
+bf406b9 Pagos marketplace (M4): guía de cobros y arreglos de la revisión de M3
+M5      Pagos marketplace (M5): cierre (bloqueos de desvincular, recifrar tokens, NOWAIT)
 ```
 
 Contenido:
@@ -133,7 +135,12 @@ Antes de guardar la preferencia se vuelve a leer, con lock, la cuenta del
 profesional: si mientras se creaba la desvinculó o la cambió por otra, la
 preferencia no se guarda y el paciente ve "El profesional no puede recibir
 pagos online en este momento...". Una preferencia creada con otra cuenta
-nunca se reutiliza.
+nunca se reutiliza. Ese lock de la cuenta es **sin espera** (`NOWAIT`): si
+justo se está renovando su token (la renovación tiene tomada la fila
+mientras habla con MP), no se guarda nada y el paciente ve "Estamos
+terminando de preparar el pago. Probá de nuevo en unos segundos."; al
+reintentar, la preferencia ya creada se reutiliza (misma clave de
+idempotencia).
 
 ### Estados del turno
 
@@ -333,9 +340,10 @@ Más las `DB_*` de [2.1](#21-base-de-datos-postgresql).
 
 `MP_HABILITADO` no es una variable: se calcula como "están las cuatro"
 (`MP_CLIENT_ID`, `MP_CLIENT_SECRET`, `MP_WEBHOOK_SECRET` y
-`MP_TOKENS_CLAVE`). Con `MP_ENTORNO=prueba` y alguna a medias, el sitio
-arranca igual con los cobros apagados y avisa con un warning que nombra las
-que faltan. Con los cobros deshabilitados:
+`MP_TOKENS_CLAVE`). Con `MP_ENTORNO=prueba` y alguna a medias (cualquiera
+de las cuatro, también `MP_WEBHOOK_SECRET` sola), el sitio arranca igual con
+los cobros apagados y avisa con un warning que nombra las que faltan (nunca
+los valores). Sin ninguna de las cuatro, arranca sin aviso. Con los cobros deshabilitados:
 
 - las reservas de profesionales que cobran siguen **sin pago**;
 - no se puede vincular una cuenta ("La vinculación con Mercado Pago todavía
@@ -351,12 +359,25 @@ cada profesional en la base:
 - Generala con
   `venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
 - **Rotarla**: poné la nueva adelante, separada por coma
-  (`MP_TOKENS_CLAVE=nueva,vieja`). La primera cifra y todas descifran; los
-  tokens se vuelven a cifrar con la nueva cuando se renuevan o se vuelve a
-  vincular la cuenta. Sacá la vieja recién cuando todas las cuentas se
-  hayan renovado o vuelto a vincular después de la rotación (como mucho
-  ~150 días, porque `renovar_tokens_mp` renueva a los 30 días del
-  vencimiento).
+  (`MP_TOKENS_CLAVE=nueva,vieja`) y reiniciá. La primera (la primaria)
+  cifra y todas descifran. Después:
+  1. `python manage.py recifrar_tokens_mp --dry-run`: informa cuántas
+     cuentas tienen algún token que todavía no está cifrado con la nueva
+     (no cambia nada).
+  2. `python manage.py recifrar_tokens_mp`: los vuelve a cifrar con la
+     nueva, cada cuenta en su transacción y con el lock de su fila (el
+     mismo que la renovación, así no pisa una renovación en curso).
+  3. Volvé a correr `--dry-run` y **recién cuando informa 0** sacá la vieja
+     (`MP_TOKENS_CLAVE=nueva`) y reiniciá.
+
+  Las cuentas **ilegibles** (ninguna clave configurada descifra sus
+  tokens) se informan por id, el comando sigue con las demás y termina con
+  error: revisá que no falte una clave; si no, esos profesionales tienen que
+  volver a vincular. Sin el comando, los tokens también se re-cifran solos
+  al renovarse (cuando faltan menos de 30 días para el vencimiento) o al
+  volver a vincular, pero las cuentas marcadas "Requiere volver a vincular"
+  **no se renuevan**: no hay que esperar a eso para sacar la vieja, usá el
+  comando.
 - **Si se pierde, todos los profesionales tienen que volver a vincular su
   cuenta**: los tokens guardados quedan ilegibles ("No se pudo usar la
   cuenta de Mercado Pago vinculada. Avisale al soporte de Psiquito.").
@@ -441,7 +462,14 @@ mientras pueda moverse plata por esa cuenta:
 
 - reservas "pendiente de pago" con la retención vigente;
 - pagos "pendiente" con preferencia creada, o "en proceso";
-- pagos "A devolver" (devolverlos necesita la cuenta).
+- pagos "A devolver" (devolverlos necesita la cuenta);
+- pagos "Aprobado" o "Devuelto en parte" **cobrados por esa cuenta** (o
+  anteriores al marketplace, sin cuenta registrada) cuyo turno todavía no
+  pasó (fecha y hora del turno iguales o posteriores a ahora, aunque el
+  turno esté cancelado): "tenés pagos aprobados de turnos que todavía no
+  pasaron: si hubiera que devolverlos, solo se puede desde esta cuenta...".
+  Se libera cuando esos turnos pasan o los pagos se devuelven del todo.
+  Los cobrados por otra cuenta (una anterior) no bloquean.
 
 Las mismas reglas bloquean **cambiar a otra cuenta de MP** al volver a
 vincular ("No podés cambiar a otra cuenta de Mercado Pago todavía: ...").
@@ -726,7 +754,9 @@ Para cada uno, mirá la consola del `runserver` (logger `pagos`), el
       sin llamar a MP; el detalle queda en el historial.
 - [ ] **Desvincular bloqueado**: con una reserva esperando el pago, la
       pantalla dice "No podés desvincular la cuenta todavía: ...". Sin nada
-      en curso, desvincular deja el cobro en "Sin pago".
+      en curso, desvincular deja el cobro en "Sin pago". Con un pago
+      aprobado de un turno que todavía no pasó, también se bloquea ("tenés
+      pagos aprobados de turnos que todavía no pasaron...").
 - [ ] **Revocar desde MP**: con el vendedor de prueba, revocá el permiso de
       la aplicación desde su cuenta de MP. Llega `mp-connect`, la cuenta
       queda "Requiere volver a vincular" y sale el mail. "Volver a vincular"
@@ -777,6 +807,12 @@ documento:
 | `renovar_tokens_mp` | Una vez por día (p. ej. 4:00) | Renueva los tokens de las cuentas que vencen en menos de 30 días. Las que reciben `invalid_grant` quedan "Requiere volver a vincular" (con mail). Imprime contadores e ids de cuenta, nunca tokens. `--dry-run` solo lista. |
 | `reconciliar_pagos` | Cada 10 minutos, **antes** de `limpiar_retenciones` | Rescate de notificaciones perdidas (abajo). |
 | `limpiar_retenciones` | Cada 10 minutos, después de `reconciliar_pagos` | Libera las reservas vencidas y borra los datos de las retenciones (privacidad). |
+
+Manual (no se programa): `recifrar_tokens_mp`, solo al rotar
+`MP_TOKENS_CLAVE` ([2.3](#23-variables-de-entorno)). `--dry-run` informa
+cuántas cuentas faltan re-cifrar; sin `--dry-run` las re-cifra. Imprime
+contadores e ids de cuenta, nunca tokens ni claves; termina con error si
+alguna cuenta es ilegible.
 
 `reconciliar_pagos`: para los pagos con preferencia de las últimas 48 horas
 (`--horas N` para cambiarlo) que no están resueltos (pendiente, en proceso,
@@ -954,12 +990,19 @@ Devoluciones desde el panel:
   se manda como Referer a MP ni a otros sitios. Cambiar `SECRET_KEY`
   invalida todos los links.
 - **Concurrencia** (por eso PostgreSQL): todo lo que toca turnos con pagos
-  toma locks en el mismo orden (psicólogo → turno → pagos, y psicólogo →
-  cuenta de MP) y nunca llama a MP con locks tomados, salvo la renovación
-  del token, que llama **dentro** del lock de la fila de esa cuenta a
-  propósito (el refresh rota: dos renovaciones a la vez dejarían la cuenta
-  inutilizable). `mp_payment_id` es único: un pago de MP no se procesa dos
-  veces.
+  toma locks en el mismo orden: **psicólogo → turno → pago(s) → cuenta de
+  MP** (iniciar un pago, paso 3: guardar la preferencia), y **psicólogo →
+  cuenta de MP** al vincular, cambiar de cuenta y desvincular. La
+  renovación del token y `recifrar_tokens_mp` toman **solo** la fila de la
+  cuenta (un único lock: no pueden cruzarse con los demás). Nunca se llama a
+  MP con locks tomados, salvo la renovación del token, que llama **dentro**
+  del lock de la fila de esa cuenta a propósito (el refresh rota: dos
+  renovaciones a la vez dejarían la cuenta inutilizable). Para no quedarse
+  esperando esa llamada con el psicólogo, el turno y el pago bloqueados, el
+  paso 3 de iniciar un pago toma la cuenta con `NOWAIT`: si está ocupada,
+  el pago no se guarda y el paciente reintenta (ver
+  [Flujo](#flujo)). `mp_payment_id` es único: un pago de MP no se
+  procesa dos veces.
 
 ---
 
@@ -984,10 +1027,14 @@ Devoluciones desde el panel:
   inventar pagos (todo se consulta a MP con el token de la cuenta y se
   verifica el `collector_id`); lo peor es hacer que consultemos a MP de más.
   Regeneralo en MP y actualizá `MP_WEBHOOK_SECRET`.
-- **Cambio de cuenta con pagos aprobados**: desvincular no se bloquea por
-  pagos "Aprobados" (solo por los en curso y "A devolver"); si después hay
-  que devolver uno de esos, es por fuera de MP o desde el sitio de MP con la
-  cuenta vieja, y el panel no se entera solo.
+- **Devoluciones después de cambiar de cuenta**: desvincular (o cambiar de
+  cuenta) se bloquea mientras haya pagos "Aprobado" o "Devuelto en parte"
+  cobrados por esa cuenta con el turno todavía por venir
+  ([2.4](#24-cuenta-de-mercado-pago-de-cada-profesional)). Queda el caso
+  de un pago de un turno que **ya pasó** (p. ej. un reclamo posterior o un
+  contracargo): si la cuenta que lo cobró ya no está vinculada, la
+  devolución es por fuera de MP o desde el sitio de MP con esa cuenta, y el
+  panel no se entera solo.
 
 ---
 
@@ -1175,6 +1222,14 @@ túnel cambió y `SITE_URL` quedó vieja, o entrás por otro dominio). Actualiz�
   profesionales ya recibieron el mail.
 - "Con error (se reintenta en la próxima corrida): N (ids)": MP no respondió
   o el token guardado no se pudo descifrar (revisá `MP_TOKENS_CLAVE`).
+
+**`recifrar_tokens_mp`**
+
+- `CommandError: Falta MP_TOKENS_CLAVE ...`: no hay ninguna clave.
+- "Ilegibles (ninguna clave configurada las descifra): N (ids)" y
+  `CommandError`: falta una clave vieja en `MP_TOKENS_CLAVE` (¿se sacó
+  antes de tiempo?); si se perdió, esos profesionales tienen que volver a
+  vincular. Las demás cuentas se re-cifraron igual.
 
 **La pantalla de pago da 404**
 

@@ -9,7 +9,8 @@ state, el code_verifier ni los tokens (solo ids de cuenta/profesional y
 códigos cortos propios).
 
 Orden de locks (el mismo que ``pagos.services``): primero el profesional
-(``Psicologo``), después su ``CuentaMercadoPago``.
+(``Psicologo``), después su ``CuentaMercadoPago``. La renovación del token y
+el re-cifrado (``recifrar_tokens``) toman solo la fila de la cuenta.
 """
 
 import base64
@@ -89,6 +90,11 @@ MENSAJE_PAGOS_EN_CURSO = (
 )
 MENSAJE_PAGOS_A_DEVOLVER = (
     "tenés pagos marcados \"A devolver\". Resolvelos desde Pagos antes de desvincular."
+)
+MENSAJE_PAGOS_APROBADOS_TURNOS_FUTUROS = (
+    "tenés pagos aprobados de turnos que todavía no pasaron: si hubiera que "
+    "devolverlos, solo se puede desde esta cuenta. Vas a poder desvincularla (o "
+    "cambiarla por otra) cuando esos turnos hayan pasado o los pagos se hayan devuelto."
 )
 MENSAJE_SIN_CUENTA = "No tenés una cuenta de Mercado Pago vinculada."
 MENSAJE_REQUIERE_REVINCULAR = (
@@ -306,7 +312,7 @@ def completar_vinculacion(request, psicologo, code, state):
                 .first()
             )
             if cuenta is not None and cuenta.mp_user_id != mp_user_id:
-                motivo = motivo_no_desvinculable(psicologo)
+                motivo = motivo_no_desvinculable(psicologo, cuenta=cuenta)
                 if motivo:
                     raise VinculacionFallida(
                         MENSAJE_CAMBIO_DE_CUENTA_BLOQUEADO.format(motivo=motivo)
@@ -577,13 +583,21 @@ def motivo_no_puede_cobrar(psicologo):
 # --- Desvinculación ---
 
 
-def motivo_no_desvinculable(psicologo, ahora=None):
+def motivo_no_desvinculable(psicologo, ahora=None, cuenta=None):
     """Why the professional cannot unlink (or switch) their MP account now, or ``None``.
 
     Blocked while money may still flow through the current account:
     "pendiente_pago" bookings with a current hold, payments "pendiente"
-    with a preference already created, "en_proceso" ones, and "a_devolver"
-    ones (refunding them needs the account).
+    with a preference already created, "en_proceso" ones, "a_devolver"
+    ones (refunding them needs the account), and "aprobado" or
+    "devuelto_parcial" ones collected by this account (``mp_collector_id``
+    equal to its ``mp_user_id``, or empty: older than the marketplace)
+    whose appointment has not started yet (date and time >= now, local
+    time, whatever the appointment's status: a cancelled one may still need
+    a refund), since only the collecting account can refund them.
+
+    ``cuenta`` is the professional's current account (read if not given;
+    without an account that last check is skipped).
     """
     ahora = ahora or timezone.now()
     if Turno.objects.filter(
@@ -601,6 +615,18 @@ def motivo_no_desvinculable(psicologo, ahora=None):
         return MENSAJE_PAGOS_EN_CURSO
     if pagos.filter(estado=Pago.ESTADO_A_DEVOLVER).exists():
         return MENSAJE_PAGOS_A_DEVOLVER
+    if cuenta is None:
+        cuenta = CuentaMercadoPago.objects.filter(psicologo_id=psicologo.pk).first()
+    if cuenta is not None:
+        local = timezone.localtime(ahora)
+        hoy, hora_actual = local.date(), local.time().replace(tzinfo=None)
+        if pagos.filter(
+            estado__in=(Pago.ESTADO_APROBADO, Pago.ESTADO_DEVUELTO_PARCIAL),
+            mp_collector_id__in=(cuenta.mp_user_id, ""),
+        ).filter(
+            Q(turno__fecha__gt=hoy) | Q(turno__fecha=hoy, turno__hora__gte=hora_actual)
+        ).exists():
+            return MENSAJE_PAGOS_APROBADOS_TURNOS_FUTUROS
     return None
 
 
@@ -625,7 +651,7 @@ def desvincular(psicologo, actor):
         )
         if cuenta is None:
             return False
-        motivo = motivo_no_desvinculable(psicologo)
+        motivo = motivo_no_desvinculable(psicologo, cuenta=cuenta)
         if motivo:
             raise DesvinculacionNoPermitida(f"No podés desvincular la cuenta todavía: {motivo}")
         cuenta_id = cuenta.pk
@@ -694,6 +720,83 @@ def renovar_cuentas_por_vencer(ahora=None):
             resultado.errores.append(cuenta_id)
         else:
             (resultado.renovadas if renovada else resultado.sin_cambios).append(cuenta_id)
+    return resultado
+
+
+# --- Rotación de la clave de los tokens (comando recifrar_tokens_mp) ---
+
+
+@dataclass
+class ResultadoRecifrado:
+    """Account ids by outcome of ``recifrar_tokens``/``revisar_cifrado`` (never tokens).
+
+    ``pendientes``: some token is not encrypted with the primary key yet
+    (re-encrypted when not a dry run). ``al_dia``: both already with the
+    primary key. ``ilegibles``: no configured key decrypts some token.
+    """
+
+    pendientes: list = field(default_factory=list)
+    al_dia: list = field(default_factory=list)
+    ilegibles: list = field(default_factory=list)
+
+
+def _clasificar_tokens(cuenta):
+    """``"al_dia"``, ``"pendiente"`` or ``"ilegible"`` for the account's two tokens."""
+    tokens = (cuenta.access_token_cifrado, cuenta.refresh_token_cifrado)
+    if all(cifrado.cifrado_con_clave_primaria(token) for token in tokens):
+        return "al_dia"
+    try:
+        for token in tokens:
+            cifrado.descifrar(token)
+    except cifrado.TokenIlegible:
+        return "ilegible"
+    return "pendiente"
+
+
+def _anotar(resultado, cuenta_id, clase):
+    {
+        "al_dia": resultado.al_dia,
+        "pendiente": resultado.pendientes,
+        "ilegible": resultado.ilegibles,
+    }[clase].append(cuenta_id)
+
+
+def revisar_cifrado():
+    """Classify every account's tokens by key, without changing anything (dry run)."""
+    resultado = ResultadoRecifrado()
+    for cuenta in CuentaMercadoPago.objects.only(
+        "pk", "access_token_cifrado", "refresh_token_cifrado"
+    ).order_by("pk"):
+        _anotar(resultado, cuenta.pk, _clasificar_tokens(cuenta))
+    return resultado
+
+
+def recifrar_tokens():
+    """Re-encrypt every account's tokens with the primary key (key rotation).
+
+    Each account in its own transaction, under ``select_for_update`` of its
+    row only (the same lock as the token refresh, so a concurrent refresh
+    never gets overwritten with the old tokens) and re-read inside it. An
+    account deleted meanwhile is skipped; an unreadable one is reported in
+    ``ilegibles`` (logged by id) and the rest go on. ``pendientes`` are the
+    re-encrypted ones.
+    """
+    resultado = ResultadoRecifrado()
+    for cuenta_id in list(CuentaMercadoPago.objects.order_by("pk").values_list("pk", flat=True)):
+        with transaction.atomic():
+            cuenta = CuentaMercadoPago.objects.select_for_update().filter(pk=cuenta_id).first()
+            if cuenta is None:
+                continue
+            clase = _clasificar_tokens(cuenta)
+            if clase == "pendiente":
+                cuenta.access_token_cifrado = cifrado.recifrar(cuenta.access_token_cifrado)
+                cuenta.refresh_token_cifrado = cifrado.recifrar(cuenta.refresh_token_cifrado)
+                cuenta.save(update_fields=["access_token_cifrado", "refresh_token_cifrado"])
+            elif clase == "ilegible":
+                logger.error(
+                    "No se pudo descifrar un token de la cuenta de MP %s al re-cifrar.", cuenta_id
+                )
+        _anotar(resultado, cuenta_id, clase)
     return resultado
 
 

@@ -50,8 +50,9 @@ class ValidarConfigMPTests(SimpleTestCase):
 
         with self.assertWarns(ConfiguracionIncompletaWarning):
             self.assertFalse(validar_config_mp("prueba", "123", "", "secreto", [CLAVE_CONFIG]))
-        # Solo el secret del webhook (sin nada del marketplace): apagado, sin aviso.
-        self.assertFalse(validar_config_mp("prueba", "", "", "secreto", []))
+        # Solo el secret del webhook: apagado, y también avisa (cualquiera de las cuatro).
+        with self.assertWarns(ConfiguracionIncompletaWarning):
+            self.assertFalse(validar_config_mp("prueba", "", "", "secreto", []))
 
     def test_produccion_exige_todo_y_no_muestra_valores(self):
         casos = (
@@ -3415,12 +3416,25 @@ class ValidarMarketplaceConfigTests(SimpleTestCase):
 
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            # Sin variables del marketplace (solo el webhook de la cuenta única): nada.
+            self.assertFalse(validar_marketplace("prueba", "", "", "", []))
+
+    def test_marketplace_solo_con_webhook_secret_en_prueba_avisa(self):
+        with self.assertWarns(ConfiguracionIncompletaWarning) as ctx:
             self.assertFalse(validar_marketplace("prueba", "", "", "wh-secret", []))
+        mensaje = str(ctx.warning)
+        for falta in ("MP_CLIENT_ID", "MP_CLIENT_SECRET", "MP_TOKENS_CLAVE"):
+            self.assertIn(falta, mensaje)
+        self.assertNotIn("MP_WEBHOOK_SECRET", mensaje)
+        self.assertNotIn("wh-secret", mensaje)
 
     def test_marketplace_sin_variables_en_produccion_no_es_error(self):
-        # El webhook secret solo (modelo de cuenta única) no lo activa.
-        self.assertFalse(validar_marketplace("produccion", "", "", "wh-secret", []))
+        import warnings
+
+        # El webhook secret solo no lo activa ni avisa acá (``validar_config_mp``
+        # ya exige las cuatro en "produccion").
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self.assertFalse(validar_marketplace("produccion", "", "", "wh-secret", []))
 
     def test_marketplace_incompleto_en_produccion_no_arranca_ni_muestra_secretos(self):
         casos = (
@@ -4301,11 +4315,17 @@ class DesvincularTests(_CuentaMPMixin, TestCase):
             turno=self._crear_turno(estado=Turno.ESTADO_CONFIRMADO), psicologo=self.psicologo,
             monto=Decimal("1000"), estado=Pago.ESTADO_PENDIENTE,
         )
-        for hora, estado in (
-            (11, Pago.ESTADO_APROBADO), (12, Pago.ESTADO_DEVUELTO), (13, Pago.ESTADO_VENCIDO),
+        # El aprobado es de un turno que ya pasó (uno futuro bloquea: ver
+        # DesvincularConPagosAprobadosTests).
+        for hora, estado, fecha in (
+            (11, Pago.ESTADO_APROBADO, date(2020, 1, 6)),
+            (12, Pago.ESTADO_DEVUELTO, date(2030, 1, 7)),
+            (13, Pago.ESTADO_VENCIDO, date(2030, 1, 7)),
         ):
             Pago.objects.create(
-                turno=self._crear_turno(estado=Turno.ESTADO_CONFIRMADO, hora=time(hora, 0)),
+                turno=self._crear_turno(
+                    estado=Turno.ESTADO_CONFIRMADO, hora=time(hora, 0), fecha=fecha
+                ),
                 psicologo=self.psicologo, monto=Decimal("1000"), estado=estado,
                 mp_preference_id="pref-x",
             )
@@ -5457,3 +5477,313 @@ class RevisionM2Tests(_CuentaMPMixin, TestCase):
         checkbox = re.search(r'<input type="checkbox" name="confirmar"[^>]*>', contenido)
         self.assertIsNotNone(checkbox)
         self.assertNotIn("required", checkbox.group(0))
+
+
+# --- M5: cierre (bloqueo por pagos aprobados, recifrar tokens, NOWAIT) ---
+
+import threading  # noqa: E402
+
+from django.db import OperationalError  # noqa: E402
+from django.test import TransactionTestCase  # noqa: E402
+
+from .services import MENSAJE_PAGO_PREPARANDOSE, _es_lock_no_disponible  # noqa: E402
+
+
+@override_settings(**MARKETPLACE)
+class DesvincularConPagosAprobadosTests(_CuentaMPMixin, TestCase):
+    """Approved payments of appointments not yet started block unlinking/switching."""
+
+    def setUp(self):
+        self._crear_actores()
+        self.client.force_login(self.psicologo)
+        self.cuenta = self._crear_cuenta(mp_user_id="123456789")
+        self.url = reverse("pagos:mp_desvincular")
+        self.url_config = reverse("pagos:configuracion_cobro")
+
+    def _pago(self, estado=Pago.ESTADO_APROBADO, fecha=date(2030, 1, 7), hora=time(10, 0),
+              collector="123456789", turno_estado=Turno.ESTADO_CONFIRMADO, **extra):
+        turno = self._crear_turno(estado=turno_estado, fecha=fecha, hora=hora)
+        return Pago.objects.create(
+            turno=turno, psicologo=self.psicologo, monto=Decimal("1000"), estado=estado,
+            mp_preference_id="pref-x", mp_collector_id=collector, **extra,
+        )
+
+    def _assert_bloqueada(self):
+        mensaje = cuentas.MENSAJE_PAGOS_APROBADOS_TURNOS_FUTUROS
+        self.assertEqual(cuentas.motivo_no_desvinculable(self.psicologo), mensaje)
+        with self.assertRaises(cuentas.DesvinculacionNoPermitida) as ctx:
+            cuentas.desvincular(self.psicologo, self.psicologo)
+        self.assertIn(mensaje, str(ctx.exception))
+        self.assertTrue(CuentaMercadoPago.objects.filter(pk=self.cuenta.pk).exists())
+
+    def test_bloquea_con_aprobado_o_devuelto_parcial_de_turno_futuro(self):
+        casos = (
+            (Pago.ESTADO_APROBADO, "123456789"),
+            (Pago.ESTADO_APROBADO, ""),  # anterior al marketplace
+            (Pago.ESTADO_DEVUELTO_PARCIAL, "123456789"),
+        )
+        for estado, collector in casos:
+            with self.subTest(estado=estado, collector=collector), transaction.atomic():
+                self._pago(estado=estado, collector=collector, monto_devuelto=Decimal("0"))
+                self._assert_bloqueada()
+                transaction.set_rollback(True)
+
+    def test_la_pantalla_muestra_el_motivo_y_no_ofrece_desvincular(self):
+        self._pago()
+        mensaje = cuentas.MENSAJE_PAGOS_APROBADOS_TURNOS_FUTUROS
+        respuesta = self.client.post(self.url, {"confirmar": "on"})
+        self.assertRedirects(respuesta, self.url_config, fetch_redirect_response=False)
+        self.assertTrue(any(mensaje in texto for texto in _mensajes(respuesta)))
+        pagina = self.client.get(self.url_config)
+        self.assertContains(pagina, 'id="desvincular-bloqueado"')
+        self.assertContains(pagina, escape(mensaje))
+        self.assertNotContains(pagina, f'action="{self.url}"')
+        self.assertTrue(CuentaMercadoPago.objects.filter(pk=self.cuenta.pk).exists())
+
+    def test_turno_cancelado_con_pago_aprobado_futuro_tambien_bloquea(self):
+        # Puede que haya que devolverlo: solo se puede desde esta cuenta.
+        self._pago(turno_estado=Turno.ESTADO_CANCELADO)
+        self._assert_bloqueada()
+
+    def test_no_bloquea_aprobado_de_turno_pasado(self):
+        self._pago(fecha=date(2020, 1, 6))
+        self.assertIsNone(cuentas.motivo_no_desvinculable(self.psicologo))
+        self.assertTrue(cuentas.desvincular(self.psicologo, self.psicologo))
+
+    def test_turno_de_hoy_bloquea_hasta_su_hora(self):
+        self._pago(fecha=date(2030, 1, 7), hora=time(10, 0))
+        mensaje = cuentas.MENSAJE_PAGOS_APROBADOS_TURNOS_FUTUROS
+        for hora, esperado in ((time(9, 59), mensaje), (time(10, 0), mensaje), (time(10, 1), None)):
+            with self.subTest(hora=hora):
+                ahora = timezone.make_aware(datetime.combine(date(2030, 1, 7), hora))
+                self.assertEqual(
+                    cuentas.motivo_no_desvinculable(self.psicologo, ahora=ahora), esperado
+                )
+
+    def test_devuelto_total_no_bloquea(self):
+        self._pago(estado=Pago.ESTADO_DEVUELTO, monto_devuelto=Decimal("1000"))
+        self.assertIsNone(cuentas.motivo_no_desvinculable(self.psicologo))
+
+    def test_pago_cobrado_por_otra_cuenta_no_bloquea(self):
+        self._pago(collector="555")
+        self.assertIsNone(cuentas.motivo_no_desvinculable(self.psicologo))
+        self.assertTrue(cuentas.desvincular(self.psicologo, self.psicologo))
+
+    def test_cambio_a_otra_cuenta_tambien_bloqueado(self):
+        # La cuenta actual es la 555; MP devuelve la 123456789 (_datos_token).
+        CuentaMercadoPago.objects.filter(pk=self.cuenta.pk).update(mp_user_id="555")
+        pago = self._pago(collector="555")
+        with mock.patch("pagos.mp.intercambiar_codigo", return_value=_datos_token()):
+            self.client.post(reverse("pagos:mp_vincular"))
+            state = self.client.session[cuentas.SESION_VINCULACION]["state"]
+            respuesta = self.client.get(
+                reverse("pagos:mp_callback"), {"code": CODE_QUE_SE_NOTA, "state": state}
+            )
+        self.assertIn(
+            cuentas.MENSAJE_CAMBIO_DE_CUENTA_BLOQUEADO.format(
+                motivo=cuentas.MENSAJE_PAGOS_APROBADOS_TURNOS_FUTUROS
+            ),
+            _mensajes(respuesta),
+        )
+        self.cuenta.refresh_from_db()
+        self.assertEqual(self.cuenta.mp_user_id, "555")
+        self.assertEqual(self.cuenta.access_token, ACCESS_FALSO)
+        # Devuelto el pago, el cambio se permite.
+        Pago.objects.filter(pk=pago.pk).update(
+            estado=Pago.ESTADO_DEVUELTO, monto_devuelto=Decimal("1000")
+        )
+        with mock.patch("pagos.mp.intercambiar_codigo", return_value=_datos_token()):
+            self.client.post(reverse("pagos:mp_vincular"))
+            state = self.client.session[cuentas.SESION_VINCULACION]["state"]
+            self.client.get(
+                reverse("pagos:mp_callback"), {"code": CODE_QUE_SE_NOTA, "state": state}
+            )
+        self.cuenta.refresh_from_db()
+        self.assertEqual(self.cuenta.mp_user_id, "123456789")
+
+
+@override_settings(MP_TOKENS_CLAVES=[CLAVE_A])
+class CifradoConClavePrimariaTests(SimpleTestCase):
+    def test_solo_la_primaria(self):
+        con_a = cifrado.cifrar(ACCESS_FALSO)
+        self.assertTrue(cifrado.cifrado_con_clave_primaria(con_a))
+        with override_settings(MP_TOKENS_CLAVES=[CLAVE_B, CLAVE_A]):
+            # Se descifra (con la vieja), pero no está con la primaria.
+            self.assertEqual(cifrado.descifrar(con_a), ACCESS_FALSO)
+            self.assertFalse(cifrado.cifrado_con_clave_primaria(con_a))
+            self.assertTrue(cifrado.cifrado_con_clave_primaria(cifrado.recifrar(con_a)))
+        for basura in ("basura", "", "ñ", None):
+            with self.subTest(valor=basura):
+                self.assertFalse(cifrado.cifrado_con_clave_primaria(basura))
+
+    @override_settings(MP_TOKENS_CLAVES=[])
+    def test_sin_clave_es_error_de_configuracion(self):
+        with self.assertRaises(ImproperlyConfigured):
+            cifrado.cifrado_con_clave_primaria("x")
+
+
+@override_settings(**MARKETPLACE)
+class RecifrarTokensComandoTests(_CuentaMPMixin, TestCase):
+    def setUp(self):
+        self._crear_actores()
+        with override_settings(MP_TOKENS_CLAVES=[CLAVE_A]):
+            self.vieja = self._crear_cuenta(mp_user_id="111")
+            self.mixta = self._crear_cuenta(psicologo=_nuevo_psicologo(11), mp_user_id="222")
+        with override_settings(MP_TOKENS_CLAVES=[CLAVE_B]):
+            self.nueva = self._crear_cuenta(psicologo=_nuevo_psicologo(12), mp_user_id="333")
+            # Solo el access token ya está con la clave nueva.
+            CuentaMercadoPago.objects.filter(pk=self.mixta.pk).update(
+                access_token_cifrado=cifrado.cifrar(ACCESS_FALSO)
+            )
+        self.rotando = override_settings(MP_TOKENS_CLAVES=[CLAVE_B, CLAVE_A])
+        self.rotando.enable()
+        self.addCleanup(self.rotando.disable)
+
+    def _correr(self, *args):
+        salida, errores = StringIO(), StringIO()
+        error = None
+        try:
+            call_command("recifrar_tokens_mp", *args, stdout=salida, stderr=errores)
+        except CommandError as exc:
+            error = exc
+        textos = [salida.getvalue(), errores.getvalue(), str(error or "")]
+        self._assert_sin_secretos(textos, extra=(CLAVE_A, CLAVE_B))
+        return salida.getvalue(), errores.getvalue(), error
+
+    def _cifrados(self):
+        return list(
+            CuentaMercadoPago.objects.order_by("pk").values_list(
+                "access_token_cifrado", "refresh_token_cifrado"
+            )
+        )
+
+    def test_dry_run_cuenta_las_pendientes_sin_cambiar_nada(self):
+        antes = self._cifrados()
+        salida, errores, error = self._correr("--dry-run")
+        self.assertIsNone(error)
+        self.assertIn(
+            f"[dry-run] 2 cuenta(s) con algún token sin cifrar con la clave primaria: "
+            f"{self.vieja.pk}, {self.mixta.pk}.",
+            salida,
+        )
+        self.assertIn("Ya con la primaria: 1.", salida)
+        self.assertEqual(errores, "")
+        self.assertEqual(self._cifrados(), antes)
+
+    def test_recifra_con_la_primaria_y_despues_se_puede_sacar_la_vieja(self):
+        nueva_antes = CuentaMercadoPago.objects.get(pk=self.nueva.pk).access_token_cifrado
+        salida, _errores, error = self._correr()
+        self.assertIsNone(error)
+        self.assertIn(f"Re-cifradas: 2 ({self.vieja.pk}, {self.mixta.pk}).", salida)
+        self.assertIn("Ya estaban con la clave primaria: 1.", salida)
+        # La que ya estaba al día no se toca.
+        self.assertEqual(
+            CuentaMercadoPago.objects.get(pk=self.nueva.pk).access_token_cifrado, nueva_antes
+        )
+        salida, _errores, error = self._correr("--dry-run")
+        self.assertIn("[dry-run] 0 cuenta(s)", salida)
+        with override_settings(MP_TOKENS_CLAVES=[CLAVE_B]):
+            for cuenta in CuentaMercadoPago.objects.all():
+                self.assertEqual(cuenta.access_token, ACCESS_FALSO)
+                self.assertEqual(cuenta.refresh_token, REFRESH_FALSO)
+
+    def test_cuenta_ilegible_se_informa_y_sigue_con_las_demas(self):
+        clave_ajena = Fernet.generate_key().decode()
+        with override_settings(MP_TOKENS_CLAVES=[clave_ajena]):
+            ilegible = self._crear_cuenta(psicologo=_nuevo_psicologo(13), mp_user_id="444")
+        with self.assertLogs("pagos", "ERROR") as logs:
+            salida, errores, error = self._correr()
+        self.assertIsInstance(error, CommandError)
+        self.assertIn(f"Ilegibles (ninguna clave configurada las descifra): 1 ({ilegible.pk})",
+                      errores)
+        self.assertIn("Re-cifradas: 2", salida)
+        self.assertIn(str(ilegible.pk), "\n".join(logs.output))
+        self._assert_sin_secretos(logs.output, extra=(CLAVE_A, CLAVE_B, clave_ajena))
+        # El dry-run también la informa y sale con error, pero no la cuenta como pendiente.
+        salida, errores, error = self._correr("--dry-run")
+        self.assertIsInstance(error, CommandError)
+        self.assertIn("[dry-run] 0 cuenta(s)", salida)
+        self.assertIn(str(ilegible.pk), errores)
+
+    @override_settings(MP_TOKENS_CLAVES=[])
+    def test_sin_clave_es_error(self):
+        self.rotando.disable()
+        self.addCleanup(self.rotando.enable)
+        with self.assertRaises(CommandError):
+            call_command("recifrar_tokens_mp", stdout=StringIO(), stderr=StringIO())
+
+
+class LockNoDisponibleTests(SimpleTestCase):
+    def test_reconoce_solo_el_sqlstate_del_nowait(self):
+        def error(sqlstate):
+            causa = Exception("x")
+            causa.sqlstate = sqlstate
+            exc = OperationalError("x")
+            exc.__cause__ = causa
+            return exc
+
+        self.assertTrue(_es_lock_no_disponible(error("55P03")))
+        self.assertFalse(_es_lock_no_disponible(error("08006")))  # conexión caída
+        self.assertFalse(_es_lock_no_disponible(OperationalError("sin causa")))
+
+
+@override_settings(MP_HABILITADO=True, SITE_URL="https://psiquito.example.com")
+class IniciarPagoCuentaBloqueadaTests(_PagoPendienteMixin, TransactionTestCase):
+    """Step 3 of ``iniciar_pago`` with the account row really locked (PostgreSQL).
+
+    TransactionTestCase: the lock is held from another connection (thread),
+    which only sees committed rows.
+    """
+
+    def setUp(self):
+        self._crear_reserva_pendiente()
+        self.bloqueada = threading.Event()
+        self.liberar = threading.Event()
+        self.hilo = None
+        parche = mock.patch(
+            "pagos.services.mp.crear_preferencia", side_effect=self._bloquear_la_cuenta
+        )
+        self.crear = parche.start()
+        self.addCleanup(parche.stop)
+        self.addCleanup(self._soltar)
+
+    def _sostener_lock(self):
+        from django.db import connection as conexion_del_hilo
+
+        try:
+            with transaction.atomic():
+                CuentaMercadoPago.objects.select_for_update().get(pk=self.cuenta_mp.pk)
+                self.bloqueada.set()
+                self.liberar.wait(10)
+        finally:
+            conexion_del_hilo.close()
+
+    def _bloquear_la_cuenta(self, *args, **kwargs):
+        # Mientras se creaba la preferencia, empezó una renovación del token.
+        self.hilo = threading.Thread(target=self._sostener_lock)
+        self.hilo.start()
+        self.assertTrue(self.bloqueada.wait(10))
+        return ("123-abc", INIT_POINT)
+
+    def _soltar(self):
+        self.liberar.set()
+        if self.hilo is not None:
+            self.hilo.join(10)
+
+    def test_cuenta_bloqueada_no_espera_ni_guarda(self):
+        with self.assertRaises(PagoNoIniciable) as ctx:
+            iniciar_pago(self.pago)
+        self.assertEqual(str(ctx.exception), MENSAJE_PAGO_PREPARANDOSE)
+        self._soltar()
+        self.pago.refresh_from_db()
+        self.assertEqual(
+            (self.pago.mp_preference_id, self.pago.mp_init_point, self.pago.mp_collector_id),
+            ("", "", ""),
+        )
+        self.assertFalse(EventoPago.objects.exists())
+        # Liberada la cuenta, el siguiente intento guarda la preferencia.
+        self.crear.side_effect = None
+        self.crear.return_value = ("123-abc", INIT_POINT)
+        self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        self.pago.refresh_from_db()
+        self.assertEqual(self.pago.mp_collector_id, VENDEDOR)

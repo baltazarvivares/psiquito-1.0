@@ -289,17 +289,16 @@ def _verificar_token_rechazado(cuenta):
 
     ``cuentas.verificar_desautorizacion`` asks Mercado Pago again
     (``mp.token_sigue_valido``) and flags the account (one email) only if MP
-    rejects the token there too.
+    rejects the token there too. The flag is saved in the database; the
+    caller's ``cuenta`` object is not updated (it moves on to the next
+    candidate account and does not use it again).
     """
     try:
-        resultado = cuentas.verificar_desautorizacion(cuenta.mp_user_id)
+        cuentas.verificar_desautorizacion(cuenta.mp_user_id)
     except mp.ErrorMP as exc:
         logger.warning(
             "No se pudo verificar la cuenta de MP %s (%s).", cuenta.pk, type(exc).__name__
         )
-        return
-    if resultado == cuentas.DESAUTORIZACION_MARCADA:
-        cuenta.requiere_revincular = True
 
 
 def procesar_pago_mp(datos, cuenta, origen=EventoPago.ORIGEN_WEBHOOK, ahora=None):

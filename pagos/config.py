@@ -189,11 +189,14 @@ def validar_marketplace(entorno, client_id, client_secret, webhook_secret, clave
 
     Complete means the application's ``client_id`` and ``client_secret``,
     the webhook secret and at least one token key. Partially configured in
-    "prueba" returns False (marketplace off) and, if any of the marketplace
-    variables (client id, client secret, token key) is defined, warns with
+    "prueba" returns False (marketplace off) and, if any of the four is
+    defined (also the webhook secret alone), warns with
     ``ConfiguracionIncompletaWarning`` naming the missing ones. In
-    "produccion", defining any of them requires all: the error lists the
-    missing variable names. Never a value, in the warning nor in the error.
+    "produccion", defining any of the client id, client secret or token key
+    requires all: the error lists the missing variable names (with the
+    webhook secret alone this function returns False; ``validar_config_mp``
+    already requires the four in "produccion"). Never a value, in the
+    warning nor in the error.
     """
     requeridas = (
         ("MP_CLIENT_ID", client_id),
@@ -210,7 +213,7 @@ def validar_marketplace(entorno, client_id, client_secret, webhook_secret, clave
             'Con MP_ENTORNO="produccion", para cobrar como marketplace hay que '
             f"definir también: {', '.join(faltan)}."
         )
-    if alguna_definida:
+    if alguna_definida or (webhook_secret and entorno != MP_ENTORNO_PRODUCCION):
         warnings.warn(
             "La vinculación de cuentas de Mercado Pago (marketplace) queda apagada: "
             f"falta definir {', '.join(faltan)}.",
