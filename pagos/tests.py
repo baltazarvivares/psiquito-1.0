@@ -1494,7 +1494,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.assertEqual(self._notificar().status_code, 200)
         self.obtener.assert_called_once_with("123")
         self._refrescar()
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
         self.assertEqual(self.pago.mp_payment_id, "123")
         self.assertEqual(self.pago.detalle_estado, "accredited")
@@ -1506,6 +1506,54 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.assertEqual(len(self._mails_paciente()), 1)
         evento = self._eventos(estado_nuevo=Pago.ESTADO_APROBADO).get()
         self.assertEqual(evento.origen, EventoPago.ORIGEN_WEBHOOK)
+
+    def test_turno_pagado_no_se_pide_reconfirmar(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        self._refrescar()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
+        self.assertEqual(self.turno.get_estado_display(), "Confirmado")
+        # Aunque la reserva sea vieja, no entra en el pedido de reconfirmación.
+        Turno.objects.filter(pk=self.turno.pk).update(
+            creado_en=timezone.now() - timedelta(days=3)
+        )
+        ahora = timezone.now()
+        self.assertNotIn(
+            self.turno, turnos_services.turnos_para_reconfirmar(self.turno.fecha, ahora)
+        )
+        self.assertFalse(turnos_services.marcar_reconfirmacion_enviada(self.turno, ahora))
+
+    def test_mails_de_turno_pagado_dicen_confirmado_y_pagado(self):
+        self.obtener.return_value = self._datos_mp()
+        self._notificar()
+        (al_paciente,) = self._mails_paciente()
+        (al_profesional,) = [m for m in mail.outbox if self.psicologo.email in m.to]
+        self.assertIn("quedó confirmado", al_paciente.subject)
+        self.assertIn("Tu pago se acreditó y tu turno quedó confirmado", al_paciente.body)
+        self.assertIn("Seña pagada: $ 5.000", al_paciente.body)
+        self.assertIn("No hace falta que confirmes tu asistencia", al_paciente.body)
+        self.assertIn("el resto del valor del turno lo arreglás", al_paciente.body.lower())
+        self.assertNotIn("te vamos a enviar un mail para que confirmes", al_paciente.body)
+        self.assertIn("Turno pagado y confirmado", al_profesional.subject)
+        self.assertIn("lo pagó por Mercado Pago (seña de $ 5.000)", al_profesional.body)
+        self.assertIn("Queda confirmado", al_profesional.body)
+        self.assertNotIn("pre-confirmado", al_profesional.body)
+        self.assertNotIn("le pediremos al paciente que confirme", al_profesional.body)
+
+    def test_mail_de_turno_pagado_total_a_cuenta_nueva(self):
+        self.paciente.set_unusable_password()
+        self.paciente.save(update_fields=["password"])
+        Pago.objects.filter(pk=self.pago.pk).update(monto=Decimal("20000.00"))
+        self.obtener.return_value = self._datos_mp(transaction_amount=20000.0)
+        self._notificar()
+        self._refrescar()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
+        (al_paciente,) = self._mails_paciente()
+        self.assertIn("Creamos tu cuenta en Psiquito", al_paciente.body)
+        self.assertIn("Pago total del turno: $ 20.000", al_paciente.body)
+        self.assertIn("No hace falta que confirmes tu asistencia", al_paciente.body)
+        self.assertNotIn("arreglás con el profesional", al_paciente.body)
+        self.assertNotIn("te vamos a enviar un mail para que confirmes", al_paciente.body)
 
     def test_misma_notificacion_dos_veces_un_solo_mail_y_evento(self):
         self.obtener.return_value = self._datos_mp()
@@ -1566,7 +1614,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.obtener.return_value = self._datos_mp()
         self._notificar()
         self._refrescar()
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
         self.assertEqual(len(self._mails_paciente()), 1)
 
@@ -1612,7 +1660,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
         self.assertEqual(self.pago.mp_payment_id, "124")
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
         self.assertEqual(len(self._mails_paciente()), 1)
         otro.refresh_from_db()
         self.assertEqual(otro.estado, Pago.ESTADO_A_DEVOLVER)
@@ -1674,7 +1722,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
         self.assertEqual(self.pago.mp_payment_id, "124")
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
         # El rechazo viejo llega tarde: no cambia nada.
         self.obtener.return_value = self._datos_mp("rejected", payment_id="123")
         self._notificar(payment_id="123")
@@ -1702,7 +1750,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self._notificar(request_id="req-2")
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
 
     def test_dos_pestanas_el_aprobado_gana_al_rechazo_mas_nuevo(self):
         # Pestaña A rechazada a T+10, pestaña B aprobada a T+8: la de A se
@@ -1717,7 +1765,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
         self.assertEqual(self.pago.mp_payment_id, "124")
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
         self.assertEqual(len(self._mails_paciente()), 1)
         # El rechazo de A repetido no cambia nada.
         self.obtener.return_value = self._datos_mp("rejected", payment_id="123", segundos=600)
@@ -1786,7 +1834,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self._notificar(payment_id="124", request_id="req-2")
         self._refrescar()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
 
     def test_cancelado_y_despues_rechazado(self):
         self.obtener.return_value = self._datos_mp("cancelled")
@@ -2004,7 +2052,7 @@ class ReconciliarPagosTests(_NotificacionesMPMixin, TestCase):
         self.pago.refresh_from_db()
         self.turno.refresh_from_db()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
         self.assertEqual(len(self._mails_paciente()), 1)
         evento = self._eventos(estado_nuevo=Pago.ESTADO_APROBADO).get()
         self.assertEqual(evento.origen, EventoPago.ORIGEN_SISTEMA)
@@ -2053,7 +2101,7 @@ class ReconciliarPagosTests(_NotificacionesMPMixin, TestCase):
         self.turno.refresh_from_db()
         self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
         self.assertEqual(self.pago.mp_payment_id, "124")
-        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
         self.assertEqual(len(self._mails_paciente()), 1)
 
     def test_reserva_ya_liberada_queda_a_devolver(self):

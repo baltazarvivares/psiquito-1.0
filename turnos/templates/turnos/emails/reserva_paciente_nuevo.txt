@@ -1,14 +1,16 @@
 {% load formato %}{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
 
-Tu turno quedó reservado:
+{% if pagado %}Tu pago se acreditó y tu turno quedó confirmado:{% else %}Tu turno quedó reservado:{% endif %}
 
 Profesional: {{ psicologo }}
 Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
 Hora: {{ turno.hora|time:"H:i" }} hs ({{ turno.duracion_minutos }} minutos)
 Modalidad: {{ turno.get_modalidad_display }}
 Precio: {{ turno.precio|pesos }}
-
-El día anterior te vamos a enviar un mail para que confirmes tu asistencia.
+{% if pagado %}{% if pago_monto %}{% if pago_es_sena %}Seña pagada{% else %}Pago total del turno{% endif %}: {{ pago_monto|pesos }}
+{% endif %}
+No hace falta que confirmes tu asistencia: el turno ya está confirmado.{% if pago_es_sena %} El resto del valor del turno lo arreglás con el profesional.{% endif %}{% else %}
+El día anterior te vamos a enviar un mail para que confirmes tu asistencia.{% endif %}
 
 Creamos tu cuenta en Psiquito con este email ({{ paciente.email }}). Para ver y gestionar tus turnos en "Mis turnos", creá tu contraseña:
 {{ url_definir_contrasena }}

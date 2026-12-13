@@ -237,7 +237,9 @@ def _avisar_turno_confirmado(turno):
     """Queue the booking emails; a failure is logged, never raised."""
     try:
         notificaciones.avisar_reserva_publica(
-            turno, cuenta_nueva=not turno.paciente.has_usable_password()
+            turno,
+            cuenta_nueva=not turno.paciente.has_usable_password(),
+            pagado=True,
         )
     except Exception as exc:  # noqa: BLE001 - un mail no rompe el webhook
         logger.error(

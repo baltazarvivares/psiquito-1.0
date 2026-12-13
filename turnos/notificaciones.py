@@ -26,6 +26,9 @@ from django.utils import translation
 from django.utils.encoding import force_bytes
 from django.utils.http import urlencode, urlsafe_base64_encode
 
+from pagos.models import Pago
+from pagos.services import es_sena, pago_del_turno
+
 from .services import (
     ACCION_CANCELAR,
     ACCION_CONFIRMAR,
@@ -147,15 +150,30 @@ def url_verificar_reserva(turno):
     return url_absoluta(path)
 
 
-def avisar_reserva_publica(turno, cuenta_nueva=False):
+def avisar_reserva_publica(turno, cuenta_nueva=False, pagado=False):
     """Notify the professional and the patient of a new public booking.
 
     ``cuenta_nueva``: the booking created the patient's account (without a
     password), so their email also carries the link to create it.
+
+    ``pagado``: the booking was paid online (``services.confirmar_turno_pagado``,
+    called from the Mercado Pago webhook) and is already "confirmado": both emails say it is confirmed and paid (with the amount
+    of the approved payment) instead of announcing the day-before
+    reconfirmation, which it will not get.
     """
     contexto = _contexto_turno(turno)
+    if pagado:
+        pago = pago_del_turno(turno)
+        if pago is not None and pago.estado == Pago.ESTADO_APROBADO:
+            contexto.update(pago_monto=pago.monto, pago_es_sena=es_sena(pago, turno))
+    contexto["pagado"] = pagado
     _programar(
-        f"Nuevo turno: {turno.paciente} el {turno.fecha:%d/%m} a las {turno.hora:%H:%M}",
+        (
+            f"Turno pagado y confirmado: {turno.paciente} el {turno.fecha:%d/%m} "
+            f"a las {turno.hora:%H:%M}"
+            if pagado
+            else f"Nuevo turno: {turno.paciente} el {turno.fecha:%d/%m} a las {turno.hora:%H:%M}"
+        ),
         "reserva_profesional",
         {**contexto, "url_turno": url_turno_en_panel(turno)},
         turno.psicologo.email,
@@ -171,7 +189,8 @@ def avisar_reserva_publica(turno, cuenta_nueva=False):
             url_recuperar=url_absoluta(reverse("usuarios:password_reset")),
         )
     _programar(
-        f"Tu turno con {turno.psicologo} quedó reservado",
+        f"Tu turno con {turno.psicologo} quedó "
+        f"{'confirmado' if pagado else 'reservado'}",
         "reserva_paciente_nuevo" if cuenta_nueva else "reserva_paciente",
         contexto_paciente,
         turno.paciente.email,

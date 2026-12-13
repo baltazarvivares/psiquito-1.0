@@ -8859,6 +8859,20 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
         self.assertFalse(Pago.objects.exists())
         self.assertNotContains(respuesta, "Pagar ahora")
         self.assertEqual(len(mail.outbox), 2)
+        # Sin pago, los mails siguen anunciando la reconfirmación.
+        (al_paciente,) = [m for m in mail.outbox if turno.paciente.email in m.to]
+        (al_profesional,) = [m for m in mail.outbox if self.psicologo.email in m.to]
+        self.assertIn("quedó reservado", al_paciente.subject)
+        self.assertIn("Tu turno quedó reservado:", al_paciente.body)
+        self.assertIn(
+            "El día anterior te vamos a enviar un mail para que confirmes tu asistencia.",
+            al_paciente.body,
+        )
+        self.assertNotIn("Tu pago se acreditó", al_paciente.body)
+        self.assertNotIn("No hace falta que confirmes", al_paciente.body)
+        self.assertTrue(al_profesional.subject.startswith("Nuevo turno:"))
+        self.assertIn("Queda pre-confirmado (pendiente)", al_profesional.body)
+        self.assertNotIn("Mercado Pago", al_profesional.body)
 
     def test_sin_configuracion_el_flujo_no_cambia(self):
         self.config.delete()
@@ -9105,12 +9119,12 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
         with self._en(timedelta(minutes=5)):
             resultado, confirmado = services_mod.confirmar_turno_pagado(turno)
             self.assertEqual(resultado, services_mod.PAGO_TURNO_CONFIRMADO)
-            self.assertEqual(confirmado.estado, Turno.ESTADO_PENDIENTE)
+            self.assertEqual(confirmado.estado, Turno.ESTADO_CONFIRMADO)
             self.assertTrue(self.psicologo.pacientes.filter(pk=turno.paciente_id).exists())
             resultado, _turno = services_mod.confirmar_turno_pagado(turno)
             self.assertEqual(resultado, services_mod.PAGO_TURNO_YA_CONFIRMADO)
         turno.refresh_from_db()
-        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(turno.estado, Turno.ESTADO_CONFIRMADO)
         self.assertIn(turno, list(services_mod.filtrar_turnos_psicologo(self.psicologo)["turnos"]))
 
     def test_confirmar_turno_pagado_vencido_con_el_horario_tomado(self):
@@ -9143,7 +9157,7 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
             resultado, _turno = services_mod.confirmar_turno_pagado(turno)
         self.assertEqual(resultado, services_mod.PAGO_TURNO_CONFIRMADO)
         turno.refresh_from_db()
-        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertEqual(turno.estado, Turno.ESTADO_CONFIRMADO)
 
     # -- el paciente --------------------------------------------------------
 

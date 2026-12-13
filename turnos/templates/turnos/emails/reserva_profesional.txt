@@ -1,6 +1,6 @@
-{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
+{% load formato %}{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
 
-Se reservó un turno nuevo desde tu agenda online. Queda pre-confirmado (pendiente): el día anterior le pediremos al paciente que confirme su asistencia.
+{% if pagado %}Se reservó un turno nuevo desde tu agenda online y el paciente lo pagó por Mercado Pago{% if pago_monto %} ({% if pago_es_sena %}seña de{% else %}pago total de{% endif %} {{ pago_monto|pesos }}){% endif %}. Queda confirmado: no se le pide al paciente que reconfirme su asistencia.{% else %}Se reservó un turno nuevo desde tu agenda online. Queda pre-confirmado (pendiente): el día anterior le pediremos al paciente que confirme su asistencia.{% endif %}
 
 Paciente: {{ paciente }}
 Email: {{ paciente.email }}

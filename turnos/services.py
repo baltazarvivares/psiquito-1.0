@@ -2095,7 +2095,7 @@ PAGO_TURNO_EXITOSOS = (PAGO_TURNO_CONFIRMADO, PAGO_TURNO_YA_CONFIRMADO)
 
 
 def confirmar_turno_pagado(turno, pago=None, ahora=None):
-    """Turn a payment hold into a pending appointment once its payment is approved.
+    """Turn a payment hold into a confirmed appointment once its payment is approved.
 
     For the Mercado Pago notification (it never raises for a hold that
     cannot be confirmed). Locks in the mandatory order: psychologist, then
@@ -2106,9 +2106,11 @@ def confirmar_turno_pagado(turno, pago=None, ahora=None):
 
     - "pendiente_pago" with the hold current, or expired but its slot still
       free (no other appointment or current hold overlaps it, no block, not
-      in the past): it becomes "pendiente" (the same status as a booking
-      confirmed by email without payment) and the patient joins the roster
-      -> ``PAGO_TURNO_CONFIRMADO``;
+      in the past): it becomes "confirmado" (the payment already shows the
+      patient will attend, so it is not asked to reconfirm the day before:
+      ``turnos_para_reconfirmar`` only takes "pendiente") and the patient
+      joins the roster -> ``PAGO_TURNO_CONFIRMADO``. No other field changes:
+      confirming by the reconfirmation link only sets ``estado`` too;
     - already a real appointment (pending, confirmed, done, absent) ->
       ``PAGO_TURNO_YA_CONFIRMADO`` (idempotent, nothing changes);
     - anything else (cancelled / released, expired with the slot taken, the
@@ -2156,7 +2158,7 @@ def confirmar_turno_pagado(turno, pago=None, ahora=None):
         ):
             return PAGO_TURNO_NO_DISPONIBLE, turno
         psicologo.pacientes.add(turno.paciente)
-        turno.estado = Turno.ESTADO_PENDIENTE
+        turno.estado = Turno.ESTADO_CONFIRMADO
         turno.save(update_fields=["estado"])
     return PAGO_TURNO_CONFIRMADO, turno
 
