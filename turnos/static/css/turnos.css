@@ -3173,3 +3173,144 @@ form fieldset.field legend {
 .aceptar-politica input[type="checkbox"] {
   flex: none;
 }
+
+/* ---------- Pagos (panel del profesional) ---------- */
+
+/* Contador de pagos a devolver en la navegación: ícono + número + texto oculto. */
+.section-tabs__contador {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: var(--esp-2);
+  padding: 0 8px;
+  border-radius: 980px;
+  background: var(--peligro-suave);
+  color: var(--peligro);
+  border: 1px solid var(--peligro);
+  font-size: var(--texto-xs);
+  font-weight: 700;
+}
+
+.chip-estado--alerta {
+  border-color: var(--peligro);
+  color: var(--peligro);
+  font-weight: 600;
+}
+
+.chip-estado--alerta.chip-estado--activo,
+.chip-estado--alerta.chip-estado--activo:hover {
+  background: var(--peligro);
+  border-color: var(--peligro);
+  color: #fff;
+}
+
+.badge-pago--aprobado {
+  background: var(--estado-confirmado-fondo);
+  color: var(--estado-confirmado);
+}
+
+.badge-pago--pendiente,
+.badge-pago--en_proceso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+}
+
+.badge-pago--a_devolver,
+.badge-pago--rechazado,
+.badge-pago--cancelado {
+  background: var(--estado-cancelado-fondo);
+  color: var(--estado-cancelado);
+}
+
+.badge-pago--a_devolver {
+  border-color: var(--estado-cancelado);
+}
+
+.badge-pago--devuelto,
+.badge-pago--devuelto_parcial {
+  background: var(--estado-realizado-fondo);
+  color: var(--estado-realizado);
+}
+
+.badge-pago--vencido {
+  background: var(--estado-ausente-fondo);
+  color: var(--estado-ausente);
+}
+
+.tabla-pagos caption {
+  text-align: left;
+  padding: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+  font-size: var(--texto-xs);
+}
+
+.tabla-pagos__numero {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.tabla-pagos__id {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.paginacion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--esp-3);
+  margin-top: var(--esp-5);
+}
+
+.paginacion__actual {
+  font-weight: 600;
+}
+
+.campo-angosto {
+  max-width: 320px;
+}
+
+/* Historial del pago: línea de tiempo (lista ordenada, la más vieja arriba). */
+.linea-tiempo {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 var(--esp-4);
+  border-left: 2px solid var(--borde);
+}
+
+.linea-tiempo__item {
+  position: relative;
+  padding: 0 0 var(--esp-4) var(--esp-3);
+}
+
+.linea-tiempo__item::before {
+  content: "";
+  position: absolute;
+  left: calc(-1 * var(--esp-4) - 7px);
+  top: 6px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--superficie);
+  border: 2px solid var(--borde-campo);
+}
+
+.linea-tiempo__fecha {
+  margin: 0;
+  font-size: var(--texto-xs);
+  color: var(--texto-secundario);
+}
+
+.linea-tiempo__estados {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--esp-2);
+  margin: var(--esp-1) 0;
+}
+
+.linea-tiempo__detalle {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

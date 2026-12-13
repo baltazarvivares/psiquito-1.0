@@ -1591,6 +1591,9 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.assertEqual(otro.estado, Pago.ESTADO_A_DEVOLVER)
         self.assertEqual(otro.monto, Decimal("1.00"))
         self.assertEqual(otro.mp_preference_id, "pref-1")
+        self.assertTrue(otro.es_adicional)
+        self.pago.refresh_from_db()
+        self.assertFalse(self.pago.es_adicional)
         evento = otro.eventos.get()
         self.assertEqual(
             (evento.estado_anterior, evento.estado_nuevo),
@@ -1911,6 +1914,7 @@ class WebhookTests(_NotificacionesMPMixin, TestCase):
         self.assertEqual(duplicado.turno_id, self.turno.pk)
         self.assertEqual(duplicado.estado, Pago.ESTADO_A_DEVOLVER)
         self.assertEqual(duplicado.monto, self.pago.monto)
+        self.assertTrue(duplicado.es_adicional)
         self.assertEqual(len(self._mails_paciente()), 1)
         evento = duplicado.eventos.order_by("pk").first()
         self.assertTrue(evento.detalle.startswith(PREFIJO_PAGO_ADICIONAL))
@@ -2098,3 +2102,1084 @@ class ReconciliarPagosTests(_NotificacionesMPMixin, TestCase):
         with self.assertRaises(CommandError):
             self._correr()
         self.buscar.assert_not_called()
+
+
+# --- P5: pagos adicionales por campo, panel de pagos y devolución manual ---
+
+import importlib  # noqa: E402
+
+from django.apps import apps as apps_registry  # noqa: E402
+from django.contrib.messages import get_messages  # noqa: E402
+
+from django.db import connection  # noqa: E402
+from django.test.utils import CaptureQueriesContext  # noqa: E402
+
+from . import panel as panel_pagos  # noqa: E402
+from . import services as pagos_services  # noqa: E402
+from . import views as pagos_views  # noqa: E402
+
+migracion_0003 = importlib.import_module("pagos.migrations.0003_pago_es_adicional")
+
+
+def _mensajes(respuesta):
+    return [str(m) for m in get_messages(respuesta.wsgi_request)]
+
+
+class PagoAdicionalCampoTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+
+    def test_crear_pago_adicional_marca_es_adicional(self):
+        self.assertFalse(self.pago.es_adicional)
+        otro = pagos_services.crear_pago_adicional(
+            self.turno, Decimal("5000.00"), "ARS", "777", Pago.ESTADO_A_DEVOLVER,
+            EventoPago.ORIGEN_WEBHOOK, detalle="x",
+        )
+        otro.refresh_from_db()
+        self.assertTrue(otro.es_adicional)
+        self.assertTrue(otro.eventos.get().detalle.startswith(PREFIJO_PAGO_ADICIONAL))
+
+    def test_es_adicional_no_se_puede_pasar_por_campos(self):
+        with self.assertRaises(ValueError):
+            pagos_services.crear_pago_adicional(
+                self.turno, Decimal("1"), "ARS", "778", Pago.ESTADO_A_DEVOLVER,
+                EventoPago.ORIGEN_WEBHOOK, es_adicional=False,
+            )
+        with self.assertRaises(ValueError):
+            cambiar_estado_pago(
+                self.pago, self.pago.estado, EventoPago.ORIGEN_SISTEMA, es_adicional=True
+            )
+
+    def test_pago_del_turno_usa_el_campo_y_no_el_texto_del_evento(self):
+        # Adicional sin evento con prefijo: igual se reconoce por el campo.
+        adicional = Pago.objects.create(
+            turno=self.turno, psicologo=self.psicologo, monto=Decimal("5000.00"),
+            estado=Pago.ESTADO_PENDIENTE, es_adicional=True,
+        )
+        self.assertEqual(pago_del_turno(self.turno), self.pago)
+        # Un evento con el prefijo en un pago NO adicional ya no lo vuelve adicional.
+        EventoPago.objects.create(
+            pago=adicional, estado_anterior="pendiente", estado_nuevo="pendiente",
+            origen=EventoPago.ORIGEN_SISTEMA, detalle=PREFIJO_PAGO_ADICIONAL + "texto",
+        )
+        adicional.es_adicional = False
+        adicional.save(update_fields=["es_adicional"])
+        # Dos pendientes no adicionales: gana el más nuevo.
+        self.assertEqual(pago_del_turno(self.turno), adicional)
+
+    def test_data_migration_marca_los_adicionales_por_el_evento(self):
+        adicional = Pago.objects.create(
+            turno=self.turno, psicologo=self.psicologo, monto=Decimal("1.00"),
+            estado=Pago.ESTADO_A_DEVOLVER, mp_payment_id="900",
+        )
+        EventoPago.objects.create(
+            pago=adicional, estado_anterior="a_devolver", estado_nuevo="a_devolver",
+            origen=EventoPago.ORIGEN_WEBHOOK,
+            detalle=migracion_0003.PREFIJO_PAGO_ADICIONAL + "Monto distinto.",
+        )
+        EventoPago.objects.create(
+            pago=self.pago, estado_anterior="pendiente", estado_nuevo="pendiente",
+            origen=EventoPago.ORIGEN_SISTEMA, detalle="preferencia creada",
+        )
+        self.assertEqual(migracion_0003.PREFIJO_PAGO_ADICIONAL, PREFIJO_PAGO_ADICIONAL)
+        migracion_0003.marcar_pagos_adicionales(apps_registry, None)
+        adicional.refresh_from_db()
+        self.pago.refresh_from_db()
+        self.assertTrue(adicional.es_adicional)
+        self.assertFalse(self.pago.es_adicional)
+        # Reversible.
+        migracion_0003.desmarcar_pagos_adicionales(apps_registry, None)
+        adicional.refresh_from_db()
+        self.assertFalse(adicional.es_adicional)
+
+    def test_data_migration_procesa_en_lotes_y_la_reversa_desmarca_todo(self):
+        adicionales = []
+        for indice in range(5):
+            adicional = Pago.objects.create(
+                turno=self.turno, psicologo=self.psicologo, monto=Decimal("1.00"),
+                estado=Pago.ESTADO_A_DEVOLVER, mp_payment_id=str(910 + indice),
+            )
+            # Dos eventos con el prefijo en el mismo pago: el id va una sola vez.
+            for _ in range(2):
+                EventoPago.objects.create(
+                    pago=adicional, estado_anterior="a_devolver", estado_nuevo="a_devolver",
+                    origen=EventoPago.ORIGEN_WEBHOOK,
+                    detalle=migracion_0003.PREFIJO_PAGO_ADICIONAL + "x",
+                )
+            adicionales.append(adicional.pk)
+        with mock.patch.object(migracion_0003, "TAMANO_LOTE", 2):
+            with self.assertNumQueries(1 + 3):  # SELECT de ids + 3 UPDATE (2, 2, 1)
+                migracion_0003.marcar_pagos_adicionales(apps_registry, None)
+        self.assertEqual(
+            set(Pago.objects.filter(es_adicional=True).values_list("pk", flat=True)),
+            set(adicionales),
+        )
+        self.assertFalse(Pago.objects.get(pk=self.pago.pk).es_adicional)
+        migracion_0003.desmarcar_pagos_adicionales(apps_registry, None)
+        self.assertFalse(Pago.objects.filter(es_adicional=True).exists())
+
+
+class _PanelPagosMixin(_NotificacionesMPMixin):
+    """An approved payment (appointment confirmed) of ``self.psicologo`` plus another professional."""
+
+    def _preparar_panel(self):
+        self._preparar()
+        conciliacion.procesar_pago_mp(self._datos_mp())
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertIn(self.turno.estado, pagos_services.ESTADOS_TURNO_VIGENTE)
+        self.otro_psicologo = Psicologo.objects.create_user(
+            username="otro_pagos", email="otro_pagos@example.com", first_name="Otro",
+            last_name="Profesional", password="ClaveSegura123!", dni="61000009",
+            genero="otro", telefono="1100000000", matricula="MN-6009",
+        )
+        self.client.force_login(self.psicologo)
+
+    def _refrescar(self):
+        self.turno.refresh_from_db()
+        self.pago.refresh_from_db()
+
+    def _turno_y_pago(self, estado_pago, hora, psicologo=None, fecha=None, **extra):
+        psicologo = psicologo or self.psicologo
+        if psicologo != self.psicologo:
+            psicologo.pacientes.add(self.paciente)
+        datos_turno = {"hora": hora, "psicologo": psicologo, "estado": Turno.ESTADO_CONFIRMADO}
+        if fecha:
+            datos_turno["fecha"] = fecha
+        turno = self._crear_turno(**datos_turno)
+        return Pago.objects.create(
+            turno=turno, psicologo=psicologo, monto=Decimal("5000.00"),
+            estado=estado_pago, **extra,
+        )
+
+    def _url_detalle(self, pago=None):
+        return reverse("pagos:detalle", args=[(pago or self.pago).pk])
+
+    def _url_devolver(self, pago=None):
+        return reverse("pagos:devolver", args=[(pago or self.pago).pk])
+
+    def _url_marcar(self, pago=None):
+        return reverse("pagos:marcar_devuelto", args=[(pago or self.pago).pk])
+
+    def _url_revisado(self, pago=None):
+        return reverse("pagos:marcar_revisado", args=[(pago or self.pago).pk])
+
+
+REEMBOLSO_OK = {"id": 555, "amount": 5000.0, "status": "approved"}
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+                   SITE_URL="https://psiquito.example.com")
+class PanelPagosAccesoTests(_PanelPagosMixin, TestCase):
+    def setUp(self):
+        self._preparar_panel()
+        self.ajeno = self._turno_y_pago(
+            Pago.ESTADO_A_DEVOLVER, time(12, 0), psicologo=self.otro_psicologo,
+            mp_payment_id="999",
+        )
+
+    def test_anonimo_va_al_login(self):
+        self.client.logout()
+        for url in (reverse("pagos:panel"), self._url_detalle(),
+                    reverse("pagos:configuracion_cobro")):
+            respuesta = self.client.get(url)
+            self.assertEqual(respuesta.status_code, 302)
+            self.assertIn(reverse("usuarios:login"), respuesta["Location"])
+        respuesta = self.client.post(self._url_devolver(), {"confirmar": "on"})
+        self.assertEqual(respuesta.status_code, 302)
+        self.assertIn(reverse("usuarios:login"), respuesta["Location"])
+
+    def test_paciente_recibe_403(self):
+        self.client.force_login(self.paciente)
+        self.assertEqual(self.client.get(reverse("pagos:panel")).status_code, 403)
+        self.assertEqual(self.client.get(self._url_detalle()).status_code, 403)
+        self.assertEqual(
+            self.client.post(self._url_devolver(), {"confirmar": "on"}).status_code, 403
+        )
+        self.assertEqual(self.client.get(reverse("pagos:configuracion_cobro")).status_code, 403)
+
+    def test_pago_de_otro_profesional_es_404(self):
+        with mock.patch("pagos.mp.reembolsar") as reembolsar:
+            self.assertEqual(self.client.get(self._url_detalle(self.ajeno)).status_code, 404)
+            datos = {"confirmar": "on", "monto_devuelto_esperado": "0", "detalle": "x"}
+            self.assertEqual(self.client.post(self._url_devolver(self.ajeno), datos).status_code, 404)
+            self.assertEqual(self.client.post(self._url_marcar(self.ajeno), datos).status_code, 404)
+            self.assertEqual(
+                self.client.post(self._url_revisado(self.ajeno), datos).status_code, 404
+            )
+        reembolsar.assert_not_called()
+        self.ajeno.refresh_from_db()
+        self.assertEqual(self.ajeno.estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertFalse(self.ajeno.eventos.exists())
+
+    def test_marcar_revisado_ajeno_en_disputa_es_404(self):
+        ajeno = self._turno_y_pago(
+            Pago.ESTADO_APROBADO, time(13, 0), psicologo=self.otro_psicologo, mp_payment_id="998",
+        )
+        cambiar_estado_pago(
+            ajeno, Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK,
+            detalle=conciliacion.DETALLE_MEDIACION, detalle_estado="in_mediation",
+        )
+        respuesta = self.client.post(self._url_revisado(ajeno), {"confirmar": "on"})
+        self.assertEqual(respuesta.status_code, 404)
+        self.assertFalse(
+            ajeno.eventos.filter(detalle__startswith=pagos_services.DETALLE_REVISADO_POR_PROFESIONAL)
+            .exists()
+        )
+
+    def test_la_lista_muestra_solo_los_pagos_propios(self):
+        respuesta = self.client.get(reverse("pagos:panel"))
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(list(respuesta.context["pagina"].object_list), [self.pago])
+        self.assertNotContains(respuesta, ">999<")
+        self.assertContains(respuesta, ">123<")  # id de MP propio
+        # El contador tampoco cuenta los ajenos.
+        self.assertEqual(respuesta.context["cantidad_a_devolver"], 0)
+
+    def test_get_del_detalle_muestra_datos_e_historial(self):
+        respuesta = self.client.get(self._url_detalle())
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, conciliacion.DETALLE_APROBADO)
+        self.assertContains(respuesta, '<ol class="linea-tiempo">')
+        self.assertContains(respuesta, reverse("turnos:editar_turno", args=[self.turno.idTurno]))
+        self.assertContains(respuesta, "Devolver por Mercado Pago")
+        self.assertContains(respuesta, 'name="csrfmiddlewaretoken"')
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+                   SITE_URL="https://psiquito.example.com")
+class PanelPagosFiltrosTests(_PanelPagosMixin, TestCase):
+    def setUp(self):
+        self._preparar_panel()
+        self.a_devolver = self._turno_y_pago(
+            Pago.ESTADO_A_DEVOLVER, time(11, 0), fecha=date(2030, 2, 4), mp_payment_id="201",
+        )
+        self.adicional = self._turno_y_pago(
+            Pago.ESTADO_A_DEVOLVER, time(12, 0), fecha=date(2030, 3, 4), mp_payment_id="202",
+            es_adicional=True,
+        )
+        self.en_disputa = self._turno_y_pago(
+            Pago.ESTADO_APROBADO, time(13, 0), mp_payment_id="203",
+        )
+        cambiar_estado_pago(
+            self.en_disputa, Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK,
+            detalle=conciliacion.DETALLE_MEDIACION, detalle_estado="in_mediation",
+        )
+        self.disputa_cerrada = self._turno_y_pago(
+            Pago.ESTADO_APROBADO, time(14, 0), mp_payment_id="204",
+        )
+        for detalle in (conciliacion.DETALLE_MEDIACION, conciliacion.DETALLE_MEDIACION_CERRADA):
+            cambiar_estado_pago(
+                self.disputa_cerrada, Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK,
+                detalle=detalle, detalle_estado=detalle[:10],
+            )
+        self.contracargo = self._turno_y_pago(
+            Pago.ESTADO_APROBADO, time(15, 0), mp_payment_id="205",
+        )
+        cambiar_estado_pago(
+            self.contracargo, Pago.ESTADO_DEVUELTO_PARCIAL, EventoPago.ORIGEN_WEBHOOK,
+            detalle=conciliacion.DETALLE_CONTRACARGO_PARCIAL, monto_devuelto=Decimal("100"),
+        )
+        self.devuelto = self._turno_y_pago(
+            Pago.ESTADO_DEVUELTO, time(16, 0), mp_payment_id="206",
+            monto_devuelto=Decimal("5000"),
+        )
+
+    def _lista(self, **params):
+        respuesta = self.client.get(reverse("pagos:panel"), params)
+        self.assertEqual(respuesta.status_code, 200)
+        return respuesta, set(respuesta.context["pagina"].object_list)
+
+    def test_filtro_a_devolver_incluye_disputa_abierta_y_contracargo_parcial(self):
+        respuesta, pagos = self._lista(estado=panel_pagos.FILTRO_A_DEVOLVER)
+        self.assertEqual(
+            pagos, {self.a_devolver, self.adicional, self.en_disputa, self.contracargo}
+        )
+        self.assertContains(respuesta, panel_pagos.MOTIVO_MEDIACION)
+        self.assertContains(respuesta, panel_pagos.MOTIVO_CONTRACARGO_PARCIAL)
+        self.assertContains(respuesta, "Adicional")
+        self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 4)
+
+    def test_filtro_por_estado(self):
+        _, pagos = self._lista(estado=Pago.ESTADO_APROBADO)
+        self.assertEqual(pagos, {self.pago, self.en_disputa, self.disputa_cerrada})
+        _, pagos = self._lista(estado=Pago.ESTADO_DEVUELTO)
+        self.assertEqual(pagos, {self.devuelto})
+
+    def test_filtro_por_rango_de_fechas_del_turno(self):
+        _, pagos = self._lista(desde="2030-02-01", hasta="2030-02-28")
+        self.assertEqual(pagos, {self.a_devolver})
+        _, pagos = self._lista(desde="2030-02-01")
+        self.assertEqual(pagos, {self.a_devolver, self.adicional})
+
+    def test_filtros_invalidos_se_ignoran_con_error(self):
+        respuesta, pagos = self._lista(desde="2030-03-01", hasta="2030-02-01")
+        self.assertEqual(len(pagos), 7)
+        self.assertContains(respuesta, "igual o posterior")
+        respuesta, pagos = self._lista(estado="inventado")
+        self.assertEqual(len(pagos), 7)
+
+    def test_paginacion(self):
+        with mock.patch.object(panel_pagos, "PAGOS_POR_PAGINA", 3):
+            respuesta, pagos = self._lista()
+            self.assertEqual(len(pagos), 3)
+            self.assertEqual(respuesta.context["pagina"].paginator.num_pages, 3)
+            self.assertContains(respuesta, "pagina=2")
+            respuesta, pagos = self._lista(pagina=3)
+            self.assertEqual(len(pagos), 1)
+            # Los filtros se conservan en los links de página.
+            respuesta, _ = self._lista(estado=panel_pagos.FILTRO_A_DEVOLVER)
+            self.assertContains(respuesta, "estado=a_devolver&amp;pagina=2")
+
+    def test_chips_de_estado_conservan_el_rango_de_fechas(self):
+        respuesta, _ = self._lista(desde="2030-02-01", hasta="2030-03-31")
+        self.assertContains(respuesta, "?desde=2030-02-01&amp;hasta=2030-03-31&amp;estado=a_devolver")
+        self.assertContains(respuesta, "?desde=2030-02-01&amp;hasta=2030-03-31&amp;estado=aprobado")
+        self.assertContains(respuesta, 'href="/pagos/panel/?desde=2030-02-01&amp;hasta=2030-03-31"')
+        # Sin fechas, los chips van sin ellas.
+        respuesta, _ = self._lista()
+        self.assertContains(respuesta, 'href="/pagos/panel/?estado=aprobado"')
+
+    def test_la_lista_no_hace_una_consulta_por_pago(self):
+        def consultas():
+            with CaptureQueriesContext(connection) as capturadas:
+                self._lista()
+            return len(capturadas)
+
+        con_7 = consultas()
+        for hora in range(17, 22):
+            self._turno_y_pago(Pago.ESTADO_APROBADO, time(hora, 0), mp_payment_id=f"3{hora}")
+        self.assertEqual(consultas(), con_7)
+        # Sesión, usuario, perfil, count del paginador + lista, resumen y el
+        # contador "A devolver" (uno solo, compartido con la navegación): 8 hoy.
+        self.assertLessEqual(con_7, 8)
+
+    def test_paginas_del_profesional_con_contador_tienen_tope_de_consultas(self):
+        # Detalle del pago (6 hoy) e inicio de la agenda (12 hoy, con la nav y
+        # el aviso de pagos): el contador es una sola consulta en ambas.
+        for url, tope in ((self._url_detalle(), 6), (reverse("turnos:agenda"), 12)):
+            with self.subTest(url=url):
+                with CaptureQueriesContext(connection) as capturadas:
+                    respuesta = self.client.get(url)
+                self.assertEqual(respuesta.status_code, 200)
+                self.assertLessEqual(len(capturadas), tope)
+
+    def test_el_contador_se_calcula_una_vez_por_request(self):
+        for url in (reverse("pagos:panel"), reverse("turnos:agenda"), self._url_detalle()):
+            with self.subTest(url=url):
+                with mock.patch.object(
+                    panel_pagos, "cantidad_a_devolver", wraps=panel_pagos.cantidad_a_devolver
+                ) as contar:
+                    respuesta = self.client.get(url)
+                self.assertEqual(respuesta.status_code, 200)
+                self.assertEqual(contar.call_count, 1)
+
+    def test_contador_en_la_navegacion_y_el_inicio(self):
+        respuesta = self.client.get(reverse("turnos:agenda"))
+        self.assertContains(respuesta, '<span class="visually-hidden"> a devolver</span>')
+        self.assertContains(respuesta, "Tenés 4 pagos para devolver o revisar.")
+        self.assertContains(respuesta, reverse("pagos:panel"))
+
+    def test_sin_pagos_a_devolver_no_hay_contador(self):
+        Pago.objects.filter(estado=Pago.ESTADO_A_DEVOLVER).update(estado=Pago.ESTADO_DEVUELTO)
+        cambiar_estado_pago(
+            self.en_disputa, Pago.ESTADO_APROBADO, EventoPago.ORIGEN_WEBHOOK,
+            detalle=conciliacion.DETALLE_MEDIACION_CERRADA, detalle_estado="accredited",
+        )
+        Pago.objects.filter(pk=self.contracargo.pk).update(estado=Pago.ESTADO_DEVUELTO)
+        respuesta = self.client.get(reverse("turnos:agenda"))
+        self.assertNotContains(respuesta, "a devolver</span>")
+        self.assertNotContains(respuesta, "pagos para devolver")
+        # La entrada de la navegación está siempre.
+        self.assertContains(respuesta, reverse("pagos:panel"))
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+                   SITE_URL="https://psiquito.example.com")
+class DevolucionManualTests(_PanelPagosMixin, TestCase):
+    def setUp(self):
+        self._preparar_panel()
+        parche = mock.patch("pagos.mp.reembolsar", return_value=dict(REEMBOLSO_OK))
+        self.reembolsar = parche.start()
+        self.addCleanup(parche.stop)
+
+    def _devolver(self, monto="", esperado="0", confirmar=True, pago=None):
+        datos = {"monto": monto, "monto_devuelto_esperado": esperado}
+        if confirmar:
+            datos["confirmar"] = "on"
+        return self.client.post(self._url_devolver(pago), datos)
+
+    def _eventos_manuales(self):
+        return self._eventos(origen=EventoPago.ORIGEN_DEVOLUCION_MANUAL)
+
+    def test_devolucion_total(self):
+        respuesta = self._devolver()
+        self.assertRedirects(respuesta, self._url_detalle(), fetch_redirect_response=False)
+        self.reembolsar.assert_called_once_with(
+            "123", None, clave_idempotencia=f"refund-{self.pago.pk}-0.00-5000.00"
+        )
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
+        evento = self._eventos_manuales().get()
+        self.assertEqual(evento.actor_id, self.psicologo.pk)
+        self.assertEqual(
+            (evento.estado_anterior, evento.estado_nuevo),
+            (Pago.ESTADO_APROBADO, Pago.ESTADO_DEVUELTO),
+        )
+        self.assertIn("555", evento.detalle)
+        mensajes = _mensajes(respuesta)
+        self.assertTrue(any("se devolvieron $ 5.000" in m for m in mensajes), mensajes)
+        # El turno NO se cancela: se avisa que sigue vigente.
+        self.assertIn(pagos_views.MENSAJE_TURNO_SIGUE_VIGENTE, mensajes)
+        self.assertIn(self.turno.estado, pagos_services.ESTADOS_TURNO_VIGENTE)
+        detalle = self.client.get(self._url_detalle())
+        self.assertContains(detalle, "El turno sigue vigente.")
+        self.assertContains(
+            detalle, reverse("turnos:cambiar_estado_turno", args=[self.turno.idTurno])
+        )
+        self.assertNotContains(detalle, f'action="{self._url_devolver()}"')
+
+    def test_devolucion_parcial_y_despues_el_resto(self):
+        self._devolver(monto="2000")
+        self.reembolsar.assert_called_once_with(
+            "123", Decimal("2000.00"), clave_idempotencia=f"refund-{self.pago.pk}-0.00-2000.00"
+        )
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO_PARCIAL)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("2000.00"))
+        self.reembolsar.reset_mock()
+        self._devolver(esperado="2000.00")
+        self.reembolsar.assert_called_once_with(
+            "123", Decimal("3000.00"),
+            clave_idempotencia=f"refund-{self.pago.pk}-2000.00-3000.00",
+        )
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
+        self.assertEqual(self._eventos_manuales().count(), 2)
+
+    def test_monto_invalido_o_sin_confirmar_no_llama_a_mp(self):
+        for datos in (
+            {"monto": "0"}, {"monto": "-5"}, {"monto": "5000.01"}, {"monto": "abc"},
+            {"confirmar": False},
+        ):
+            with self.subTest(datos=datos):
+                respuesta = self._devolver(**datos)
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertContains(respuesta, 'class="field-error"', status_code=400)
+        self.reembolsar.assert_not_called()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("0"))
+
+    def test_servicio_valida_el_monto_bajo_lock(self):
+        for monto in (Decimal("0"), Decimal("6000")):
+            with self.assertRaises(pagos_services.DevolucionNoPermitida):
+                pagos_services.devolver_pago(self.pago, self.psicologo, monto=monto)
+        self.reembolsar.assert_not_called()
+
+    def test_doble_envio_secuencial_no_devuelve_dos_veces(self):
+        self._devolver(monto="1000")
+        # El mismo formulario enviado otra vez (con lo devuelto que vio antes).
+        respuesta = self._devolver(monto="1000")
+        self.assertEqual(self.reembolsar.call_count, 1)
+        self.assertIn(pagos_services.MENSAJE_PAGO_CAMBIO, _mensajes(respuesta))
+        self._refrescar()
+        self.assertEqual(self.pago.monto_devuelto, Decimal("1000.00"))
+        self.assertEqual(self._eventos_manuales().count(), 1)
+
+    def test_doble_envio_concurrente_usa_la_misma_clave_y_registra_una_vez(self):
+        claves = []
+        resultados = []
+
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+            claves.append(clave_idempotencia)
+            if len(claves) == 1:
+                # El segundo envío llega mientras MP responde al primero.
+                resultados.append(pagos_services.devolver_pago(
+                    self.pago, self.psicologo, monto_devuelto_esperado=Decimal("0")
+                ))
+            return dict(REEMBOLSO_OK)
+
+        self.reembolsar.side_effect = reembolsar
+        primero = pagos_services.devolver_pago(
+            self.pago, self.psicologo, monto_devuelto_esperado=Decimal("0")
+        )
+        self.assertEqual(len(claves), 2)
+        self.assertEqual(len(set(claves)), 1)
+        self.assertEqual(resultados[0].resultado, pagos_services.DEVOLUCION_REGISTRADA)
+        self.assertEqual(primero.resultado, pagos_services.DEVOLUCION_YA_REGISTRADA)
+        self._refrescar()
+        self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
+        self.assertEqual(self._eventos_manuales().count(), 1)
+
+    def test_error_transitorio_no_cambia_nada(self):
+        self.reembolsar.side_effect = mp.ErrorMPTransitorio("timeout")
+        respuesta = self._devolver()
+        self.assertIn(pagos_views.MENSAJE_DEVOLUCION_MP_NO_RESPONDE, _mensajes(respuesta))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertFalse(self._eventos_manuales().exists())
+        # Reintentar manda la misma clave (MP no devuelve dos veces).
+        self.reembolsar.side_effect = None
+        self._devolver()
+        self.assertEqual(
+            self.reembolsar.call_args_list[0].kwargs, self.reembolsar.call_args_list[1].kwargs
+        )
+
+    def test_error_permanente_avisa_y_loguea(self):
+        self.reembolsar.side_effect = mp.ErrorMPPermanente("400", status=400)
+        with self.assertLogs("pagos", "ERROR") as logs:
+            respuesta = self._devolver()
+        self.assertIn(pagos_views.MENSAJE_DEVOLUCION_MP_ERROR, _mensajes(respuesta))
+        self.assertNotIn(TOKEN_QUE_SE_NOTA, "\n".join(logs.output))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertFalse(self._eventos_manuales().exists())
+
+    def test_reembolso_rechazado_por_mp_es_error_permanente(self):
+        self.reembolsar.return_value = {"id": 1, "amount": 5000.0, "status": "rejected"}
+        with self.assertLogs("pagos", "ERROR"):
+            respuesta = self._devolver()
+        self.assertIn(pagos_views.MENSAJE_DEVOLUCION_MP_ERROR, _mensajes(respuesta))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+
+    def test_reembolso_en_proceso_no_cambia_nada_y_avisa(self):
+        self.reembolsar.return_value = {"id": 1, "amount": 5000.0, "status": "in_process"}
+        respuesta = self._devolver()
+        self.assertIn(pagos_views.MENSAJE_DEVOLUCION_EN_PROCESO, _mensajes(respuesta))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+
+    @override_settings(MP_HABILITADO=False)
+    def test_mp_deshabilitado_boton_deshabilitado_y_post_sin_efecto(self):
+        detalle = self.client.get(self._url_detalle())
+        self.assertContains(detalle, 'id="devolver-deshabilitado"')
+        self.assertContains(detalle, 'disabled aria-describedby="devolver-deshabilitado"')
+        self.assertNotContains(detalle, f'action="{self._url_devolver()}"')
+        respuesta = self._devolver()
+        self.assertIn(pagos_services.MENSAJE_MP_DESHABILITADO_DEVOLUCION, _mensajes(respuesta))
+        self.reembolsar.assert_not_called()
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+
+    def test_pago_no_devolvible(self):
+        pendiente = self._turno_y_pago(Pago.ESTADO_PENDIENTE, time(18, 0))
+        respuesta = self._devolver(pago=pendiente)
+        self.assertIn(pagos_services.MENSAJE_NO_DEVOLVIBLE, _mensajes(respuesta))
+        self.reembolsar.assert_not_called()
+        detalle = self.client.get(self._url_detalle(pendiente))
+        self.assertNotContains(detalle, "Devolver por Mercado Pago")
+
+    def test_a_devolver_no_avisa_turno_vigente(self):
+        a_devolver = self._turno_y_pago(
+            Pago.ESTADO_A_DEVOLVER, time(18, 0), mp_payment_id="301"
+        )
+        respuesta = self._devolver(pago=a_devolver)
+        self.assertNotIn(pagos_views.MENSAJE_TURNO_SIGUE_VIGENTE, _mensajes(respuesta))
+        a_devolver.refresh_from_db()
+        self.assertEqual(a_devolver.estado, Pago.ESTADO_DEVUELTO)
+
+    # -- el webhook posterior es idempotente con la devolución manual --------
+
+    def test_webhook_refunded_despues_de_la_devolucion_total_no_duplica(self):
+        self._devolver()
+        eventos = EventoPago.objects.count()
+        resultado = conciliacion.procesar_pago_mp(self._datos_mp(
+            "refunded", segundos=60, transaction_amount_refunded=5000.0
+        ))
+        self.assertEqual(resultado, conciliacion.RESULTADO_SIN_CAMBIOS)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
+        self.assertEqual(EventoPago.objects.count(), eventos)
+
+    def test_webhook_de_devolucion_parcial_despues_de_la_manual_no_suma(self):
+        self._devolver(monto="2000")
+        eventos = EventoPago.objects.count()
+        conciliacion.procesar_pago_mp(self._datos_mp(
+            "approved", segundos=60, transaction_amount_refunded=2000.0,
+            status_detail="partially_refunded",
+        ))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO_PARCIAL)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("2000.00"))
+        self.assertEqual(EventoPago.objects.count(), eventos)
+
+    def test_webhook_tardio_de_una_devolucion_anterior_no_baja_el_monto(self):
+        self._devolver(monto="1000")
+        self._devolver(monto="1000", esperado="1000.00")
+        self._refrescar()
+        self.assertEqual(self.pago.monto_devuelto, Decimal("2000.00"))
+        eventos = EventoPago.objects.count()
+        conciliacion.procesar_pago_mp(self._datos_mp(
+            "approved", segundos=60, transaction_amount_refunded=1000.0,
+        ))
+        self._refrescar()
+        self.assertEqual(self.pago.monto_devuelto, Decimal("2000.00"))
+        self.assertEqual(EventoPago.objects.count(), eventos)
+        # Una devolución hecha después en MP (más plata) sí se aplica.
+        conciliacion.procesar_pago_mp(self._datos_mp(
+            "refunded", segundos=120, transaction_amount_refunded=5000.0,
+        ))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
+
+    def test_si_el_webhook_registra_antes_que_la_vista_no_se_suma_dos_veces(self):
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+            # La notificación de MP llega antes de que la vista guarde.
+            conciliacion.procesar_pago_mp(self._datos_mp(
+                "refunded", segundos=60, transaction_amount_refunded=5000.0
+            ))
+            return dict(REEMBOLSO_OK)
+
+        self.reembolsar.side_effect = reembolsar
+        respuesta = self._devolver()
+        self.assertIn(pagos_views.MENSAJE_DEVOLUCION_YA_REGISTRADA, _mensajes(respuesta))
+        self._refrescar()
+        self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
+        self.assertEqual(
+            self._eventos(estado_anterior=Pago.ESTADO_APROBADO, estado_nuevo=Pago.ESTADO_DEVUELTO)
+            .count(),
+            1,
+        )
+        # No se pierde quién la pidió: evento sin cambio de estado con el actor.
+        auditoria = self._eventos_manuales().get()
+        self.assertEqual(auditoria.actor_id, self.psicologo.pk)
+        self.assertEqual(auditoria.estado_anterior, auditoria.estado_nuevo)
+        self.assertTrue(
+            auditoria.detalle.startswith(pagos_services.PREFIJO_DEVOLUCION_PEDIDA + "$ 5.000"),
+            auditoria.detalle,
+        )
+        self.assertIn("reembolso 555", auditoria.detalle)
+
+    def test_otra_devolucion_registrada_mientras_tanto_se_suma_la_propia(self):
+        # Mientras MP procesa la del panel (2000), llega la notificación de
+        # OTRA devolución de 1000 hecha desde el sitio de MP.
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+            conciliacion.procesar_pago_mp(self._datos_mp(
+                "approved", segundos=60, transaction_amount_refunded=1000.0,
+            ))
+            return dict(REEMBOLSO_OK)
+
+        self.reembolsar.side_effect = reembolsar
+        respuesta = self._devolver(monto="2000")
+        mensajes = _mensajes(respuesta)
+        self.assertTrue(any("se devolvieron $ 2.000" in m for m in mensajes), mensajes)
+        self.assertNotIn(pagos_views.MENSAJE_DEVOLUCION_YA_REGISTRADA, mensajes)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO_PARCIAL)
+        self.assertEqual(self.pago.monto_devuelto, Decimal("3000.00"))
+        evento = self._eventos_manuales().get()
+        self.assertEqual(evento.actor_id, self.psicologo.pk)
+        self.assertIn("$ 2.000", evento.detalle)
+
+    def test_cambio_que_no_cierra_no_suma_y_avisa_que_falta_la_confirmacion(self):
+        # Pide 3000 y mientras tanto queda registrado 2500 devuelto: sumar
+        # daría 5500 (> 5000), así que no se adivina el total.
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+            conciliacion.procesar_pago_mp(self._datos_mp(
+                "approved", segundos=60, transaction_amount_refunded=2500.0,
+            ))
+            return dict(REEMBOLSO_OK)
+
+        self.reembolsar.side_effect = reembolsar
+        with self.assertLogs("pagos", "ERROR"):
+            respuesta = self._devolver(monto="3000")
+        self.assertIn(pagos_views.MENSAJE_DEVOLUCION_SIN_CONFIRMAR, _mensajes(respuesta))
+        self._refrescar()
+        self.assertEqual(self.pago.monto_devuelto, Decimal("2500.00"))
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO_PARCIAL)
+        auditoria = self._eventos_manuales().get()
+        self.assertEqual(auditoria.actor_id, self.psicologo.pk)
+        self.assertEqual(auditoria.estado_anterior, auditoria.estado_nuevo)
+        self.assertIn("$ 3.000", auditoria.detalle)
+
+    def test_transicion_invalida_en_el_paso_3_es_devolucion_no_permitida(self):
+        # El pago quedó "devuelto" (terminal) sin cambiar el monto: una
+        # devolución parcial ya no puede pasar a "devuelto_parcial".
+        def reembolsar(payment_id, monto=None, *, clave_idempotencia):
+            Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_DEVUELTO)
+            return dict(REEMBOLSO_OK)
+
+        self.reembolsar.side_effect = reembolsar
+        with self.assertLogs("pagos", "ERROR"):
+            with self.assertRaisesMessage(
+                pagos_services.DevolucionNoPermitida, pagos_services.MENSAJE_PAGO_CAMBIO
+            ):
+                pagos_services.devolver_pago(self.pago, self.psicologo, monto=Decimal("1000"))
+        self._refrescar()
+        self.assertEqual(self.pago.monto_devuelto, Decimal("0"))
+        self.assertFalse(self._eventos_manuales().exists())
+        # Por la vista: mensaje, sin 500.
+        Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_APROBADO)
+        with self.assertLogs("pagos", "ERROR"):
+            respuesta = self._devolver(monto="1000")
+        self.assertIn(pagos_services.MENSAJE_PAGO_CAMBIO, _mensajes(respuesta))
+
+    def test_montos_de_los_mensajes_con_formato_de_pesos(self):
+        with self.assertRaisesMessage(pagos_services.DevolucionNoPermitida, "($ 5.000)"):
+            pagos_services.validar_monto_devolucion(self.pago, Decimal("6000"))
+        respuesta = self._devolver(monto="5000.01")
+        self.assertContains(respuesta, "($ 5.000)", status_code=400)
+        self.assertNotContains(respuesta, "5000.00)", status_code=400)
+        detalle = self.client.get(self._url_detalle())
+        self.assertContains(detalle, "de hasta $ 5.000.")
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+                   SITE_URL="https://psiquito.example.com")
+class MarcarDevueltoFueraDeMPTests(_PanelPagosMixin, TestCase):
+    def setUp(self):
+        self._preparar_panel()
+        self.a_devolver = self._turno_y_pago(
+            Pago.ESTADO_A_DEVOLVER, time(18, 0), mp_payment_id="401"
+        )
+
+    def _marcar(self, pago, detalle="Transferencia del 10/12", confirmar=True, esperado="0"):
+        datos = {"detalle": detalle, "monto_devuelto_esperado": esperado}
+        if confirmar:
+            datos["confirmar"] = "on"
+        return self.client.post(self._url_marcar(pago), datos)
+
+    def test_marca_devuelto_sin_llamar_a_mp(self):
+        with mock.patch("pagos.mp.reembolsar") as reembolsar:
+            respuesta = self._marcar(self.a_devolver)
+        reembolsar.assert_not_called()
+        self.assertRedirects(
+            respuesta, self._url_detalle(self.a_devolver), fetch_redirect_response=False
+        )
+        self.a_devolver.refresh_from_db()
+        self.assertEqual(self.a_devolver.estado, Pago.ESTADO_DEVUELTO)
+        self.assertEqual(self.a_devolver.monto_devuelto, Decimal("5000.00"))
+        evento = self.a_devolver.eventos.get(origen=EventoPago.ORIGEN_DEVOLUCION_MANUAL)
+        self.assertEqual(evento.actor_id, self.psicologo.pk)
+        self.assertEqual(
+            evento.detalle, pagos_services.PREFIJO_DEVUELTO_FUERA_MP + "Transferencia del 10/12"
+        )
+
+    def test_detalle_y_confirmacion_obligatorios(self):
+        for datos in ({"detalle": "   "}, {"confirmar": False}):
+            with self.subTest(datos=datos):
+                respuesta = self._marcar(self.a_devolver, **datos)
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertContains(respuesta, 'class="field-error"', status_code=400)
+        self.a_devolver.refresh_from_db()
+        self.assertEqual(self.a_devolver.estado, Pago.ESTADO_A_DEVOLVER)
+
+    def test_solo_para_pagos_a_devolver(self):
+        respuesta = self._marcar(self.pago)
+        self.assertIn(pagos_services.MENSAJE_SOLO_A_DEVOLVER, _mensajes(respuesta))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertNotContains(self.client.get(self._url_detalle()), "Marcar como devuelto")
+        self.assertContains(
+            self.client.get(self._url_detalle(self.a_devolver)), "Marcar como devuelto"
+        )
+
+    def test_monto_devuelto_esperado_desactualizado_no_marca(self):
+        respuesta = self._marcar(self.a_devolver, esperado="100.00")
+        self.assertIn(pagos_services.MENSAJE_PAGO_CAMBIO, _mensajes(respuesta))
+        self.a_devolver.refresh_from_db()
+        self.assertEqual(self.a_devolver.estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertEqual(self.a_devolver.monto_devuelto, Decimal("0"))
+        self.assertFalse(
+            self.a_devolver.eventos.filter(origen=EventoPago.ORIGEN_DEVOLUCION_MANUAL).exists()
+        )
+
+    def test_doble_envio_no_registra_dos_veces(self):
+        self._marcar(self.a_devolver)
+        respuesta = self._marcar(self.a_devolver)
+        self.assertTrue(_mensajes(respuesta))
+        self.assertEqual(
+            self.a_devolver.eventos.filter(origen=EventoPago.ORIGEN_DEVOLUCION_MANUAL).count(), 1
+        )
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+                   SITE_URL="https://psiquito.example.com")
+class MediacionCierreTests(_PanelPagosMixin, TestCase):
+    def setUp(self):
+        self._preparar_panel()
+
+    def test_aprobado_despues_de_la_disputa_la_cierra_y_otra_disputa_se_registra(self):
+        with self.assertLogs("pagos", "WARNING"):
+            conciliacion.procesar_pago_mp(self._datos_mp("in_mediation", segundos=60))
+        self.assertTrue(conciliacion.mediacion_abierta(self.pago))
+        self.assertIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
+        conciliacion.procesar_pago_mp(self._datos_mp("approved", segundos=120))
+        self.assertFalse(conciliacion.mediacion_abierta(self.pago))
+        cierres = self._eventos(detalle=conciliacion.DETALLE_MEDIACION_CERRADA)
+        self.assertEqual(cierres.count(), 1)
+        self.assertNotIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
+        # Repetida: no suma otro cierre.
+        conciliacion.procesar_pago_mp(self._datos_mp("approved", segundos=130))
+        self.assertEqual(cierres.count(), 1)
+        # Una disputa nueva se vuelve a registrar.
+        with self.assertLogs("pagos", "WARNING"):
+            conciliacion.procesar_pago_mp(self._datos_mp("in_mediation", segundos=180))
+        self.assertEqual(self._eventos(detalle=conciliacion.DETALLE_MEDIACION).count(), 2)
+        self.assertTrue(conciliacion.mediacion_abierta(self.pago))
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+                   SITE_URL="https://psiquito.example.com")
+class MarcarRevisadoTests(_PanelPagosMixin, TestCase):
+    def setUp(self):
+        self._preparar_panel()
+
+    def _abrir_disputa(self, segundos=60):
+        with self.assertLogs("pagos", "WARNING"):
+            conciliacion.procesar_pago_mp(self._datos_mp("in_mediation", segundos=segundos))
+
+    def _revisar(self, pago=None, detalle="", confirmar=True):
+        datos = {"detalle": detalle}
+        if confirmar:
+            datos["confirmar"] = "on"
+        return self.client.post(self._url_revisado(pago), datos)
+
+    def _revisiones(self, pago=None):
+        return EventoPago.objects.filter(
+            pago=pago or self.pago,
+            detalle__startswith=pagos_services.DETALLE_REVISADO_POR_PROFESIONAL,
+        )
+
+    def test_disputa_abierta_se_marca_revisada_y_una_nueva_la_reabre(self):
+        self._abrir_disputa()
+        self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 1)
+        detalle = self.client.get(self._url_detalle())
+        self.assertContains(detalle, f'action="{self._url_revisado()}"')
+        self.assertContains(detalle, "Marcar como revisado")
+
+        respuesta = self._revisar(detalle="  Lo vi en MP  ")
+        self.assertRedirects(respuesta, self._url_detalle(), fetch_redirect_response=False)
+        evento = self._revisiones().get()
+        self.assertEqual(evento.actor_id, self.psicologo.pk)
+        self.assertEqual(evento.origen, EventoPago.ORIGEN_DEVOLUCION_MANUAL)
+        self.assertEqual(
+            (evento.estado_anterior, evento.estado_nuevo),
+            (Pago.ESTADO_APROBADO, Pago.ESTADO_APROBADO),
+        )
+        self.assertEqual(
+            evento.detalle, pagos_services.DETALLE_REVISADO_POR_PROFESIONAL + " Lo vi en MP"
+        )
+        self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 0)
+        self.assertNotContains(self.client.get(self._url_detalle()), "Marcar como revisado")
+        # La disputa sigue abierta en MP: una notificación repetida no la reabre.
+        conciliacion.procesar_pago_mp(self._datos_mp("in_mediation", segundos=90))
+        self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 0)
+        # MP la cierra y abre otra: vuelve a "A devolver".
+        conciliacion.procesar_pago_mp(self._datos_mp("approved", segundos=120))
+        self._abrir_disputa(segundos=180)
+        self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 1)
+
+    def test_contracargo_parcial_se_marca_revisado_y_otro_lo_reabre(self):
+        cambiar_estado_pago(
+            self.pago, Pago.ESTADO_DEVUELTO_PARCIAL, EventoPago.ORIGEN_WEBHOOK,
+            detalle=conciliacion.DETALLE_CONTRACARGO_PARCIAL, monto_devuelto=Decimal("100"),
+        )
+        self.pago.refresh_from_db()
+        self.assertEqual(
+            panel_pagos.motivo_revision(panel_pagos.pago_anotado(self.pago.pk)),
+            panel_pagos.MOTIVO_CONTRACARGO_PARCIAL,
+        )
+        self._revisar()
+        self.assertEqual(self._revisiones().count(), 1)
+        self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 0)
+        cambiar_estado_pago(
+            self.pago, Pago.ESTADO_DEVUELTO_PARCIAL, EventoPago.ORIGEN_WEBHOOK,
+            detalle=conciliacion.DETALLE_CONTRACARGO_PARCIAL, monto_devuelto=Decimal("200"),
+        )
+        self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 1)
+
+    def test_cerrar_la_disputa_no_resuelve_el_contracargo(self):
+        cambiar_estado_pago(
+            self.pago, Pago.ESTADO_DEVUELTO_PARCIAL, EventoPago.ORIGEN_WEBHOOK,
+            detalle=conciliacion.DETALLE_CONTRACARGO_PARCIAL, monto_devuelto=Decimal("100"),
+        )
+        cambiar_estado_pago(
+            self.pago, Pago.ESTADO_DEVUELTO_PARCIAL, EventoPago.ORIGEN_WEBHOOK,
+            detalle=conciliacion.DETALLE_MEDIACION_CERRADA, detalle_estado="x",
+        )
+        self.assertEqual(panel_pagos.cantidad_a_devolver(self.psicologo), 1)
+
+    def test_sin_marca_abierta_no_se_puede_y_no_se_muestra(self):
+        self.assertNotContains(self.client.get(self._url_detalle()), "Marcar como revisado")
+        respuesta = self._revisar()
+        self.assertIn(pagos_services.MENSAJE_NADA_PARA_REVISAR, _mensajes(respuesta))
+        self.assertFalse(self._revisiones().exists())
+        # Tampoco para un pago "a_devolver": se resuelve devolviéndolo.
+        a_devolver = self._turno_y_pago(Pago.ESTADO_A_DEVOLVER, time(18, 0), mp_payment_id="501")
+        self.assertNotContains(self.client.get(self._url_detalle(a_devolver)), "Marcar como revisado")
+        respuesta = self._revisar(pago=a_devolver)
+        self.assertIn(pagos_services.MENSAJE_NADA_PARA_REVISAR, _mensajes(respuesta))
+        self.assertFalse(self._revisiones(a_devolver).exists())
+
+    def test_requiere_confirmacion_y_detalle_corto(self):
+        self._abrir_disputa()
+        for datos in ({"confirmar": False}, {"detalle": "x" * 101}):
+            with self.subTest(datos=datos):
+                respuesta = self._revisar(**datos)
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertContains(respuesta, 'class="field-error"', status_code=400)
+        self.assertFalse(self._revisiones().exists())
+
+    def test_doble_envio_registra_una_sola_revision(self):
+        self._abrir_disputa()
+        self._revisar()
+        respuesta = self._revisar()
+        self.assertIn(pagos_services.MENSAJE_NADA_PARA_REVISAR, _mensajes(respuesta))
+        self.assertEqual(self._revisiones().count(), 1)
+
+    def test_get_y_paciente_no_pueden(self):
+        self._abrir_disputa()
+        self.assertEqual(self.client.get(self._url_revisado()).status_code, 405)
+        self.client.force_login(self.paciente)
+        self.assertEqual(self._revisar().status_code, 403)
+        self.assertFalse(self._revisiones().exists())
+
+    def test_exige_csrf(self):
+        self._abrir_disputa()
+        cliente = self.client_class(enforce_csrf_checks=True)
+        cliente.force_login(self.psicologo)
+        respuesta = cliente.post(self._url_revisado(), {"confirmar": "on"})
+        self.assertEqual(respuesta.status_code, 403)
+        self.assertFalse(self._revisiones().exists())
+
+
+@override_settings(MP_HABILITADO=True, MP_ACCESS_TOKEN=TOKEN_QUE_SE_NOTA,
+                   SITE_URL="https://psiquito.example.com")
+class ContracargoSobreDevueltoTests(_PanelPagosMixin, TestCase):
+    def setUp(self):
+        self._preparar_panel()
+        parche = mock.patch("pagos.mp.reembolsar", return_value=dict(REEMBOLSO_OK))
+        parche.start()
+        self.addCleanup(parche.stop)
+
+    def _contracargo(self, segundos, **extra):
+        return conciliacion.procesar_pago_mp(self._datos_mp("charged_back", segundos=segundos, **extra))
+
+    def _marcas(self):
+        return self._eventos(detalle__startswith=conciliacion.DETALLE_CONTRACARGO_SOBRE_DEVUELTO)
+
+    def test_contracargo_sobre_pago_devuelto_se_marca_una_vez_y_se_revisa(self):
+        pagos_services.devolver_pago(self.pago, self.psicologo)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+        with self.assertLogs("pagos", "ERROR") as logs:
+            resultado = self._contracargo(60)
+        self.assertEqual(resultado, conciliacion.RESULTADO_ACTUALIZADO)
+        self.assertIn("contracargo", "\n".join(logs.output))
+        evento = self._marcas().get()
+        self.assertEqual(
+            (evento.estado_anterior, evento.estado_nuevo),
+            (Pago.ESTADO_DEVUELTO, Pago.ESTADO_DEVUELTO),
+        )
+        self._refrescar()
+        self.assertEqual(self.pago.monto_devuelto, Decimal("5000.00"))
+        # Aparece para revisar.
+        self.assertIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
+        detalle = self.client.get(self._url_detalle())
+        self.assertContains(detalle, panel_pagos.MOTIVO_CONTRACARGO_SOBRE_DEVUELTO)
+        # Idempotente: la misma notificación no suma otra marca.
+        self.assertEqual(self._contracargo(90), conciliacion.RESULTADO_SIN_CAMBIOS)
+        self.assertEqual(self._marcas().count(), 1)
+        # Marcado como revisado, deja de aparecer.
+        self.client.post(self._url_revisado(), {"confirmar": "on"})
+        self.assertNotIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
+        self.assertEqual(self._contracargo(120), conciliacion.RESULTADO_SIN_CAMBIOS)
+        self.assertNotIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
+
+    def test_contracargo_sobre_devolucion_parcial_ya_registrada(self):
+        pagos_services.devolver_pago(self.pago, self.psicologo, monto=Decimal("2000"))
+        with self.assertLogs("pagos", "ERROR"):
+            self._contracargo(60, transaction_amount_refunded=2000.0)
+        self.assertEqual(self._marcas().count(), 1)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO_PARCIAL)
+        self.assertIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
+
+    def test_contracargo_repetido_no_es_contracargo_sobre_devuelto(self):
+        # El contracargo es lo que lo dejó devuelto: repetirlo no es una alerta nueva.
+        self._contracargo(60)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_DEVUELTO)
+        self.assertEqual(self._contracargo(90), conciliacion.RESULTADO_SIN_CAMBIOS)
+        self.assertFalse(self._marcas().exists())
+        self.assertNotIn(self.pago, panel_pagos.pagos_a_devolver(self.psicologo))
+
+
+class ConfiguracionCobroVistaTests(_ActoresMixin, TestCase):
+    def setUp(self):
+        self._crear_actores()
+        self.client.force_login(self.psicologo)
+        self.url = reverse("pagos:configuracion_cobro")
+
+    def test_get_muestra_el_formulario_sin_configuracion_previa(self):
+        respuesta = self.client.get(self.url)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, "Qué se cobra al reservar online")
+        self.assertFalse(ConfiguracionCobro.objects.exists())
+
+    def test_guarda_una_sena_fija_y_la_edita(self):
+        respuesta = self.client.post(self.url, {
+            "modo": "sena_fija", "monto_fijo": "3000", "porcentaje": "",
+            "minutos_retencion": "30", "politica_cancelacion": "Avisá 24 hs antes.",
+        })
+        self.assertRedirects(respuesta, self.url, fetch_redirect_response=False)
+        config = ConfiguracionCobro.objects.get(psicologo=self.psicologo)
+        self.assertEqual(config.modo, "sena_fija")
+        self.assertEqual(config.monto_fijo, Decimal("3000"))
+        self.assertEqual(config.minutos_retencion, 30)
+        # Editar la existente no crea otra.
+        self.client.post(self.url, {
+            "modo": "total", "monto_fijo": "", "porcentaje": "",
+            "minutos_retencion": "20", "politica_cancelacion": "",
+        })
+        self.assertEqual(ConfiguracionCobro.objects.get().modo, "total")
+
+    def test_solo_edita_la_configuracion_propia(self):
+        otro = Psicologo.objects.create_user(
+            username="otro_cobro", email="otro_cobro@example.com", first_name="Otro",
+            last_name="Cobro", password="ClaveSegura123!", dni="61000019",
+            genero="otro", telefono="1100000001", matricula="MN-6019",
+        )
+        ajena = ConfiguracionCobro.objects.create(
+            psicologo=otro, modo="total", minutos_retencion=45,
+        )
+        respuesta = self.client.post(self.url, {
+            "modo": "sena_fija", "monto_fijo": "3000", "porcentaje": "",
+            "minutos_retencion": "30", "politica_cancelacion": "",
+            # Campos que no son del formulario se ignoran.
+            "psicologo": str(otro.pk), "id": str(ajena.pk),
+        })
+        self.assertRedirects(respuesta, self.url, fetch_redirect_response=False)
+        ajena.refresh_from_db()
+        self.assertEqual((ajena.modo, ajena.minutos_retencion), ("total", 45))
+        propia = ConfiguracionCobro.objects.get(psicologo=self.psicologo)
+        self.assertEqual(propia.modo, "sena_fija")
+        self.assertNotEqual(propia.pk, ajena.pk)
+        # El GET muestra la propia, no la del otro.
+        self.assertEqual(self.client.get(self.url).context["form"].instance, propia)
+
+    def test_valida_con_las_reglas_del_modelo(self):
+        casos = (
+            ({"modo": "sena_fija", "monto_fijo": ""}, "monto_fijo"),
+            ({"modo": "sena_porcentaje", "porcentaje": ""}, "porcentaje"),
+            ({"modo": "sena_porcentaje", "porcentaje": "150"}, "porcentaje"),
+            ({"modo": "total", "minutos_retencion": "5"}, "minutos_retencion"),
+        )
+        for datos, campo in casos:
+            with self.subTest(datos=datos):
+                completos = {
+                    "monto_fijo": "", "porcentaje": "", "minutos_retencion": "20",
+                    "politica_cancelacion": "", **datos,
+                }
+                respuesta = self.client.post(self.url, completos)
+                self.assertEqual(respuesta.status_code, 200)
+                self.assertIn(campo, respuesta.context["form"].errors)
+                self.assertContains(respuesta, f'id="id_{campo}-error"')
+        self.assertFalse(ConfiguracionCobro.objects.exists())

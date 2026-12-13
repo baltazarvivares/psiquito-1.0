@@ -1,0 +1,54 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Cobro online · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Cobro online</h1>
+      <p class="page-subtitle">Qué se paga por Mercado Pago cuando un paciente reserva desde tu agenda online.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  {% if not mp_habilitado %}
+    <div class="alert alert--info" role="status">
+      <span class="alert__icono" aria-hidden="true">ℹ</span>
+      <span>Los cobros con Mercado Pago están deshabilitados en este sitio: podés guardar tu configuración, pero mientras tanto las reservas online siguen sin pago.</span>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-cobro">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-cobro">Tu configuración</h2>
+    </div>
+    <form method="post" action="{% url 'pagos:configuracion_cobro' %}" novalidate>
+      {% csrf_token %}
+      {% if form.non_field_errors %}
+        <div class="form-errors" role="alert">{{ form.non_field_errors }}</div>
+      {% endif %}
+      <div class="form-grid">
+        {% for field in form %}
+          <div class="field">
+            <label for="{{ field.id_for_label }}">{{ field.label }}{% if not field.field.required %} <span class="secondary-cell">(opcional)</span>{% endif %}</label>
+            {{ field }}
+            {% if field.help_text %}
+              <div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>
+            {% endif %}
+            {% if field.errors %}
+              <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary">Guardar</button>
+      </div>
+    </form>
+  </section>
+{% endblock %}

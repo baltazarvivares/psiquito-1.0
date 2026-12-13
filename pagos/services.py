@@ -10,6 +10,7 @@ psicólogo o el turno tiene que bloquearlos ANTES de llamarla.
 
 import logging
 from datetime import timedelta
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 from django.conf import settings
@@ -21,13 +22,15 @@ from django.utils import timezone
 from turnos.models import Psicologo, Turno
 
 from . import mp
-from .models import EventoPago, Pago
+from .models import CENTAVOS, EventoPago, Pago
 
 logger = logging.getLogger("pagos")
 
 ESTADOS_PAGO = frozenset(estado for estado, _ in Pago.ESTADO_CHOICES)
 # Campos que ``cambiar_estado_pago`` no deja tocar por ``**campos``.
-CAMPOS_NO_EDITABLES = frozenset({"id", "turno", "psicologo", "estado", "creado_en"})
+CAMPOS_NO_EDITABLES = frozenset({
+    "id", "turno", "psicologo", "estado", "creado_en", "es_adicional",
+})
 
 # Transiciones permitidas (estado actual -> estados nuevos posibles). Quedarse
 # en el mismo estado (para actualizar campos) siempre se permite.
@@ -102,7 +105,8 @@ def crear_pago(turno, monto, moneda):
 
 # Pagos "adicionales": un cobro de Mercado Pago del turno que no es su pago
 # principal (un segundo pago de la misma reserva, o uno por otro monto o
-# moneda). Se reconocen por el detalle del evento con el que se crean.
+# moneda). Se reconocen por ``Pago.es_adicional``; el prefijo en el detalle
+# del evento con el que se crean queda solo como texto informativo.
 PREFIJO_PAGO_ADICIONAL = "Cobro adicional de Mercado Pago. "
 ESTADOS_INICIALES_PAGO_ADICIONAL = frozenset({Pago.ESTADO_PENDIENTE, Pago.ESTADO_A_DEVOLVER})
 
@@ -118,9 +122,10 @@ def crear_pago_adicional(turno, monto, moneda, mp_payment_id, estado, origen, de
     ``TRANSICIONES_PAGO`` (there is no previous status).
 
     Validated with ``full_clean`` (``ValidationError`` propagates, nothing
-    is saved). Saves the payment and its creation event (same status before
-    and after, ``detalle`` prefixed with ``PREFIJO_PAGO_ADICIONAL``: that is
-    what ``pago_del_turno`` uses to tell it apart from the main payment).
+    is saved). Saves the payment with ``es_adicional=True`` (what
+    ``pago_del_turno`` uses to tell it apart from the main payment) and its
+    creation event (same status before and after, ``detalle`` prefixed with
+    ``PREFIJO_PAGO_ADICIONAL``, informative only).
     The caller holds the psychologist's and the appointment's locks.
     """
     if estado not in ESTADOS_INICIALES_PAGO_ADICIONAL:
@@ -137,6 +142,7 @@ def crear_pago_adicional(turno, monto, moneda, mp_payment_id, estado, origen, de
         moneda=moneda,
         mp_payment_id=mp_payment_id,
         estado=estado,
+        es_adicional=True,
         **campos,
     )
     pago.full_clean()
@@ -295,19 +301,10 @@ PRIORIDAD_PAGO_PRINCIPAL = {
 PRIORIDAD_PAGO_RESTO = 3  # a_devolver, devuelto_parcial, devuelto.
 
 
-def ids_pagos_adicionales(turno_id):
-    """Ids of the extra payments of an appointment (``crear_pago_adicional``)."""
-    return set(
-        EventoPago.objects.filter(
-            pago__turno_id=turno_id, detalle__startswith=PREFIJO_PAGO_ADICIONAL
-        ).values_list("pago_id", flat=True)
-    )
-
-
-def elegir_pago_principal(pagos, ids_adicionales):
+def elegir_pago_principal(pagos):
     """The main payment among ``pagos`` (newest first), or ``None``.
 
-    Extra payments (``ids_adicionales``) are left out unless approved (an
+    Extra payments (``Pago.es_adicional``) are left out unless approved (an
     approved extra payment is the one that confirmed the appointment). Then
     by status: aprobado > en_proceso > pendiente / rechazado / cancelado /
     vencido > a_devolver / devuelto*; among equals, the newest. If every
@@ -315,7 +312,7 @@ def elegir_pago_principal(pagos, ids_adicionales):
     """
     candidatos = [
         pago for pago in pagos
-        if pago.pk not in ids_adicionales or pago.estado == Pago.ESTADO_APROBADO
+        if not pago.es_adicional or pago.estado == Pago.ESTADO_APROBADO
     ] or list(pagos)
     return min(
         candidatos,
@@ -331,7 +328,7 @@ def pago_del_turno(turno):
     payment is newer, but the page must keep showing the approved one.
     """
     pagos = list(turno.pagos.order_by("-creado_en", "-pk"))
-    return elegir_pago_principal(pagos, ids_pagos_adicionales(turno.pk))
+    return elegir_pago_principal(pagos)
 
 
 def es_sena(pago, turno=None):
@@ -579,3 +576,353 @@ def url_pagar(turno, con_token=False):
     if con_token and turno.retenido_hasta is not None:
         return reverse("pagos:pagar_con_token", args=[turno.uuid, generar_token_pago(turno)])
     return reverse("pagos:pagar", args=[turno.uuid])
+
+
+# --- Devolución manual desde el panel del profesional ---
+#
+# Devolver y cancelar el turno son acciones separadas: devolver un pago
+# aprobado NO cancela el turno (el profesional decide; ver ``ResultadoDevolucion``).
+
+ESTADOS_DEVOLVIBLES = frozenset({
+    Pago.ESTADO_APROBADO, Pago.ESTADO_A_DEVOLVER, Pago.ESTADO_DEVUELTO_PARCIAL,
+})
+# Turno que sigue vigente (el aviso después de devolver un pago aprobado).
+ESTADOS_TURNO_VIGENTE = (Turno.ESTADO_PENDIENTE, Turno.ESTADO_CONFIRMADO)
+
+# ``status`` de un reembolso de MP.
+MP_REEMBOLSO_APROBADO = "approved"
+MP_REEMBOLSO_EN_PROCESO = frozenset({"in_process", "pending", "authorized"})
+
+# Resultados de ``devolver_pago``.
+DEVOLUCION_REGISTRADA = "registrada"
+# Otro request (doble envío) o la notificación de MP ya la registró.
+DEVOLUCION_YA_REGISTRADA = "ya_registrada"
+# MP la aceptó pero todavía la procesa: se registra cuando llegue el webhook.
+DEVOLUCION_EN_PROCESO = "en_proceso"
+# MP la aceptó, pero lo guardado cambió mientras tanto de una forma que no
+# deja calcular el nuevo total: se registra cuando llegue el webhook.
+DEVOLUCION_SIN_CONFIRMAR = "sin_confirmar"
+
+MENSAJE_PAGO_CAMBIO = (
+    "El pago cambió mientras tanto (otra devolución u otra notificación de "
+    "Mercado Pago). Revisá cómo quedó antes de volver a intentar."
+)
+MENSAJE_NO_DEVOLVIBLE = "Este pago no se puede devolver en su estado actual."
+MENSAJE_NADA_POR_DEVOLVER = "Ya se devolvió todo el pago."
+MENSAJE_SIN_PAGO_MP = (
+    "Este pago no tiene un cobro de Mercado Pago asociado: no se puede devolver "
+    "por Mercado Pago."
+)
+MENSAJE_MP_DESHABILITADO_DEVOLUCION = (
+    "Los cobros con Mercado Pago están deshabilitados en este sitio, así que no "
+    "se puede devolver por Mercado Pago."
+)
+MENSAJE_SOLO_A_DEVOLVER = (
+    "Solo se puede marcar como devuelto por fuera de Mercado Pago un pago que "
+    "está \"A devolver\"."
+)
+MENSAJE_DETALLE_OBLIGATORIO = "Contá cómo lo devolviste (por ejemplo, transferencia)."
+PREFIJO_DEVUELTO_FUERA_MP = "Devuelto por fuera de Mercado Pago: "
+# Auditoría de una devolución que MP aceptó pero que ya había registrado su
+# notificación (el webhook ganó la carrera) o que no se pudo sumar.
+PREFIJO_DEVOLUCION_PEDIDA = "Devolución pedida desde el panel por "
+
+# "Marcar como revisado": cierra las marcas de revisión del panel (disputa
+# abierta, contracargo parcial, contracargo sobre un pago ya devuelto) hasta
+# que llegue una nueva. Evento sin cambio de estado.
+DETALLE_REVISADO_POR_PROFESIONAL = "Revisado por el profesional."
+MENSAJE_NADA_PARA_REVISAR = "Este pago no tiene nada pendiente de revisión."
+
+
+def _pesos(valor):
+    """``valor`` with the UI's pesos format (``"$ 1.500"``).
+
+    Imported lazily: ``turnos.templatetags.formato`` ends up importing
+    ``turnos.services``, which imports this module.
+    """
+    from turnos.templatetags.formato import formato_pesos_ui
+
+    return formato_pesos_ui(valor)
+
+
+class DevolucionNoPermitida(Exception):
+    """The refund cannot be made now; ``str(exc)`` is for the professional."""
+
+
+class RevisionNoPermitida(Exception):
+    """The payment cannot be marked as reviewed; ``str(exc)`` is for the professional."""
+
+
+class ResultadoDevolucion:
+    """What ``devolver_pago`` did.
+
+    ``turno_vigente``: the payment was approved and its appointment is still
+    pending/confirmed after the refund (it is NOT cancelled automatically).
+    """
+
+    def __init__(self, resultado, pago, monto, turno_vigente=False):
+        self.resultado = resultado
+        self.pago = pago
+        self.monto = monto
+        self.turno_vigente = turno_vigente
+
+
+def saldo_a_devolver(pago):
+    """What is left to refund of ``pago`` (amount minus what was refunded)."""
+    return max(pago.monto - pago.monto_devuelto, Decimal("0"))
+
+
+def motivo_no_devolvible(pago):
+    """Message if ``pago`` cannot be refunded through MP now, else ``None``.
+
+    Does not check ``MP_HABILITADO`` (the page shows that apart).
+    """
+    if pago.estado not in ESTADOS_DEVOLVIBLES:
+        return MENSAJE_NO_DEVOLVIBLE
+    if saldo_a_devolver(pago) <= 0:
+        return MENSAJE_NADA_POR_DEVOLVER
+    if not pago.mp_payment_id:
+        return MENSAJE_SIN_PAGO_MP
+    return None
+
+
+def validar_monto_devolucion(pago, monto):
+    """The amount to refund (``None`` = all that is left), or ``DevolucionNoPermitida``.
+
+    Must be more than zero and at most ``saldo_a_devolver``.
+    """
+    saldo = saldo_a_devolver(pago)
+    if monto is None:
+        return saldo
+    monto = Decimal(monto).quantize(CENTAVOS)
+    if monto <= 0:
+        raise DevolucionNoPermitida("El monto a devolver tiene que ser mayor que cero.")
+    if monto > saldo:
+        raise DevolucionNoPermitida(
+            f"El monto a devolver no puede superar lo que queda por devolver ({_pesos(saldo)})."
+        )
+    return monto
+
+
+def clave_devolucion(pago_id, devuelto_antes, monto):
+    """Deterministic idempotency key of one refund attempt.
+
+    A double submit (same amount over the same already-refunded amount)
+    sends the same key, so Mercado Pago returns the same refund instead of
+    making a second one. Max 64 characters (MP's limit).
+    """
+    return f"refund-{pago_id}-{devuelto_antes:.2f}-{monto:.2f}"[:64]
+
+
+def _validar_devolucion(pago, monto, monto_devuelto_esperado):
+    if monto_devuelto_esperado is not None and pago.monto_devuelto != monto_devuelto_esperado:
+        raise DevolucionNoPermitida(MENSAJE_PAGO_CAMBIO)
+    motivo = motivo_no_devolvible(pago)
+    if motivo:
+        raise DevolucionNoPermitida(motivo)
+    return validar_monto_devolucion(pago, monto)
+
+
+def devolver_pago(pago, actor, monto=None, monto_devuelto_esperado=None):
+    """Refund ``pago`` through Mercado Pago (all that is left, or ``monto``).
+
+    ``monto_devuelto_esperado`` is the ``monto_devuelto`` the professional
+    saw on the page: if it changed meanwhile (an earlier submit already
+    went through, or MP notified a refund), nothing is done
+    (``DevolucionNoPermitida``). Three steps, so MP is never called while
+    holding row locks:
+
+    1. Under the locks (psychologist -> appointment -> payment): validate.
+    2. Without locks: ``mp.reembolsar`` with ``clave_devolucion`` (a double
+       submit gets the same refund back from MP, not a second one).
+    3. Under the locks again: re-read the payment's ``monto_devuelto``:
+
+       - already ``>= devuelto_antes + monto``: someone else (the other
+         submit or the webhook) registered this refund; nothing is added
+         (``DEVOLUCION_YA_REGISTRADA``). If it was not the panel (no manual
+         event names this MP refund), an audit event without status change
+         records that ``actor`` asked for it.
+       - between ``devuelto_antes`` and that (another refund registered
+         meanwhile, e.g. made from MP's site) or unchanged: this one is added
+         on top and it moves to "devuelto" / "devuelto_parcial", with an
+         event (origin "devolucion_manual", ``actor``).
+       - anything else (it went down, or adding would exceed the amount):
+         nothing is added, an audit event is saved, it is logged as an error
+         and ``DEVOLUCION_SIN_CONFIRMAR`` is returned (MP's notification
+         fixes it).
+
+    Raises ``DevolucionNoPermitida`` (message for the user; also when the
+    payment's status no longer allows the transition in step 3) and lets
+    ``mp.ErrorMPTransitorio`` / ``mp.ErrorMPPermanente`` through; on any
+    error nothing is saved. A refund MP did not approve (rejected) raises
+    ``ErrorMPPermanente``; one still in process returns
+    ``DEVOLUCION_EN_PROCESO`` without saving (the webhook applies it).
+    """
+    if not settings.MP_HABILITADO:
+        raise DevolucionNoPermitida(MENSAJE_MP_DESHABILITADO_DEVOLUCION)
+
+    with transaction.atomic():
+        _turno, bloqueado = _bloquear_pago(pago)
+        monto = _validar_devolucion(bloqueado, monto, monto_devuelto_esperado)
+        devuelto_antes = bloqueado.monto_devuelto
+        payment_id = bloqueado.mp_payment_id
+        # Sin monto = devolución total (lo que MP espera si nunca se devolvió nada).
+        monto_mp = None if devuelto_antes == 0 and monto == bloqueado.monto else monto
+
+    reembolso = mp.reembolsar(
+        payment_id, monto_mp,
+        clave_idempotencia=clave_devolucion(pago.pk, devuelto_antes, monto),
+    )
+    status = reembolso.get("status")
+    if status in MP_REEMBOLSO_EN_PROCESO:
+        logger.info(
+            "Devolución del pago %s en proceso en MP (reembolso %s).", pago.pk, reembolso.get("id")
+        )
+        return ResultadoDevolucion(DEVOLUCION_EN_PROCESO, pago, monto)
+    if status != MP_REEMBOLSO_APROBADO:
+        logger.error(
+            "MP no aprobó la devolución del pago %s (status %s).", pago.pk, str(status)[:20]
+        )
+        raise mp.ErrorMPPermanente("Mercado Pago no aprobó la devolución.")
+
+    id_reembolso = str(reembolso.get("id") or "")[:20]
+    with transaction.atomic():
+        turno, bloqueado = _bloquear_pago(pago)
+        actual = bloqueado.monto_devuelto
+        if actual >= devuelto_antes + monto:
+            # Lo guardado ya incluye esta devolución: la registró el otro
+            # envío del mismo formulario o la notificación de MP.
+            logger.info(
+                "Devolución del pago %s ya registrada (reembolso %s): no se suma de nuevo.",
+                pago.pk, id_reembolso,
+            )
+            if not _devolucion_registrada_por_el_panel(bloqueado, id_reembolso):
+                # Ganó el webhook: queda constancia de quién la pidió.
+                _auditar_pedido_devolucion(
+                    bloqueado, actor, monto, id_reembolso, "Mercado Pago ya la había informado."
+                )
+            return ResultadoDevolucion(DEVOLUCION_YA_REGISTRADA, bloqueado, monto)
+        if actual < devuelto_antes or actual + monto > bloqueado.monto:
+            # Cambió de una forma que no cierra con lo que MP aceptó: no se
+            # adivina el total; lo corrige la notificación de MP.
+            logger.error(
+                "Devolución del pago %s aceptada por MP (reembolso %s), pero el monto "
+                "devuelto cambió de %s a %s: no se suma, se espera la notificación de MP.",
+                pago.pk, id_reembolso, devuelto_antes, actual,
+            )
+            _auditar_pedido_devolucion(
+                bloqueado, actor, monto, id_reembolso,
+                "Mercado Pago la aceptó; falta su confirmación.",
+            )
+            return ResultadoDevolucion(DEVOLUCION_SIN_CONFIRMAR, bloqueado, monto)
+        # ``actual`` puede ser mayor que ``devuelto_antes`` si mientras tanto
+        # se registró OTRA devolución (p. ej. hecha desde el panel de MP): la
+        # nuestra se suma encima.
+        estado_antes = bloqueado.estado
+        nuevo_monto = actual + monto
+        total = nuevo_monto >= bloqueado.monto
+        nuevo_estado = Pago.ESTADO_DEVUELTO if total else Pago.ESTADO_DEVUELTO_PARCIAL
+        detalle = (
+            f"Devolución {'total' if total else 'parcial'} de {_pesos(monto)} {bloqueado.moneda} "
+            f"por Mercado Pago (reembolso {id_reembolso})."
+        )
+        try:
+            cambiar_estado_pago(
+                bloqueado, nuevo_estado, EventoPago.ORIGEN_DEVOLUCION_MANUAL,
+                actor=actor, detalle=detalle, monto_devuelto=nuevo_monto,
+            )
+        except TransicionPagoInvalida as exc:
+            logger.error(
+                "Devolución del pago %s aceptada por MP (reembolso %s), pero el pago pasó "
+                "a %s: no se registra (revisar).",
+                pago.pk, id_reembolso, exc.estado_anterior,
+            )
+            raise DevolucionNoPermitida(MENSAJE_PAGO_CAMBIO) from exc
+        turno_vigente = (
+            estado_antes == Pago.ESTADO_APROBADO
+            and turno.estado in ESTADOS_TURNO_VIGENTE
+            and not turno.retencion_liberada
+        )
+    return ResultadoDevolucion(DEVOLUCION_REGISTRADA, bloqueado, monto, turno_vigente)
+
+
+def _devolucion_registrada_por_el_panel(pago, id_reembolso):
+    """Whether a panel refund event of ``pago`` already names this MP refund."""
+    if not id_reembolso:
+        return False
+    return pago.eventos.filter(
+        origen=EventoPago.ORIGEN_DEVOLUCION_MANUAL,
+        detalle__contains=f"(reembolso {id_reembolso})",
+    ).exists()
+
+
+def _auditar_pedido_devolucion(pago, actor, monto, id_reembolso, aclaracion):
+    """Audit event (same status, ``actor``) of a refund asked from the panel.
+
+    For when the refund is not added here (MP's notification registered it
+    first, or it cannot be added): who asked for it is not lost.
+    """
+    cambiar_estado_pago(
+        pago, pago.estado, EventoPago.ORIGEN_DEVOLUCION_MANUAL, actor=actor,
+        detalle=(
+            f"{PREFIJO_DEVOLUCION_PEDIDA}{_pesos(monto)} (reembolso {id_reembolso or '?'}). "
+            f"{aclaracion}"
+        ),
+        # Un campo sin cambios para que quede el evento aunque el estado no cambie.
+        detalle_estado=pago.detalle_estado,
+    )
+
+
+def marcar_devuelto_fuera_de_mp(pago, actor, detalle, monto_devuelto_esperado=None):
+    """Mark an "a_devolver" payment as fully refunded outside MP (e.g. a transfer).
+
+    Does not call Mercado Pago. ``detalle`` (how it was refunded) is
+    required and goes into the audit event; ``monto_devuelto`` becomes the
+    whole amount. Same staleness check as ``devolver_pago``.
+    """
+    detalle = (detalle or "").strip()
+    if not detalle:
+        raise DevolucionNoPermitida(MENSAJE_DETALLE_OBLIGATORIO)
+    with transaction.atomic():
+        _turno, bloqueado = _bloquear_pago(pago)
+        if (
+            monto_devuelto_esperado is not None
+            and bloqueado.monto_devuelto != monto_devuelto_esperado
+        ):
+            raise DevolucionNoPermitida(MENSAJE_PAGO_CAMBIO)
+        if bloqueado.estado != Pago.ESTADO_A_DEVOLVER:
+            raise DevolucionNoPermitida(MENSAJE_SOLO_A_DEVOLVER)
+        cambiar_estado_pago(
+            bloqueado, Pago.ESTADO_DEVUELTO, EventoPago.ORIGEN_DEVOLUCION_MANUAL,
+            actor=actor, detalle=PREFIJO_DEVUELTO_FUERA_MP + detalle,
+            monto_devuelto=bloqueado.monto,
+        )
+    return bloqueado
+
+
+def marcar_revisado(pago, actor, detalle=""):
+    """Close ``pago``'s review mark in the panel ("Marcar como revisado").
+
+    Only when the payment has an open review mark (``panel.motivo_revision``:
+    an open dispute, a partial chargeback or a chargeback over a refunded
+    payment), checked under the locks; else ``RevisionNoPermitida``. Saves
+    an event without status change (``DETALLE_REVISADO_POR_PROFESIONAL`` plus
+    the optional ``detalle``, origin "devolucion_manual", ``actor``). A new
+    dispute or chargeback after it opens the mark again. "a_devolver"
+    payments are not reviewed: they are refunded or marked as refunded.
+    """
+    from .panel import motivo_revision, pago_anotado  # panel -> conciliacion -> services
+
+    detalle = (detalle or "").strip()
+    with transaction.atomic():
+        _turno, bloqueado = _bloquear_pago(pago)
+        anotado = pago_anotado(bloqueado.pk)
+        if anotado is None or not motivo_revision(anotado):
+            raise RevisionNoPermitida(MENSAJE_NADA_PARA_REVISAR)
+        cambiar_estado_pago(
+            bloqueado, bloqueado.estado, EventoPago.ORIGEN_DEVOLUCION_MANUAL, actor=actor,
+            detalle=f"{DETALLE_REVISADO_POR_PROFESIONAL} {detalle}".strip(),
+            # Un campo sin cambios para que quede el evento aunque el estado no cambie.
+            detalle_estado=bloqueado.detalle_estado,
+        )
+    return bloqueado

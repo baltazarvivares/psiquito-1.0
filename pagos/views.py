@@ -1,23 +1,56 @@
-"""Vistas de los cobros: pantalla de pago, regreso desde Mercado Pago y webhook."""
+"""Vistas de los cobros: pantalla de pago, regreso desde Mercado Pago, webhook
+y el panel de pagos del profesional (lista, detalle, devolución, configuración)."""
 
 import json
 import logging
 
 from django.conf import settings
-from django.http import Http404, HttpResponse, HttpResponseRedirect
-from django.shortcuts import render
+from django.contrib import messages
+from django.contrib.auth.decorators import login_required
+from django.core.paginator import Paginator
+from django.http import (
+    Http404,
+    HttpResponse,
+    HttpResponseForbidden,
+    HttpResponseRedirect,
+    QueryDict,
+)
+from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from turnos.models import Turno
+from turnos.services import ESTADOS_RETENCION
+from turnos.templatetags.formato import formato_pesos_ui
 
-from . import conciliacion, firma, mp
-from .forms import AceptarPoliticaForm
-from .models import configuracion_de
+from . import conciliacion, firma, mp, panel
+from .forms import (
+    AceptarPoliticaForm,
+    ConfiguracionCobroForm,
+    DevolucionForm,
+    FiltroPagosForm,
+    MarcarDevueltoForm,
+    MarcarRevisadoForm,
+)
+from .models import ConfiguracionCobro, Pago, configuracion_de
 from .services import (
+    DEVOLUCION_EN_PROCESO,
+    DEVOLUCION_SIN_CONFIRMAR,
+    DEVOLUCION_YA_REGISTRADA,
+    ESTADOS_DEVOLVIBLES,
+    ESTADOS_TURNO_VIGENTE,
+    MENSAJE_MP_DESHABILITADO_DEVOLUCION,
+    DevolucionNoPermitida,
     PagoNoIniciable,
+    RevisionNoPermitida,
+    devolver_pago,
+    guardar_configuracion_cobro,
+    marcar_devuelto_fuera_de_mp,
+    marcar_revisado,
+    motivo_no_devolvible,
+    saldo_a_devolver,
     es_sena,
     iniciar_pago,
     init_point_confiable,
@@ -271,3 +304,285 @@ def webhook(request):
         return HttpResponse(status=500)
     logger.info("Notificación del pago %s de Mercado Pago: %s.", payment_id, resultado)
     return HttpResponse(status=200)
+
+
+# --- Panel de pagos del profesional ---
+#
+# Solo el profesional logueado y solo SUS pagos (como el resto del panel): un
+# pago de otro profesional es 404, una cuenta sin perfil de profesional 403.
+# El staff con ``pagos.ver_pagos`` mira todos desde el admin (solo lectura).
+
+MENSAJE_SOLO_PROFESIONALES = "Esta sección es solo para profesionales."
+MENSAJE_DEVOLUCION_MP_NO_RESPONDE = (
+    "No se pudo contactar a Mercado Pago: no se devolvió nada. Probá de nuevo en unos minutos."
+)
+MENSAJE_DEVOLUCION_MP_ERROR = (
+    "Mercado Pago rechazó la devolución y no se devolvió nada. Revisá el pago en tu "
+    "cuenta de Mercado Pago; si hace falta, devolvelo por otro medio."
+)
+MENSAJE_DEVOLUCION_EN_PROCESO = (
+    "Mercado Pago está procesando la devolución. Cuando la confirme, el pago se "
+    "actualiza solo."
+)
+MENSAJE_DEVOLUCION_YA_REGISTRADA = "Esta devolución ya estaba registrada: no se devolvió dos veces."
+MENSAJE_DEVOLUCION_SIN_CONFIRMAR = (
+    "Mercado Pago aceptó la devolución; el panel se actualiza cuando Mercado Pago "
+    "lo confirme."
+)
+MENSAJE_TURNO_SIGUE_VIGENTE = (
+    "El turno sigue vigente: devolver el pago no lo cancela. Si querés cancelarlo, "
+    "hacelo desde el detalle del pago."
+)
+
+
+def _psicologo_o_403(request):
+    if hasattr(request.user, "psicologo"):
+        return request.user.psicologo, None
+    return None, HttpResponseForbidden(MENSAJE_SOLO_PROFESIONALES)
+
+
+def _pago_propio_o_404(psicologo, id_pago):
+    pago = panel.pago_del_panel(psicologo, id_pago)
+    if pago is None:
+        raise Http404
+    return pago
+
+
+@login_required
+@require_GET
+def panel_pagos(request):
+    """List of the professional's payments, with filters and pagination."""
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+
+    filtros = FiltroPagosForm(request.GET or None)
+    filtros.is_valid()
+    # Un filtro inválido se ignora (y el campo muestra su error).
+    estado = filtros.cleaned_data.get("estado", "") if filtros.is_bound else ""
+    desde = filtros.cleaned_data.get("desde") if filtros.is_bound else None
+    hasta = filtros.cleaned_data.get("hasta") if filtros.is_bound else None
+    if filtros.is_bound and "hasta" in filtros.errors:
+        desde = hasta = None
+
+    pagos = panel.filtrar_pagos(psicologo, estado, desde, hasta)
+    pagina = Paginator(pagos, panel.PAGOS_POR_PAGINA).get_page(request.GET.get("pagina"))
+    for pago in pagina:
+        pago.motivo_revision = panel.motivo_revision(pago)
+
+    parametros = request.GET.copy()
+    parametros.pop("pagina", None)
+    # Los filtros rápidos por estado conservan el rango de fechas.
+    fechas = QueryDict(mutable=True)
+    if desde:
+        fechas["desde"] = desde.isoformat()
+    if hasta:
+        fechas["hasta"] = hasta.isoformat()
+    return render(
+        request,
+        "pagos/panel.html",
+        {
+            "psicologo": psicologo,
+            "filtros": filtros,
+            "estado_filtro": estado,
+            "filtro_a_devolver": panel.FILTRO_A_DEVOLVER,
+            "hay_filtros": bool(estado or desde or hasta),
+            "pagina": pagina,
+            "parametros": parametros.urlencode(),
+            "parametros_fechas": fechas.urlencode(),
+            "resumen": panel.resumen_por_estado(psicologo),
+            "cantidad_a_devolver": panel.cantidad_a_devolver_del_request(request, psicologo),
+            "cobra_online": configuracion_de(psicologo).modo != ConfiguracionCobro.MODO_SIN_PAGO,
+            "mp_habilitado": settings.MP_HABILITADO,
+            "seccion": "pagos",
+        },
+    )
+
+
+def _turno_vigente(turno):
+    return turno.estado in ESTADOS_TURNO_VIGENTE and not turno.retencion_liberada
+
+
+def _render_detalle(
+    request, psicologo, pago, devolucion_form=None, marcar_form=None, revisado_form=None,
+    status=200,
+):
+    turno = pago.turno
+    motivo = motivo_no_devolvible(pago)
+    puede_devolver = motivo is None
+    if puede_devolver and devolucion_form is None:
+        devolucion_form = DevolucionForm(pago=pago)
+    puede_marcar = pago.estado == Pago.ESTADO_A_DEVOLVER
+    if puede_marcar and marcar_form is None:
+        marcar_form = MarcarDevueltoForm(pago=pago)
+    motivo_revision = panel.motivo_revision(pago)
+    if motivo_revision and revisado_form is None:
+        revisado_form = MarcarRevisadoForm()
+    es_turno_real = turno.estado not in ESTADOS_RETENCION and not turno.retencion_liberada
+    return render(
+        request,
+        "pagos/detalle.html",
+        {
+            "psicologo": psicologo,
+            "pago": pago,
+            "turno": turno,
+            "eventos": pago.eventos.select_related("actor").order_by("creado_en", "pk"),
+            "saldo": saldo_a_devolver(pago),
+            "motivo_revision": motivo_revision,
+            "revisado_form": revisado_form,
+            "es_devolvible": pago.estado in ESTADOS_DEVOLVIBLES,
+            "puede_devolver": puede_devolver,
+            "motivo_no_devolvible": motivo,
+            "devolucion_form": devolucion_form,
+            "puede_marcar": puede_marcar,
+            "marcar_form": marcar_form,
+            "mp_habilitado": settings.MP_HABILITADO,
+            "es_turno_real": es_turno_real,
+            # Devolución y cancelación son acciones separadas: si se devolvió
+            # (todo o en parte) y el turno sigue en pie, se ofrece cancelarlo.
+            "ofrecer_cancelar_turno": (
+                es_turno_real
+                and _turno_vigente(turno)
+                and pago.estado in (Pago.ESTADO_DEVUELTO, Pago.ESTADO_DEVUELTO_PARCIAL)
+            ),
+            "seccion": "pagos",
+        },
+        status=status,
+    )
+
+
+@login_required
+@require_GET
+def detalle_pago(request, id_pago):
+    """A payment: data, appointment, audit trail and the refund actions."""
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    return _render_detalle(request, psicologo, _pago_propio_o_404(psicologo, id_pago))
+
+
+@login_required
+@require_POST
+def devolver(request, id_pago):
+    """Refund a payment through Mercado Pago (all that is left or a partial amount).
+
+    Validation errors re-render the page (400) with the errors next to the
+    fields. MP errors and business refusals come back as a message on the
+    detail page; nothing is saved in those cases.
+    """
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    pago = _pago_propio_o_404(psicologo, id_pago)
+    url_detalle = reverse("pagos:detalle", args=[pago.pk])
+
+    if not settings.MP_HABILITADO:
+        messages.error(request, MENSAJE_MP_DESHABILITADO_DEVOLUCION)
+        return redirect(url_detalle)
+    form = DevolucionForm(request.POST, pago=pago)
+    if not form.is_valid():
+        return _render_detalle(request, psicologo, pago, devolucion_form=form, status=400)
+
+    try:
+        resultado = devolver_pago(
+            pago,
+            request.user,
+            monto=form.cleaned_data["monto"],
+            monto_devuelto_esperado=form.cleaned_data["monto_devuelto_esperado"],
+        )
+    except DevolucionNoPermitida as exc:
+        messages.error(request, str(exc))
+    except mp.ErrorMPTransitorio:
+        messages.error(request, MENSAJE_DEVOLUCION_MP_NO_RESPONDE)
+    except mp.ErrorMPPermanente as exc:
+        logger.error(
+            "No se pudo devolver el pago %s por Mercado Pago (status %s).", pago.pk, exc.status
+        )
+        messages.error(request, MENSAJE_DEVOLUCION_MP_ERROR)
+    else:
+        if resultado.resultado == DEVOLUCION_EN_PROCESO:
+            messages.info(request, MENSAJE_DEVOLUCION_EN_PROCESO)
+        elif resultado.resultado == DEVOLUCION_YA_REGISTRADA:
+            messages.info(request, MENSAJE_DEVOLUCION_YA_REGISTRADA)
+        elif resultado.resultado == DEVOLUCION_SIN_CONFIRMAR:
+            messages.warning(request, MENSAJE_DEVOLUCION_SIN_CONFIRMAR)
+        else:
+            messages.success(
+                request,
+                f"Listo: se devolvieron {formato_pesos_ui(resultado.monto)} por Mercado Pago.",
+            )
+            if resultado.turno_vigente:
+                messages.info(request, MENSAJE_TURNO_SIGUE_VIGENTE)
+    return redirect(url_detalle)
+
+
+@login_required
+@require_POST
+def marcar_devuelto(request, id_pago):
+    """Mark an "a_devolver" payment as refunded outside MP (no MP call)."""
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    pago = _pago_propio_o_404(psicologo, id_pago)
+    form = MarcarDevueltoForm(request.POST, pago=pago)
+    if not form.is_valid():
+        return _render_detalle(request, psicologo, pago, marcar_form=form, status=400)
+    try:
+        marcar_devuelto_fuera_de_mp(
+            pago,
+            request.user,
+            form.cleaned_data["detalle"],
+            monto_devuelto_esperado=form.cleaned_data["monto_devuelto_esperado"],
+        )
+    except DevolucionNoPermitida as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, "Listo: el pago quedó registrado como devuelto.")
+    return redirect("pagos:detalle", pago.pk)
+
+
+@login_required
+@require_POST
+def marcar_revisado_vista(request, id_pago):
+    """Close a payment's review mark (open dispute or chargeback) after checking it."""
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    pago = _pago_propio_o_404(psicologo, id_pago)
+    form = MarcarRevisadoForm(request.POST)
+    if not form.is_valid():
+        return _render_detalle(request, psicologo, pago, revisado_form=form, status=400)
+    try:
+        marcar_revisado(pago, request.user, form.cleaned_data["detalle"])
+    except RevisionNoPermitida as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, "Listo: el pago quedó marcado como revisado.")
+    return redirect("pagos:detalle", pago.pk)
+
+
+@login_required
+def configuracion_cobro(request):
+    """The professional's online-booking charge settings (``ConfiguracionCobro``)."""
+    psicologo, denegado = _psicologo_o_403(request)
+    if denegado:
+        return denegado
+    configuracion = configuracion_de(psicologo)
+    if request.method == "POST":
+        form = ConfiguracionCobroForm(request.POST, instance=configuracion)
+        if form.is_valid():
+            guardar_configuracion_cobro(form.instance)
+            messages.success(request, "Se guardó la configuración del cobro online.")
+            return redirect("pagos:configuracion_cobro")
+    else:
+        form = ConfiguracionCobroForm(instance=configuracion)
+    return render(
+        request,
+        "pagos/configuracion_cobro.html",
+        {
+            "psicologo": psicologo,
+            "form": form,
+            "mp_habilitado": settings.MP_HABILITADO,
+            "seccion": "cobro",
+        },
+    )

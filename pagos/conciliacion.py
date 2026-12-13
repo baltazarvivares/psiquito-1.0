@@ -44,6 +44,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -61,7 +62,6 @@ from .services import (
     cambiar_estado_pago,
     crear_pago_adicional,
     elegir_pago_principal,
-    ids_pagos_adicionales,
     transicion_permitida,
 )
 
@@ -119,7 +119,9 @@ DETALLE_DEVUELTO = "Devuelto en Mercado Pago."
 DETALLE_DEVUELTO_PARCIAL = "Devuelto en parte en Mercado Pago."
 DETALLE_CONTRACARGO = "Contracargo en Mercado Pago (desconocido por quien pagó)."
 DETALLE_CONTRACARGO_PARCIAL = "Contracargo parcial en Mercado Pago (desconocido por quien pagó)."
+DETALLE_CONTRACARGO_SOBRE_DEVUELTO = "Contracargo sobre un pago ya devuelto: revisar."
 DETALLE_MEDIACION = "En disputa (mediación) en Mercado Pago."
+DETALLE_MEDIACION_CERRADA = "Disputa (mediación) cerrada en Mercado Pago: el pago sigue acreditado."
 DETALLE_SEGUNDO_PAGO = "Otro pago de Mercado Pago para el mismo turno."
 DETALLE_MONTO_DISTINTO = "Monto o moneda distintos al esperado: revisar y devolver."
 DETALLE_RECONCILIACION = " (reconciliación)"
@@ -334,7 +336,7 @@ def _aplicar(turno_id, payment_id, datos, origen, ahora):
                 payment_id,
             )
             return RESULTADO_IGNORADO, None
-        principal = elegir_pago_principal(pagos, ids_pagos_adicionales(turno.pk))
+        principal = elegir_pago_principal(pagos)
         if principal is None:
             logger.warning(
                 "El turno %s no tiene pagos: se ignora el pago %s de MP.", turno.pk, payment_id
@@ -373,6 +375,10 @@ def _aplicar(turno_id, payment_id, datos, origen, ahora):
 
     if status == MP_APROBADO:
         if pago.estado in ESTADOS_ACREDITADOS:
+            if mediacion_abierta(pago):
+                # Volvió a "approved" después de una disputa: se cerró a favor
+                # del vendedor (si hubiera devolución, llega como tal).
+                _cerrar_mediacion(pago, origen, sufijo)
             if reembolsado > 0 and pago.estado != Pago.ESTADO_DEVUELTO:
                 # Una devolución parcial deja el pago "approved" en MP.
                 return _devolver(pago, datos, reembolsado, campos, origen, sufijo), None
@@ -496,9 +502,38 @@ def _registrar_monto_distinto(turno, principal, payment_id, datos, origen):
     return RESULTADO_MONTO_NO_COINCIDE
 
 
+def eventos_de_mediacion():
+    """Events that open or close a dispute (for ``mediacion_abierta`` and the panel)."""
+    return EventoPago.objects.filter(
+        Q(detalle__startswith=DETALLE_MEDIACION)
+        | Q(detalle__startswith=DETALLE_MEDIACION_CERRADA)
+    )
+
+
+def mediacion_abierta(pago):
+    """Whether ``pago``'s last dispute event opened one (not closed since)."""
+    ultimo = (
+        eventos_de_mediacion()
+        .filter(pago_id=pago.pk)
+        .order_by("-creado_en", "-pk")
+        .values_list("detalle", flat=True)
+        .first()
+    )
+    return bool(ultimo) and ultimo.startswith(DETALLE_MEDIACION)
+
+
+def _cerrar_mediacion(pago, origen, sufijo):
+    """Audit event (same status) for a dispute that ended with the money kept."""
+    cambiar_estado_pago(
+        pago, pago.estado, origen, detalle=DETALLE_MEDIACION_CERRADA + sufijo,
+        detalle_estado=pago.detalle_estado,
+    )
+    pago.refresh_from_db()
+
+
 def _registrar_mediacion(pago, campos, origen, sufijo):
-    """A dispute (mediation) in MP: an audit event, same status, only once."""
-    if pago.eventos.filter(detalle__startswith=DETALLE_MEDIACION).exists():
+    """A dispute (mediation) in MP: an audit event, same status, once per dispute."""
+    if mediacion_abierta(pago):
         return _actualizar_sin_evento(pago, campos)
     cambiar_estado_pago(pago, pago.estado, origen, detalle=DETALLE_MEDIACION + sufijo, **campos)
     logger.warning(
@@ -569,6 +604,13 @@ def _devolver(pago, datos, reembolsado, campos, origen, sufijo, contracargo=Fals
 
     ``contracargo``: a chargeback (the payer disputed it with the card
     issuer), told apart from a refund in the event's detail.
+
+    ``reembolsado`` is MP's accumulated refunded amount. It never lowers the
+    local ``monto_devuelto``: a refund already registered by hand
+    (``services.devolver_pago``) or a late notification of an earlier
+    partial refund only updates MP's fields, without another event. The
+    exception is the first chargeback over a payment already refunded that
+    way: it gets a review event (``_registrar_contracargo_sobre_devuelto``).
     """
     total = _decimal(datos.get("transaction_amount")) or pago.monto
     parcial = Decimal("0") < reembolsado < total
@@ -578,9 +620,42 @@ def _devolver(pago, datos, reembolsado, campos, origen, sufijo, contracargo=Fals
     else:
         detalle = DETALLE_DEVUELTO_PARCIAL if parcial else DETALLE_DEVUELTO
     detalle += sufijo
+    if reembolsado <= pago.monto_devuelto and pago.estado in (
+        Pago.ESTADO_DEVUELTO, Pago.ESTADO_DEVUELTO_PARCIAL,
+    ):
+        if contracargo and not _tiene_contracargo(pago):
+            return _registrar_contracargo_sobre_devuelto(pago, campos, origen, sufijo)
+        return _actualizar_sin_evento(pago, campos)
     campos = {**campos, "monto_devuelto": reembolsado}
     if pago.estado == nuevo and pago.monto_devuelto != reembolsado:
         # Otra devolución parcial: mismo estado, pero cambió la plata.
         cambiar_estado_pago(pago, nuevo, origen, detalle=detalle, **campos)
         return RESULTADO_ACTUALIZADO
     return _cambiar(pago, nuevo, origen, detalle, campos)
+
+
+def _tiene_contracargo(pago):
+    """Whether ``pago`` already has a chargeback event (of any kind)."""
+    return EventoPago.objects.filter(pago_id=pago.pk).filter(
+        Q(detalle__startswith=DETALLE_CONTRACARGO)
+        | Q(detalle__startswith=DETALLE_CONTRACARGO_PARCIAL)
+        | Q(detalle__startswith=DETALLE_CONTRACARGO_SOBRE_DEVUELTO)
+    ).exists()
+
+
+def _registrar_contracargo_sobre_devuelto(pago, campos, origen, sufijo):
+    """A chargeback over money already refunded here: flag it, once per payment.
+
+    The payer may end up getting the money twice (the refund plus the
+    chargeback). Event without status change (the panel lists it for review
+    until the professional marks it as reviewed) and an error in the log.
+    The caller checked there was no chargeback event yet.
+    """
+    cambiar_estado_pago(
+        pago, pago.estado, origen, detalle=DETALLE_CONTRACARGO_SOBRE_DEVUELTO + sufijo, **campos
+    )
+    logger.error(
+        "Pago %s: contracargo en MP (pago %s) sobre un pago ya devuelto (%s): revisar.",
+        pago.pk, campos["mp_payment_id"], pago.estado,
+    )
+    return RESULTADO_ACTUALIZADO

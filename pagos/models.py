@@ -198,6 +198,10 @@ class Pago(models.Model):
     # ``date_last_updated`` de MP: una notificación con una fecha anterior es
     # vieja y no debe pisar un estado más nuevo.
     mp_fecha_ultima_actualizacion = models.DateTimeField(null=True, blank=True)
+    # Cobro de MP del turno que no es su pago principal (un segundo pago de la
+    # misma reserva, u otro monto o moneda): ``services.crear_pago_adicional``.
+    # Sin índice propio: siempre se consulta junto con el turno o el psicólogo.
+    es_adicional = models.BooleanField(default=False)
 
     class Meta:
         ordering = ("-creado_en",)

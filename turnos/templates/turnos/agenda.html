@@ -33,6 +33,14 @@
     </div>
   {% endif %}
 
+  {% load pagos_panel %}{% pagos_a_devolver as pagos_por_devolver %}
+  {% if pagos_por_devolver %}
+    <div class="alert alert--error" role="status">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span><strong>{% if pagos_por_devolver == 1 %}Tenés 1 pago para devolver o revisar.{% else %}Tenés {{ pagos_por_devolver }} pagos para devolver o revisar.{% endif %}</strong> <a href="{% url 'pagos:panel' %}?estado=a_devolver">Ver pagos a devolver</a></span>
+    </div>
+  {% endif %}
+
   {# Si el alta desde esta pantalla falló, el formulario va primero. #}
   {% if show_create_form %}
     {% include "turnos/_panel_alta_turno.html" %}
