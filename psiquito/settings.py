@@ -127,10 +127,30 @@ WSGI_APPLICATION = 'psiquito.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
+# PostgreSQL, obligatorio: los pagos dependen de select_for_update (en SQLite
+# no bloquea nada y, por ejemplo, dos renovaciones simultáneas del token de
+# Mercado Pago dejarían la cuenta inutilizable). Ver .env.example.
+DB_NAME = os.getenv("DB_NAME", "").strip()
+DB_USER = os.getenv("DB_USER", "").strip()
+if not (DB_NAME and DB_USER):
+    raise ImproperlyConfigured(
+        "Faltan DB_NAME y/o DB_USER: la base de datos es PostgreSQL "
+        "(ver .env.example)."
+    )
+
 DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": DB_NAME,
+        "USER": DB_USER,
+        "PASSWORD": os.getenv("DB_PASSWORD", ""),
+        "HOST": os.getenv("DB_HOST", "127.0.0.1").strip(),
+        "PORT": os.getenv("DB_PORT", "5432").strip(),
+        # Conexiones persistentes (segundos); 0 = una por request.
+        "CONN_MAX_AGE": validar_entero(
+            "DB_CONN_MAX_AGE", os.getenv("DB_CONN_MAX_AGE", "60"), minimo=0
+        ),
+        "CONN_HEALTH_CHECKS": True,
     }
 }
 

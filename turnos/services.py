@@ -1305,7 +1305,7 @@ def responder_reconfirmacion(turno, accion, fecha_hora):
     """
     with transaction.atomic():
         turno = (
-            Turno.objects.select_for_update()
+            Turno.objects.select_for_update(of=("self",))
             .select_related("paciente", "psicologo")
             .filter(pk=turno.pk)
             .first()
@@ -2035,7 +2035,7 @@ def confirmar_retencion(turno, fecha_hora):
     with transaction.atomic():
         Psicologo.objects.select_for_update().get(pk=turno.psicologo_id)
         turno = (
-            Turno.objects.select_for_update()
+            Turno.objects.select_for_update(of=("self",))
             .select_related("paciente", "psicologo")
             .filter(pk=turno.pk)
             .first()
@@ -2130,7 +2130,7 @@ def confirmar_turno_pagado(turno, pago=None, ahora=None):
     with transaction.atomic():
         psicologo = Psicologo.objects.select_for_update().filter(pk=turno.psicologo_id).first()
         turno = (
-            Turno.objects.select_for_update()
+            Turno.objects.select_for_update(of=("self",))
             .select_related("paciente")
             .filter(pk=turno.pk)
             .first()
