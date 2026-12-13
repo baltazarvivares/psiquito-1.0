@@ -5,6 +5,8 @@ recargar los settings. Los mensajes de error NUNCA incluyen el valor del
 token ni del secret: solo dicen qué variable revisar.
 """
 
+from urllib.parse import urlsplit
+
 from django.core.exceptions import ImproperlyConfigured
 
 MP_ENTORNO_PRUEBA = "prueba"
@@ -105,3 +107,27 @@ def validar_site_url_produccion(entorno, site_url):
         raise ImproperlyConfigured(
             'Con MP_ENTORNO="produccion", SITE_URL tiene que empezar con https://.'
         )
+
+
+def origenes_csrf_confiables(site_url, extra=()):
+    """CSRF_TRUSTED_ORIGINS: the https origin of SITE_URL plus ``extra``.
+
+    Behind an https tunnel (sandbox tests) or a proxy without
+    SECURE_PROXY_SSL_HEADER, Django sees the request as http and rejects every
+    POST whose Origin is the public https host. Trusting SITE_URL's origin
+    fixes it; an http SITE_URL needs nothing (same origin). ``extra`` comes
+    from the CSRF_TRUSTED_ORIGINS variable and must carry the scheme.
+    """
+    origenes = []
+    partes = urlsplit(site_url or "")
+    if partes.scheme == "https" and partes.netloc:
+        origenes.append(f"https://{partes.netloc}")
+    for origen in extra:
+        if "://" not in origen:
+            raise ImproperlyConfigured(
+                "Cada origen de CSRF_TRUSTED_ORIGINS tiene que incluir el esquema "
+                "(por ejemplo https://psiquito.com.ar)."
+            )
+        if origen not in origenes:
+            origenes.append(origen)
+    return origenes

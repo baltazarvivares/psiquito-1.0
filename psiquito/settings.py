@@ -20,6 +20,7 @@ from django.urls import reverse_lazy
 from pagos.config import (
     RETENCION_MINUTOS_MAX,
     RETENCION_MINUTOS_MIN,
+    origenes_csrf_confiables,
     validar_config_mp,
     validar_entero,
     validar_site_url_produccion,
@@ -207,6 +208,11 @@ if not SITE_URL:
             "Con DEBUG desactivado hay que definir SITE_URL en el archivo .env "
             "(la URL pública del sitio, por ejemplo https://psiquito.com.ar)."
         )
+
+# Orígenes confiables para los POST: el de SITE_URL si es https (túnel del
+# sandbox de Mercado Pago, o un proxy) y los extra de CSRF_TRUSTED_ORIGINS
+# (separados por coma, con esquema). Ver docs/PAGOS.md.
+CSRF_TRUSTED_ORIGINS = origenes_csrf_confiables(SITE_URL, env_list("CSRF_TRUSTED_ORIGINS"))
 
 # Límite de reservas públicas por IP: por defecto se usa REMOTE_ADDR (las
 # IPv6 cuentan por su red /64). RESERVA_IP_HEADER (clave de request.META, p.

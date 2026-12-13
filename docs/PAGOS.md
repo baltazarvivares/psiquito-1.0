@@ -219,6 +219,7 @@ secreto.
 | `SITE_URL` | `https://psiquito.com.ar` | Obligatoria con `DEBUG=false` (con `DEBUG=true` el default es `http://127.0.0.1:8000`) | Sin barra final. Tiene que empezar con `https://` si `DEBUG=false` o si `MP_ENTORNO=produccion`. Es la base de las `back_urls`, la `notification_url` y los links de los mails. |
 | `ALLOWED_HOSTS` | `127.0.0.1,localhost,.trycloudflare.com` | Sí en producción | Lista separada por comas. Tiene que incluir el host de `SITE_URL` (en sandbox, el del túnel). |
 | `DEBUG` | `true` | No (default `false`) | `true`/`false`. |
+| `CSRF_TRUSTED_ORIGINS` | `https://www.psiquito.com.ar` | No | Orígenes extra, separados por coma y **con esquema** (sin esquema no arranca). El origen de `SITE_URL` ya se agrega solo si es https. |
 
 `MP_HABILITADO` no es una variable: se calcula como "hay token **y** hay
 secreto". Con los cobros deshabilitados:
@@ -229,8 +230,9 @@ secreto". Con los cobros deshabilitados:
 - `reconciliar_pagos` termina con error;
 - la pantalla de Cobro online y el panel de pagos lo avisan.
 
-No hay `CSRF_TRUSTED_ORIGINS` configurable por entorno (ver
-[3.4](#34-túnel-https) y [7](#7-problemas-frecuentes)).
+`CSRF_TRUSTED_ORIGINS` incluye automáticamente el origen de `SITE_URL`
+cuando es https: así funcionan los formularios navegando por el túnel del
+sandbox o detrás de un proxy (ver [3.4](#34-túnel-https)).
 
 Logging: el logger `pagos` escribe a consola (nivel INFO; en los tests solo
 WARNING) y no propaga. Todos los handlers (los de `pagos`, el raíz y los de
@@ -366,17 +368,11 @@ ALLOWED_HOSTS=127.0.0.1,localhost,.trycloudflare.com
 - `ALLOWED_HOSTS` tiene que incluir el host del túnel (si no, Django responde
   400 "DisallowedHost", también al webhook) **y** `127.0.0.1`/`localhost`:
   con la lista no vacía, Django deja de aceptar esos hosts por defecto.
-- **Formularios por el túnel**: los settings no tienen `CSRF_TRUSTED_ORIGINS`
-  y, con `DEBUG=true`, Django no sabe que el túnel es https (la cabecera
-  `X-Forwarded-Proto` solo se usa con `DEBUG=false`). Resultado: cualquier
-  POST hecho desde la URL del túnel (verificar la reserva, "Pagar", login,
-  panel) da **403 CSRF "Origin checking failed"**. Para probar:
-  **navegá siempre por `http://127.0.0.1:8000`**. MP solo necesita el túnel
-  para el webhook y las back_urls (GET, funcionan). Los links de los mails
-  apuntan a `SITE_URL`: cambiá el comienzo del link por
-  `http://127.0.0.1:8000` y dejá el resto igual (el token no depende del
-  host). Al volver de MP a la página de retorno (en el host del túnel), seguí
-  desde la pestaña de `127.0.0.1` (la sesión es por host).
+- **Navegá por la URL del túnel** (la misma de `SITE_URL`): los links de los
+  mails y la vuelta desde MP llevan a ese host, y la sesión es por host. Los
+  formularios funcionan porque el origen https de `SITE_URL` se agrega solo a
+  `CSRF_TRUSTED_ORIGINS`. Si cambiás la URL del túnel, actualizá `SITE_URL`
+  y reiniciá el `runserver`.
 - ngrok gratuito puede mostrar una página de aviso a los navegadores antes de
   la tuya; no afecta las notificaciones de MP.
 - Con un túnel rápido de cloudflared la URL cambia en cada arranque:
@@ -750,9 +746,10 @@ aparecen en la consola o en pantalla.
 
 **403 CSRF ("Origin checking failed") navegando por el túnel**
 
-Los settings no tienen `CSRF_TRUSTED_ORIGINS` y con `DEBUG=true` no confían
-en `X-Forwarded-Proto`: los POST por la URL https del túnel fallan. Navegá
-por `http://127.0.0.1:8000` ([3.4](#34-túnel-https)).
+El host por el que navegás no coincide con `SITE_URL` (p. ej. la URL del
+túnel cambió y `SITE_URL` quedó vieja, o entrás por otro dominio). Actualizá
+`SITE_URL` y reiniciá, o agregá ese origen (con `https://`) a
+`CSRF_TRUSTED_ORIGINS` ([3.4](#34-túnel-https)).
 
 **Devoluciones**
 

@@ -12,6 +12,7 @@ from turnos.models import Paciente, Psicologo, Turno
 from .config import (
     validar_config_mp,
     validar_entero,
+    origenes_csrf_confiables,
     validar_site_url_produccion,
     validar_site_url_sin_debug,
     validar_statement_descriptor,
@@ -99,6 +100,24 @@ class ValidarConfigMPTests(SimpleTestCase):
         validar_site_url_produccion("prueba", "http://127.0.0.1:8000")
         with self.assertRaises(ImproperlyConfigured):
             validar_site_url_produccion("produccion", "http://example.com")
+
+    def test_origenes_csrf_toma_el_de_site_url_https(self):
+        self.assertEqual(
+            origenes_csrf_confiables("https://abc.trycloudflare.com/"),
+            ["https://abc.trycloudflare.com"],
+        )
+        self.assertEqual(origenes_csrf_confiables("http://127.0.0.1:8000"), [])
+        self.assertEqual(
+            origenes_csrf_confiables(
+                "https://psiquito.com.ar",
+                ["https://www.psiquito.com.ar", "https://psiquito.com.ar"],
+            ),
+            ["https://psiquito.com.ar", "https://www.psiquito.com.ar"],
+        )
+
+    def test_origenes_csrf_extra_sin_esquema_no_arranca(self):
+        with self.assertRaises(ImproperlyConfigured):
+            origenes_csrf_confiables("https://psiquito.com.ar", ["psiquito.com.ar"])
 
 
 class OcultarSecretosTests(SimpleTestCase):
