@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+{% load formato %}<!DOCTYPE html>
 <html lang="es">
 <body style="margin:0;padding:24px;background:#f5f5f7;font-family:Helvetica,Arial,sans-serif;color:#1d1d1f;">
   <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:12px;padding:24px;">
@@ -10,12 +10,21 @@
       <strong>Hora:</strong> {{ turno.hora|time:"H:i" }} hs<br>
       <strong>Modalidad:</strong> {{ turno.get_modalidad_display }}
     </p>
+    {% if pago_en_proceso %}
+    <p>Tu pago se está procesando en Mercado Pago. Cuando se acredite, el turno queda confirmado y te avisamos por mail: no tenés que hacer nada más.</p>
+    <p>
+    {% elif pagar_para_confirmar %}
+    <p>Tu turno todavía no está confirmado: {% if monto_a_pagar %}pagá <strong>{{ monto_a_pagar|pesos }}</strong> para confirmarlo{% else %}pagalo para confirmarlo{% endif %}.</p>
+    <p>
+      <a href="{{ url_confirmar }}" style="display:inline-block;padding:14px 22px;margin:0 8px 8px 0;background:#3483FA;color:#ffffff;border-radius:8px;text-decoration:none;font-size:20px;font-weight:bold;">Pagar para confirmar</a>
+    {% else %}
     <p>¿Vas a asistir?</p>
     <p>
       <a href="{{ url_confirmar }}" style="display:inline-block;padding:10px 18px;margin:0 8px 8px 0;background:#0071e3;color:#ffffff;border-radius:8px;text-decoration:none;">Confirmo asistencia</a>
+    {% endif %}
       <a href="{{ url_cancelar }}" style="display:inline-block;padding:10px 18px;margin:0 8px 8px 0;background:#ffffff;color:#d70015;border:1px solid #d70015;border-radius:8px;text-decoration:none;">No puedo ir</a>
     </p>
-    <p style="color:#6e6e73;font-size:13px;">"No puedo ir" cancela el turno y libera el horario.</p>
+    <p style="color:#6e6e73;font-size:13px;">{% if pagar_para_confirmar %}Vas a pagar en el sitio seguro de Mercado Pago; cuando se acredite, el turno queda confirmado. {% endif %}"No puedo ir" cancela el turno y libera el horario.</p>
     <p><a href="{{ url_mis_turnos }}" style="color:#0071e3;">Gestionar mi turno</a> (ingresando a "Mis turnos").</p>
     <p>Psiquito</p>
   </div>

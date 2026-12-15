@@ -1,0 +1,35 @@
+{# "Cobro" del alta/edición de un turno ("Cobrar para confirmar"). Sin JS se ve siempre; con JS (turnos.js) se oculta si el turno se repite (las series no cobran), recalcula el monto al cambiar el precio (data-cobro-modo/fijo/porcentaje) y pasa a "Sin cobrar" si el estado deja de ser "Sin confirmar". #}
+{% if form.cobro_bloqueado %}
+  <div class="field cobro-campos">
+    <span class="paciente-fijo__label">Cobro</span>
+    <p>
+      {% if form.cobro_bloqueado == 'aprobado' %}
+        <span class="badge badge-cobro badge-cobro--pagado"><span aria-hidden="true">$✓</span> Pagado</span>
+        El paciente ya pagó este turno por Mercado Pago: el cobro no se puede cambiar.
+      {% else %}
+        <span class="badge badge-cobro badge-cobro--pendiente"><span aria-hidden="true">◷</span> Pago en proceso</span>
+        Mercado Pago está procesando el pago de este turno: el cobro no se puede cambiar.
+      {% endif %}
+    </p>
+  </div>
+{% elif form.cobro %}
+  <fieldset class="field cobro-campos" data-cobro-campos{% if form.cobro_calculo %} data-cobro-modo="{{ form.cobro_calculo.modo }}" data-cobro-fijo="{{ form.cobro_calculo.fijo }}" data-cobro-porcentaje="{{ form.cobro_calculo.porcentaje }}"{% endif %}>
+    <legend>{{ form.cobro.label }}</legend>
+    <div class="opciones-cobro">
+      {% for opcion in form.cobro %}
+        <label class="opcion-cobro" for="{{ opcion.id_for_label }}">{{ opcion.tag }}<span>{{ opcion.choice_label }}</span></label>
+      {% endfor %}
+    </div>
+    {% if form.cobro_motivo %}
+      <p class="secondary-cell" id="{{ form.cobro.auto_id }}-motivo">No podés cobrar este turno: {{ form.cobro_motivo }}</p>
+    {% endif %}
+    <p class="secondary-cell" role="status" aria-live="polite" data-cobro-solo-sin-confirmar{% if not form.cobro_solo_sin_confirmar %} hidden{% endif %}>El cobro para confirmar solo aplica a turnos "Sin confirmar".</p>
+    <span class="visually-hidden" aria-live="polite" data-cobro-anuncio></span>
+    <p class="secondary-cell field-help" id="{{ form.cobro.auto_id }}-ayuda" data-para="{{ form.cobro.auto_id }}">
+      Con "Cobrar para confirmar" el turno queda "Sin confirmar" y le mandamos al paciente un mail con el link para pagarlo por Mercado Pago; cuando se acredita el pago, queda confirmado. Si no lo paga, sigue sin confirmar. No aplica a turnos que se repiten.
+    </p>
+    {% if form.cobro.errors %}
+      <div class="field-error" id="{{ form.cobro.auto_id }}-error" data-para="{{ form.cobro.auto_id }}">{{ form.cobro.errors|striptags }}</div>
+    {% endif %}
+  </fieldset>
+{% endif %}

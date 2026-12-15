@@ -1,0 +1,17 @@
+{% load formato %}{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
+
+Entró un pago de {{ pago_monto|pesos }} por Mercado Pago para el turno de {{ paciente }}, que ya estaba confirmado (por ejemplo, lo confirmaste a mano mientras el paciente tenía el link de pago).
+
+El pago quedó acreditado y el turno sigue confirmado. Si el paciente ya te había pagado por otro medio, podés devolverle este pago desde "Pagos" en tu panel.
+
+Paciente: {{ paciente }}
+Email: {{ paciente.email }}
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs
+Modalidad: {{ turno.get_modalidad_display }}
+
+Ver el turno en tu panel:
+{{ url_turno }}
+
+Psiquito
+{% endautoescape %}

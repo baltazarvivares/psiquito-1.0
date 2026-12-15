@@ -8863,7 +8863,7 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
         self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
         self.assertTrue(self.psicologo.pacientes.filter(pk=turno.paciente_id).exists())
         self.assertFalse(Pago.objects.exists())
-        self.assertNotContains(respuesta, "Pagar ahora")
+        self.assertNotContains(respuesta, 'class="btn-mp"')
         self.assertEqual(len(mail.outbox), 2)
         # Sin pago, los mails siguen anunciando la reconfirmación.
         (al_paciente,) = [m for m in mail.outbox if turno.paciente.email in m.to]
@@ -8923,7 +8923,7 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
 
     def test_verificar_ofrece_el_link_de_pago_con_token(self):
         respuesta, turno = self._reservar_con_pago()
-        self.assertContains(respuesta, "Pagar ahora")
+        self.assertContains(respuesta, "Pagar $ 5.000 con Mercado Pago")
         base = reverse("pagos:pagar", args=[turno.uuid])
         link = re.search(r'href="(%s[^"/]+/)"' % re.escape(base), respuesta.content.decode())
         self.assertIsNotNone(link)
@@ -9434,3 +9434,630 @@ class ReservaConPagoRevisionTests(_ReservaConPagoMixin, TestCase):
         )
         self.assertIn("Mercado Pago está procesando tu pago", respuesta)
         self.assertNotIn("Completá el pago antes de las", respuesta)
+
+
+# --- "Cobrar para confirmar": turnos que agenda el profesional ---
+
+from pagos.models import (  # noqa: E402
+    ConfiguracionCobro as ConfigCobro,
+    CuentaMercadoPago as CuentaMP,
+    Pago as PagoMP,
+)
+
+from .services import (  # noqa: E402
+    RESPUESTA_REQUIERE_PAGO,
+    responder_reconfirmacion,
+)
+
+from .templatetags.formato import formato_pesos_ui  # noqa: E402
+
+INIT_POINT_MP = "https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=cpc-1"
+
+
+class _CobroParaConfirmarMixin(_BloqueosMixin):
+    """Professional charging a 5000 deposit, with a usable MP account (20000 turnos)."""
+
+    def setUp(self):
+        self._configurar_agenda()
+        self.psicologo.precio_turno = Decimal("20000.00")
+        self.psicologo.save(update_fields=["precio_turno"])
+        self.config = ConfigCobro.objects.create(
+            psicologo=self.psicologo,
+            modo=ConfigCobro.MODO_SENA_FIJA,
+            monto_fijo=Decimal("5000"),
+        )
+        self.cuenta_mp = CuentaMP.objects.create(
+            psicologo=self.psicologo, mp_user_id="555000222", access_token_cifrado="-",
+            refresh_token_cifrado="-", vence_en=timezone.now() + timedelta(days=150),
+            live_mode=False,
+        )
+        self.client.force_login(self.psicologo)
+
+    def _datos(self, **extra):
+        return {
+            "fecha": self.fecha.isoformat(),
+            "hora": "09:00",
+            "modalidad": Turno.MODALIDAD_PRESENCIAL,
+            "estado": Turno.ESTADO_PENDIENTE,
+            "precio": "20000.00",
+            "modo_paciente": "existente",
+            "paciente": str(self.paciente.pk),
+            "repetir": "no",
+            **extra,
+        }
+
+    def _crear(self, **extra):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(reverse("turnos:crear_turno"), self._datos(**extra))
+
+    def _turno_con_cobro(self, fecha=None, hora=time(10), **extra):
+        turno = self._turno(fecha or self.fecha, hora, estado=Turno.ESTADO_PENDIENTE)
+        Turno.objects.filter(pk=turno.pk).update(
+            cobro_para_confirmar=True, precio=Decimal("20000.00"), **extra
+        )
+        turno.refresh_from_db()
+        return turno
+
+    def _url_respuesta(self, turno, accion=ACCION_CONFIRMAR):
+        return reverse(
+            "turnos:responder_turno", args=[turno.pk, generar_token_accion(turno, accion)]
+        )
+
+
+@override_settings(MP_HABILITADO=True)
+class CobroParaConfirmarFormularioTests(_CobroParaConfirmarMixin, TestCase):
+    def test_opcion_disponible_con_el_monto_de_la_configuracion(self):
+        respuesta = self.client.get(reverse("turnos:crear_turno"))
+        self.assertContains(respuesta, "<legend>Cobro</legend>")
+        self.assertContains(respuesta, "Sin cobrar")
+        contenido = respuesta.content.decode()
+        self.assertRegex(contenido, r"Cobrar para confirmar \(\$\s5\.000\)")
+        self.assertNotIn("disabled", re.search(r'<input[^>]*value="si"[^>]*>', contenido).group(0))
+        # Por defecto, la opción de la configuración ("Sin cobrar").
+        self.assertEqual(respuesta.context["form"].initial["cobro"], "no")
+        self.config.cobrar_turnos_del_profesional = True
+        self.config.save()
+        respuesta = self.client.get(reverse("turnos:crear_turno"))
+        self.assertEqual(respuesta.context["form"].initial["cobro"], "si")
+
+    def test_no_disponible_muestra_la_opcion_deshabilitada_con_el_motivo(self):
+        casos = (
+            ("sin cuenta", lambda: CuentaMP.objects.all().delete(), "vinculá tu cuenta de Mercado Pago"),
+            ("sin pago", lambda: ConfigCobro.objects.update(modo=ConfigCobro.MODO_SIN_PAGO), "Sin pago"),
+        )
+        for nombre, preparar, texto in casos:
+            with self.subTest(nombre), transaction.atomic():
+                preparar()
+                respuesta = self.client.get(reverse("turnos:crear_turno"))
+                contenido = respuesta.content.decode()
+                opcion = re.search(r'<input[^>]*value="si"[^>]*>', contenido).group(0)
+                self.assertIn("disabled", opcion)
+                self.assertIn('aria-describedby="id_cobro-motivo"', opcion)
+                self.assertIn('id="id_cobro-motivo"', contenido)
+                self.assertIn(texto, contenido)
+                self.assertEqual(respuesta.context["form"].initial["cobro"], "no")
+                transaction.set_rollback(True)
+
+    def _opcion_si(self, respuesta):
+        return re.search(r'<input[^>]*value="si"[^>]*>', respuesta.content.decode()).group(0)
+
+    def test_precio_inicial_cero_no_deshabilita_la_opcion(self):
+        ConfigCobro.objects.update(modo=ConfigCobro.MODO_TOTAL)
+        Psicologo.objects.filter(pk=self.psicologo.pk).update(precio_turno=0)
+        respuesta = self.client.get(reverse("turnos:crear_turno"))
+        self.assertNotIn("disabled", self._opcion_si(respuesta))
+        self.assertContains(respuesta, "Cobrar para confirmar (según el precio del turno)")
+        self.assertNotContains(respuesta, "No podés cobrar este turno")
+        # Datos para que turnos.js recalcule el monto con el precio.
+        self.assertContains(respuesta, 'data-cobro-modo="total"')
+        # El servidor valida con el precio enviado.
+        respuesta = self._crear(cobro="si", precio="0")
+        self.assertIn("nada para cobrar", str(respuesta.context["form"].errors["cobro"]))
+        self.assertFalse(Turno.objects.filter(psicologo=self.psicologo).exists())
+        self.assertEqual(self._crear(cobro="si", precio="12000").status_code, 302)
+        self.assertTrue(Turno.objects.get(psicologo=self.psicologo).cobro_para_confirmar)
+
+    def test_porcentaje_aclara_que_depende_del_precio(self):
+        ConfigCobro.objects.update(
+            modo=ConfigCobro.MODO_SENA_PORCENTAJE, porcentaje=Decimal("30"), monto_fijo=None
+        )
+        respuesta = self.client.get(reverse("turnos:crear_turno"))
+        self.assertRegex(
+            respuesta.content.decode(),
+            r"Cobrar para confirmar \(\$\s6\.000, según el precio del turno\)",
+        )
+        self.assertContains(respuesta, 'data-cobro-porcentaje="30.00"')
+        # Re-render con errores: la etiqueta usa el precio enviado.
+        respuesta = self._crear(cobro="si", precio="10000", hora="25:00")
+        self.assertRegex(
+            respuesta.content.decode(),
+            r"Cobrar para confirmar \(\$\s3\.000, según el precio del turno\)",
+        )
+
+    def test_estado_distinto_de_sin_confirmar_no_cobra_por_defecto_y_avisa(self):
+        self.config.cobrar_turnos_del_profesional = True
+        self.config.save()
+        respuesta = self.client.get(reverse("turnos:crear_turno"))
+        self.assertEqual(respuesta.context["form"].initial["cobro"], "si")
+        self.assertRegex(
+            respuesta.content.decode(), r"<p[^>]*data-cobro-solo-sin-confirmar hidden>"
+        )
+        form = TurnoForm(initial={"estado": Turno.ESTADO_CONFIRMADO}, psicologo=self.psicologo)
+        self.assertEqual(form.initial["cobro"], "no")
+        self.assertTrue(form.cobro_solo_sin_confirmar)
+        # Enviado con otro estado: se muestra la aclaración (sin "hidden").
+        respuesta = self._crear(cobro="si", estado=Turno.ESTADO_CONFIRMADO)
+        self.assertTrue(respuesta.context["form"].cobro_solo_sin_confirmar)
+        self.assertRegex(
+            respuesta.content.decode(), r"<p[^>]*data-cobro-solo-sin-confirmar>"
+        )
+
+    def test_editar_no_deja_quitar_el_cobro_con_un_link_de_pago_vivo(self):
+        turno = self._turno_con_cobro()
+        pago = PagoMP.objects.create(
+            turno=turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            mp_preference_id="pref-1", mp_init_point=INIT_POINT_MP,
+        )
+        url = reverse("turnos:editar_turno", args=[turno.pk])
+        datos = {
+            "fecha": self.fecha.isoformat(), "hora": "10:00",
+            "modalidad": Turno.MODALIDAD_PRESENCIAL, "estado": Turno.ESTADO_PENDIENTE,
+            "precio": "20000.00", "cobro": "no",
+        }
+        respuesta = self.client.post(url, datos)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertIn("link de pago", str(respuesta.context["form"].errors["cobro"]))
+        turno.refresh_from_db()
+        self.assertTrue(turno.cobro_para_confirmar)
+        # Sin preferencia (nunca abrió el link de MP): se puede quitar.
+        PagoMP.objects.filter(pk=pago.pk).update(mp_preference_id="", mp_init_point="")
+        self.assertEqual(self.client.post(url, datos).status_code, 302)
+        turno.refresh_from_db()
+        self.assertFalse(turno.cobro_para_confirmar)
+
+    def test_precio_gigante_o_invalido_es_error_del_form_nunca_500(self):
+        ConfigCobro.objects.update(
+            modo=ConfigCobro.MODO_SENA_PORCENTAJE, porcentaje=Decimal("30"), monto_fijo=None
+        )
+        turno = self._turno_con_cobro()
+        url_editar = reverse("turnos:editar_turno", args=[turno.pk])
+        for precio in ("1e30", "1e999", "abc", "9" * 30, "-5", "Infinity", "NaN"):
+            with self.subTest(precio=precio):
+                respuesta = self._crear(cobro="si", precio=precio)
+                self.assertEqual(respuesta.status_code, 200)
+                self.assertIn("precio", respuesta.context["form"].errors)
+                respuesta = self.client.post(url_editar, {
+                    "fecha": self.fecha.isoformat(), "hora": "10:00",
+                    "modalidad": Turno.MODALIDAD_PRESENCIAL,
+                    "estado": Turno.ESTADO_PENDIENTE, "precio": precio, "cobro": "si",
+                })
+                self.assertEqual(respuesta.status_code, 200)
+                self.assertIn("precio", respuesta.context["form"].errors)
+        self.assertEqual(Turno.objects.filter(psicologo=self.psicologo).count(), 1)
+
+    def test_monto_y_formato_no_fallan_con_valores_fuera_de_rango(self):
+        config = ConfigCobro(modo=ConfigCobro.MODO_SENA_PORCENTAJE, porcentaje=Decimal("30"))
+        for valor in (Decimal("1e30"), Decimal("9" * 40), "1e999", "abc", Decimal("NaN")):
+            with self.subTest(valor=valor):
+                self.assertIsNone(config.monto_a_cobrar(valor))
+                self.assertEqual(formato_pesos_ui(valor), "—")
+        self.assertIsNone(config.monto_a_cobrar(Decimal("1e999")))
+
+    def test_configuracion_incompleta_deshabilita_con_su_motivo(self):
+        ConfigCobro.objects.update(modo=ConfigCobro.MODO_SENA_FIJA, monto_fijo=None)
+        respuesta = self.client.get(reverse("turnos:crear_turno"))
+        self.assertIn("disabled", self._opcion_si(respuesta))
+        self.assertContains(respuesta, "Completá la configuración de cobro")
+        self.assertNotContains(respuesta, "nada para cobrar")
+        self.assertNotContains(respuesta, "según el precio del turno")
+
+    def test_editar_con_pago_creado_muestra_su_monto_y_no_recalcula(self):
+        turno = self._turno_con_cobro()
+        PagoMP.objects.create(turno=turno, psicologo=self.psicologo, monto=Decimal("4000"))
+        respuesta = self.client.get(reverse("turnos:editar_turno", args=[turno.pk]))
+        self.assertRegex(respuesta.content.decode(), r"Cobrar para confirmar \(\$\s4\.000\)")
+        self.assertNotContains(respuesta, "data-cobro-modo")
+        self.assertContains(respuesta, "data-cobro-anuncio")
+        self.assertContains(respuesta, 'role="status"')
+
+    def test_mover_el_turno_permite_quitar_el_cobro_con_link_vivo(self):
+        turno = self._turno_con_cobro()
+        pago = PagoMP.objects.create(
+            turno=turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            mp_preference_id="pref-1", mp_init_point=INIT_POINT_MP,
+        )
+        url = reverse("turnos:editar_turno", args=[turno.pk])
+        respuesta = self.client.post(url, {
+            "fecha": self.fecha.isoformat(), "hora": "11:00",
+            "modalidad": Turno.MODALIDAD_PRESENCIAL, "estado": Turno.ESTADO_PENDIENTE,
+            "precio": "20000.00", "cobro": "no",
+        })
+        self.assertEqual(respuesta.status_code, 302, getattr(respuesta, "context", None)
+                         and respuesta.context["form"].errors)
+        turno.refresh_from_db()
+        self.assertFalse(turno.cobro_para_confirmar)
+        self.assertEqual(turno.hora, time(11))
+        pago.refresh_from_db()
+        self.assertEqual((pago.mp_preference_id, pago.mp_init_point), ("", ""))
+
+    @override_settings(MP_HABILITADO=False)
+    def test_mp_deshabilitado_no_deja_cobrar(self):
+        respuesta = self._crear(cobro="si")
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertIn("deshabilitados", str(respuesta.context["form"].errors["cobro"]))
+        self.assertFalse(Turno.objects.filter(cobro_para_confirmar=True).exists())
+
+    def test_validacion_en_el_servidor_sin_cuenta(self):
+        self.cuenta_mp.delete()
+        respuesta = self._crear(cobro="si")
+        self.assertIn("cobro", respuesta.context["form"].errors)
+        self.assertFalse(Turno.objects.filter(psicologo=self.psicologo).exists())
+        self.assertEqual(mail.outbox, [])
+
+    def test_estado_distinto_de_sin_confirmar_con_cobro_es_error(self):
+        respuesta = self._crear(cobro="si", estado=Turno.ESTADO_CONFIRMADO)
+        self.assertIn(
+            "solo se puede usar con el estado", str(respuesta.context["form"].errors["cobro"])
+        )
+        self.assertFalse(Turno.objects.filter(psicologo=self.psicologo).exists())
+
+    def test_el_servicio_revalida_bajo_el_lock(self):
+        datos = {
+            "fecha": self.fecha, "hora": time(9), "modalidad": Turno.MODALIDAD_PRESENCIAL,
+            "estado": Turno.ESTADO_CONFIRMADO, "precio": Decimal("20000"),
+            "cobro_para_confirmar": True,
+        }
+        with self.assertRaises(services_mod.CobroParaConfirmarNoDisponible):
+            guardar_turno_con_paciente(
+                self.psicologo, datos, paciente=self.paciente, paciente_de_cartera=True
+            )
+
+    def test_series_ignoran_el_cobro(self):
+        form = TurnoForm(
+            self._datos(
+                cobro="si", estado=Turno.ESTADO_CONFIRMADO, repetir="semanal",
+                termina="sesiones", sesiones="3",
+            ),
+            psicologo=self.psicologo,
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertTrue(form.es_serie)
+        self.assertFalse(form.cleaned_data["cobro_para_confirmar"])
+        # La plantilla marca el bloque para ocultarlo al elegir "Repetir".
+        self.assertContains(self.client.get(reverse("turnos:crear_turno")), "data-cobro-campos")
+
+    def test_crear_con_cobro_paciente_existente_manda_el_mail_de_pago(self):
+        respuesta = self._crear(cobro="si")
+        self.assertEqual(respuesta.status_code, 302)
+        turno = Turno.objects.get(psicologo=self.psicologo)
+        self.assertTrue(turno.cobro_para_confirmar)
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertIsNone(turno.retenido_hasta)
+        self.assertFalse(PagoMP.objects.exists())
+        (mensaje,) = mail.outbox
+        self.assertEqual(mensaje.to, [self.paciente.email])
+        self.assertIn("para confirmarlo", mensaje.subject)
+        self.assertIn(f"Tenés un turno el {turno.fecha:%d/%m} a las 09:00 hs", mensaje.body)
+        self.assertRegex(mensaje.body, r"Pagá \$\s5\.000 para confirmarlo")
+        self.assertIn(f"/turno/{turno.pk}/respuesta/", mensaje.body)
+        html = mensaje.alternatives[0][0]
+        self.assertIn("Pagar para confirmar", html)
+        self.assertIn("No puedo ir", html)
+
+    def test_crear_con_cobro_paciente_nuevo_manda_un_solo_mail(self):
+        respuesta = self._crear(
+            cobro="si", modo_paciente="nuevo", paciente="",
+            email="nueva.cobro@example.com", nombre="Nora", apellido="Cobro",
+            telefono="1177778888",
+        )
+        self.assertEqual(respuesta.status_code, 302)
+        (mensaje,) = mail.outbox
+        self.assertEqual(mensaje.to, ["nueva.cobro@example.com"])
+        self.assertIn("pagalo para confirmarlo", mensaje.subject)
+        self.assertIn("creá tu contraseña", mensaje.body)
+        self.assertRegex(mensaje.body, r"Pagá \$\s5\.000 para confirmarlo")
+        self.assertIn("/respuesta/", mensaje.body)
+
+    def test_crear_sin_cobro_no_manda_mail_de_pago(self):
+        self._crear(cobro="no")
+        turno = Turno.objects.get(psicologo=self.psicologo)
+        self.assertFalse(turno.cobro_para_confirmar)
+        self.assertEqual(mail.outbox, [])
+
+    def test_editar_y_activar_el_cobro_manda_el_mail_una_vez(self):
+        turno = self._turno(self.fecha, time(10), estado=Turno.ESTADO_PENDIENTE)
+        url = reverse("turnos:editar_turno", args=[turno.pk])
+        datos = {
+            "fecha": self.fecha.isoformat(), "hora": "10:00",
+            "modalidad": Turno.MODALIDAD_PRESENCIAL, "estado": Turno.ESTADO_PENDIENTE,
+            "precio": "20000.00", "cobro": "si",
+        }
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(self.client.post(url, datos).status_code, 302)
+        turno.refresh_from_db()
+        self.assertTrue(turno.cobro_para_confirmar)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("para confirmarlo", mail.outbox[0].subject)
+        # Guardar otra vez sin cambiar el cobro no repite el mail.
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(url, {**datos, "modalidad": Turno.MODALIDAD_VIRTUAL})
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_editar_un_turno_pagado_muestra_pagado_y_no_deja_cambiar(self):
+        turno = self._turno_con_cobro()
+        PagoMP.objects.create(
+            turno=turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            estado=PagoMP.ESTADO_APROBADO,
+        )
+        Turno.objects.filter(pk=turno.pk).update(estado=Turno.ESTADO_CONFIRMADO)
+        url = reverse("turnos:editar_turno", args=[turno.pk])
+        respuesta = self.client.get(url)
+        self.assertContains(respuesta, "Pagado")
+        self.assertNotContains(respuesta, 'name="cobro"')
+        self.client.post(url, {
+            "fecha": self.fecha.isoformat(), "hora": "10:00",
+            "modalidad": Turno.MODALIDAD_PRESENCIAL, "estado": Turno.ESTADO_CONFIRMADO,
+            "precio": "20000.00", "cobro": "no",
+        })
+        turno.refresh_from_db()
+        self.assertTrue(turno.cobro_para_confirmar)
+        self.assertEqual(turno.estado, Turno.ESTADO_CONFIRMADO)
+
+    def test_lista_y_calendario_muestran_pago_pendiente_y_pagado(self):
+        turno = self._turno_con_cobro()
+        respuesta = self.client.get(reverse("turnos:agenda"))
+        self.assertContains(respuesta, "Pago pendiente")
+        semana = self.client.get(
+            reverse("turnos:calendario"), {"vista": "semana", "fecha": self.fecha.isoformat()}
+        )
+        self.assertContains(semana, "Pago pendiente")
+        PagoMP.objects.create(
+            turno=turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            estado=PagoMP.ESTADO_APROBADO,
+        )
+        Turno.objects.filter(pk=turno.pk).update(estado=Turno.ESTADO_CONFIRMADO)
+        respuesta = self.client.get(reverse("turnos:agenda"))
+        self.assertContains(respuesta, "Pagado")
+        self.assertNotContains(respuesta, "Pago pendiente")
+
+
+@override_settings(MP_HABILITADO=True)
+class CobroParaConfirmarLinkTests(_CobroParaConfirmarMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.logout()
+        self.turno = self._turno_con_cobro()
+        self.url = self._url_respuesta(self.turno)
+
+    def test_get_impago_muestra_el_pago(self):
+        respuesta = self.client.get(self.url)
+        self.assertEqual(respuesta.status_code, 200)
+        contenido = respuesta.content.decode()
+        self.assertIn("Pagá para confirmar tu turno", contenido)
+        self.assertIn(str(self.psicologo), contenido)
+        self.assertIn("Presencial", contenido)
+        self.assertRegex(contenido, r'class="monto-a-pagar".*\$\s5\.000')
+        self.assertIn("Al aprobarse el pago tu turno queda confirmado.", contenido)
+        self.assertIn('<button type="submit" class="btn-mp">', contenido)
+        self.assertIn("No puedo ir", contenido)
+        self.assertIn(self._url_respuesta(self.turno, ACCION_CANCELAR), contenido)
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertFalse(PagoMP.objects.exists())
+
+    def test_post_sin_aceptar_la_politica_no_crea_el_pago(self):
+        respuesta = self.client.post(self.url)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, "tenés que aceptar la política")
+        self.assertFalse(PagoMP.objects.exists())
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_post_crea_el_pago_y_va_a_mercado_pago_sin_confirmar(self):
+        with mock.patch("pagos.services.cuentas.token_de", return_value="TOKEN"), \
+                mock.patch(
+                    "pagos.services.mp.crear_preferencia", return_value=("cpc-1", INIT_POINT_MP)
+                ) as crear:
+            respuesta = self.client.post(self.url, {"acepta_politica": "on"})
+            self.assertRedirects(respuesta, INIT_POINT_MP, fetch_redirect_response=False)
+            # Reintento: reutiliza el pago y su preferencia.
+            self.client.post(self.url, {"acepta_politica": "on"})
+        crear.assert_called_once()
+        pago = PagoMP.objects.get()
+        self.assertEqual(pago.estado, PagoMP.ESTADO_PENDIENTE)
+        self.assertEqual(pago.monto, Decimal("5000.00"))
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_profesional_sin_cuenta_muestra_el_motivo(self):
+        self.cuenta_mp.delete()
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "no puede recibir pagos online")
+        self.assertNotContains(respuesta, 'class="btn-mp"')
+
+    def test_pagado_muestra_que_esta_confirmado(self):
+        PagoMP.objects.create(
+            turno=self.turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            estado=PagoMP.ESTADO_APROBADO,
+        )
+        Turno.objects.filter(pk=self.turno.pk).update(estado=Turno.ESTADO_CONFIRMADO)
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "Tu pago ya se acreditó")
+        self.assertNotContains(respuesta, 'class="btn-mp"')
+
+    def test_en_proceso_no_ofrece_pagar_de_nuevo(self):
+        PagoMP.objects.create(
+            turno=self.turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            estado=PagoMP.ESTADO_EN_PROCESO,
+        )
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "Mercado Pago está procesando tu pago")
+        self.assertNotContains(respuesta, 'class="btn-mp"')
+
+    def test_cancelado_muestra_el_estado(self):
+        Turno.objects.filter(pk=self.turno.pk).update(estado=Turno.ESTADO_CANCELADO)
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "ya está cancelado")
+        self.assertNotContains(respuesta, 'class="btn-mp"')
+        self.assertEqual(self.client.post(self.url, {"acepta_politica": "on"}).status_code, 200)
+        self.assertFalse(PagoMP.objects.exists())
+
+    def test_token_invalido_o_reprogramado(self):
+        malo = reverse("turnos:responder_turno", args=[self.turno.pk, "basura"])
+        self.assertEqual(self.client.get(malo).status_code, 400)
+        Turno.objects.filter(pk=self.turno.pk).update(hora=time(9))
+        self.assertContains(self.client.get(self.url), "cambió de día", status_code=400)
+
+    def test_no_puedo_ir_sigue_cancelando(self):
+        url = self._url_respuesta(self.turno, ACCION_CANCELAR)
+        with self.captureOnCommitCallbacks(execute=True):
+            respuesta = self.client.post(url)
+        self.assertContains(respuesta, "Cancelaste el turno")
+        self.turno.refresh_from_db()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CANCELADO)
+
+    def test_confirmar_sin_pagar_nunca_confirma(self):
+        _token_turno, _accion, fecha_hora = services_mod.validar_token_accion(
+            self.url.rstrip("/").split("/")[-1], self.turno.pk
+        )
+        resultado, turno = responder_reconfirmacion(self.turno, ACCION_CONFIRMAR, fecha_hora)
+        self.assertEqual(resultado, RESPUESTA_REQUIERE_PAGO)
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_el_link_de_pago_sirve_hasta_el_dia_del_turno(self):
+        lejano = self._turno_con_cobro(fecha=self.fecha + timedelta(days=200), hora=time(9))
+        url = self._url_respuesta(lejano)
+        url_cancelar = self._url_respuesta(lejano, ACCION_CANCELAR)
+        comun = self._turno(self.fecha + timedelta(days=200), time(11), estado=Turno.ESTADO_PENDIENTE)
+        url_comun = self._url_respuesta(comun, ACCION_CANCELAR)
+        with mock.patch("turnos.services.MAX_EDAD_TOKEN_SEGUNDOS", -1):
+            respuesta = self.client.get(url)
+            self.assertContains(respuesta, "Pagá para confirmar tu turno")
+            # "No puedo ir" del mismo mail vence junto con el de pagar.
+            cancelar = self.client.get(url_cancelar)
+            self.assertEqual(cancelar.status_code, 200)
+            self.assertNotContains(cancelar, "venció")
+            # Los links de turnos sin cobro mantienen el tope.
+            self.assertContains(self.client.get(url_comun), "venció", status_code=400)
+        # Pasado el día del turno, ya no.
+        manana = lejano.fecha + timedelta(days=1)
+        with mock.patch("turnos.services.MAX_EDAD_TOKEN_SEGUNDOS", -1), \
+                mock.patch("django.utils.timezone.localdate", return_value=manana):
+            self.assertContains(self.client.get(url), "venció", status_code=400)
+            self.assertContains(self.client.get(url_cancelar), "venció", status_code=400)
+
+    def test_link_extendido_vence_si_el_turno_ya_no_cobra(self):
+        lejano = self._turno_con_cobro(fecha=self.fecha + timedelta(days=200), hora=time(9))
+        urls = [self._url_respuesta(lejano, accion) for accion in (ACCION_CONFIRMAR, ACCION_CANCELAR)]
+        Turno.objects.filter(pk=lejano.pk).update(cobro_para_confirmar=False)
+        for url in urls:
+            with self.subTest(url=url):
+                # Dentro de la vigencia normal sigue sirviendo.
+                self.assertEqual(self.client.get(url).status_code, 200)
+                # Pasada la vigencia normal, la extendida ya no aplica.
+                with mock.patch("turnos.services.MAX_EDAD_TOKEN_SEGUNDOS", -1):
+                    self.assertContains(self.client.get(url), "venció", status_code=400)
+
+    def test_mis_turnos_sin_consultas_por_turno_con_cobro(self):
+        def consultas():
+            with CaptureQueriesContext(connection) as ctx:
+                datos = services_mod.datos_agenda_paciente(self.paciente)
+            self.assertTrue(
+                all(t.cobro_pendiente for t in datos["turnos"] if t.cobro_para_confirmar)
+            )
+            return len(ctx.captured_queries)
+
+        PagoMP.objects.create(
+            turno=self.turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            estado=PagoMP.ESTADO_RECHAZADO,
+        )
+        una = consultas()
+        for hora in (time(11), time(12), time(13)):
+            turno = self._turno_con_cobro(hora=hora)
+            PagoMP.objects.create(
+                turno=turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            )
+        self._turno_con_cobro(hora=time(14))  # sin pago todavía
+        self.assertEqual(consultas(), una)
+
+    def test_mis_turnos_ofrece_el_boton_de_pago(self):
+        self.client.force_login(self.paciente)
+        respuesta = self.client.get(reverse("turnos:agenda"))
+        contenido = respuesta.content.decode()
+        self.assertIn("Pago pendiente", contenido)
+        link = re.search(
+            r'<a href="([^"]*/turno/%d/respuesta/[^"]+)" class="btn-mp">' % self.turno.pk, contenido
+        )
+        self.assertIsNotNone(link)
+        self.assertRegex(contenido, r"Pagar \$\s5\.000 con Mercado Pago")
+        self.assertContains(self.client.get(link.group(1)), "Pagá para confirmar tu turno")
+
+
+@override_settings(MP_HABILITADO=True)
+class CobroParaConfirmarRecordatorioTests(_CobroParaConfirmarMixin, TestCase):
+    def test_el_recordatorio_pide_pagar_para_confirmar(self):
+        manana = timezone.localdate() + timedelta(days=1)
+        turno = self._turno_con_cobro(fecha=manana)
+        comun = self._turno(manana, time(12), estado=Turno.ESTADO_PENDIENTE)
+        Turno.objects.update(creado_en=timezone.now() - timedelta(days=3))
+        call_command("enviar_reconfirmaciones", stdout=StringIO(), stderr=StringIO())
+        self.assertEqual(len(mail.outbox), 2)
+        por_turno = {
+            t.pk: m for m in mail.outbox for t in (turno, comun)
+            if f"/turno/{t.pk}/respuesta/" in m.body
+        }
+        con_cobro, sin_cobro = por_turno[turno.pk], por_turno[comun.pk]
+        self.assertIn("Pagar para confirmar", con_cobro.body)
+        self.assertNotIn("Confirmo asistencia", con_cobro.body)
+        self.assertIn("No puedo ir", con_cobro.body)
+        self.assertRegex(con_cobro.body, r"pagá \$\s5\.000 para confirmarlo")
+        self.assertIn("Pagar para confirmar", con_cobro.alternatives[0][0])
+        self.assertIn("Confirmo asistencia", sin_cobro.body)
+        self.assertNotIn("Pagar para confirmar", sin_cobro.body)
+
+    def test_recordatorio_con_el_pago_en_proceso(self):
+        manana = timezone.localdate() + timedelta(days=1)
+        turno = self._turno_con_cobro(fecha=manana)
+        PagoMP.objects.create(
+            turno=turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            estado=PagoMP.ESTADO_EN_PROCESO,
+        )
+        Turno.objects.update(creado_en=timezone.now() - timedelta(days=3))
+        call_command("enviar_reconfirmaciones", stdout=StringIO(), stderr=StringIO())
+        (mensaje,) = mail.outbox
+        self.assertIn("se está procesando", mensaje.subject)
+        html = mensaje.alternatives[0][0]
+        for contenido in (mensaje.body, html):
+            self.assertIn("Tu pago se está procesando", contenido)
+            self.assertNotIn("Confirmo asistencia", contenido)
+            self.assertNotIn("Pagar para confirmar", contenido)
+            self.assertIn("No puedo ir", contenido)
+
+
+@override_settings(MP_HABILITADO=True)
+class CobroParaConfirmarReprogramacionTests(_CobroParaConfirmarMixin, TestCase):
+    def test_el_paciente_mueve_un_turno_pagado_y_sigue_confirmado(self):
+        turno = self._turno_con_cobro()
+        PagoMP.objects.create(
+            turno=turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            estado=PagoMP.ESTADO_APROBADO,
+        )
+        Turno.objects.filter(pk=turno.pk).update(estado=Turno.ESTADO_CONFIRMADO)
+        turno.refresh_from_db()
+        movido = services_mod.reprogramar_turno_paciente(
+            turno, self.paciente, self.fecha, time(9), Turno.MODALIDAD_PRESENCIAL
+        )
+        self.assertEqual(movido.estado, Turno.ESTADO_CONFIRMADO)
+
+    def test_el_paciente_mueve_uno_impago_y_se_descarta_su_link_de_pago(self):
+        turno = self._turno_con_cobro()
+        pago = PagoMP.objects.create(
+            turno=turno, psicologo=self.psicologo, monto=Decimal("5000"),
+            mp_preference_id="pref-1", mp_init_point=INIT_POINT_MP,
+        )
+        movido = services_mod.reprogramar_turno_paciente(
+            turno, self.paciente, self.fecha, time(9), Turno.MODALIDAD_PRESENCIAL
+        )
+        self.assertEqual(movido.estado, Turno.ESTADO_PENDIENTE)
+        pago.refresh_from_db()
+        self.assertEqual((pago.mp_preference_id, pago.mp_init_point), ("", ""))

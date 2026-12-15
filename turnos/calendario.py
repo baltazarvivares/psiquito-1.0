@@ -20,6 +20,7 @@ from django.utils import timezone
 
 from .models import Horario, Turno
 from .services import (
+    anotar_cobro_pagado,
     bloqueos_del_rango,
     ESTADOS_RETENCION,
     q_ocupa_horario,
@@ -145,7 +146,7 @@ def turnos_en_rango(psicologo, desde, hasta, mostrar_cancelados=True):
     among ``turnos``; neither do released payment holds (cancelled, see
     ``Turno.retencion_liberada``).
     """
-    filas = (
+    filas = anotar_cobro_pagado(
         Turno.objects.filter(
             Q(estado__in=Turno.ESTADOS_TURNO) | q_ocupa_horario(),
             psicologo=psicologo,

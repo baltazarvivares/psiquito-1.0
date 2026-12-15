@@ -9,7 +9,7 @@ Todo lo demás (services, vistas, tests) pasa por estas funciones. Reglas:
   ningún token propio. El token nunca se loguea ni va en una excepción.
 - Si ``MP_HABILITADO`` está apagado, ninguna función de cobro llama al SDK:
   lanzan ``ErrorMPPermanente("Cobros deshabilitados")``. Las de OAuth
-  (``intercambiar_codigo``, ``renovar_token``) dependen en cambio de
+  (``intercambiar_codigo``, ``renovar_token``, ``perfil_usuario``) dependen en cambio de
   ``MP_MARKETPLACE_CONFIGURADO``.
 - Los errores se traducen a ``ErrorMPTransitorio`` (timeout, red, 429, 5xx:
   conviene reintentar más tarde) o ``ErrorMPPermanente`` (otros 4xx).
@@ -455,7 +455,8 @@ def _datos_token(cuerpo, operacion):
         "refresh_token": refresh_token.strip(),
         "user_id": user_id,
         "expires_in": int(expires_in),
-        # None si MP no lo informa: quien llama decide (la vinculación lo rechaza).
+        # None si MP no lo informa: quien llama decide (la vinculación consulta
+        # ``perfil_usuario``).
         "live_mode": live_mode if isinstance(live_mode, bool) else None,
         "scope": cuerpo.get("scope") if isinstance(cuerpo.get("scope"), str) else "",
     }
@@ -507,3 +508,43 @@ def renovar_token(refresh_token):
     operacion = "renovar el token"
     cuerpo = _llamar(operacion, lambda: sdk.oauth().refresh(datos, _opciones_oauth()))
     return _datos_token(cuerpo, operacion)
+
+
+# Etiqueta de ``/users/me`` de los usuarios de prueba de MP. NO está en la
+# documentación de MP: se usa solo como respaldo cuando el canje no trae
+# ``live_mode`` o lo trae en ``true`` (ver ``cuentas._validar_tipo_de_cuenta``).
+TAG_USUARIO_DE_PRUEBA = "test_user"
+
+
+def perfil_usuario(access_token):
+    """``{"id": <digits as str>, "es_prueba": bool}`` of the seller (``GET /users/me``).
+
+    Asked with the seller's ``access_token`` just obtained in the link.
+    ``es_prueba`` is whether ``tags`` contains ``"test_user"`` (undocumented
+    by Mercado Pago; missing or non-list ``tags`` -> ``False``). Nothing
+    else of the profile is returned. An ``id`` that is not digits raises
+    ``ErrorMPPermanente`` (``CODIGO_RESPUESTA_INCOMPLETA``). Same error
+    translation as the other calls; the token never ends up in a message.
+    Needs ``MP_MARKETPLACE_CONFIGURADO`` (it is part of the link, not of
+    charging).
+    """
+    _verificar_marketplace()
+    _verificar_token(access_token)
+    sdk = _sdk()
+    operacion = "consultar el perfil de la cuenta"
+    cuerpo = _llamar(
+        operacion, lambda: sdk.user().get(_opciones(access_token)), access_token
+    )
+    user_id = cuerpo.get("id")
+    if isinstance(user_id, bool) or not isinstance(user_id, (int, str)):
+        user_id = ""
+    user_id = str(user_id).strip()
+    if not user_id.isdigit() or len(user_id) > MAX_USER_ID:
+        logger.error("Mercado Pago no devolvió un id válido al %s.", operacion)
+        raise ErrorMPPermanente(
+            f"Mercado Pago no devolvió el usuario al {operacion}.",
+            codigo=CODIGO_RESPUESTA_INCOMPLETA,
+        )
+    tags = cuerpo.get("tags")
+    es_prueba = isinstance(tags, list) and TAG_USUARIO_DE_PRUEBA in tags
+    return {"id": user_id, "es_prueba": es_prueba}

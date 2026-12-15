@@ -178,6 +178,25 @@ class ConfiguracionCobroForm(forms.ModelForm):
     the professional's lock.
     """
 
+    # Valor inicial de "Cobro" al agendar un turno a mano (radio accesible).
+    cobrar_turnos_del_profesional = forms.TypedChoiceField(
+        label="Turnos que creás vos",
+        choices=(
+            ("False", "Por defecto, sin cobrar"),
+            ("True", "Por defecto, cobrar para confirmar"),
+        ),
+        coerce=lambda valor: valor in (True, "True"),
+        empty_value=False,
+        required=False,
+        widget=forms.RadioSelect,
+        help_text=(
+            "Qué opción aparece elegida en \"Cobro\" cuando agendás un turno. Con "
+            "\"Cobrar para confirmar\", el paciente recibe el link para pagar la seña o "
+            "el total (según lo de arriba) y el turno se confirma al acreditarse el "
+            "pago. Igual podés cambiarlo en cada turno."
+        ),
+    )
+
     def clean_modo(self):
         modo = self.cleaned_data["modo"]
         if modo != ConfiguracionCobro.MODO_SIN_PAGO:
@@ -188,7 +207,10 @@ class ConfiguracionCobroForm(forms.ModelForm):
 
     class Meta:
         model = ConfiguracionCobro
-        fields = ("modo", "monto_fijo", "porcentaje", "minutos_retencion", "politica_cancelacion")
+        fields = (
+            "modo", "monto_fijo", "porcentaje", "minutos_retencion", "politica_cancelacion",
+            "cobrar_turnos_del_profesional",
+        )
         labels = {
             "modo": "Qué se cobra al reservar online",
             "monto_fijo": "Monto de la seña ($)",

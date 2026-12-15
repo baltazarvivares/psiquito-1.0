@@ -59,6 +59,7 @@
               <div class="turno-hoy__detalle">
                 <span>{{ turno.get_modalidad_display }}</span>
                 {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+                {% include "turnos/_cobro_badge.html" %}
                 {% if turno.serie %}<span class="serie-etiqueta"><span aria-hidden="true">↻</span> {{ turno.serie.etiqueta_sesion }}</span>{% endif %}
               </div>
             </div>
@@ -112,6 +113,7 @@
                   <span class="proximo-turno__hora">{{ turno.hora|time:"H:i" }} hs</span>
                   <span>{{ turno.paciente }}</span>
                   {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+                  {% include "turnos/_cobro_badge.html" %}
                   <a href="{% url 'turnos:editar_turno' turno.idTurno %}?next={{ pagina_actual|urlencode }}" class="btn btn-secondary btn-sm" aria-label="Ver o editar el turno de {{ turno.paciente }} del {{ turno.fecha|date:'d/m/Y' }} a las {{ turno.hora|time:'H:i' }} hs">Ver o editar</a>
                 </li>
               {% endfor %}
@@ -210,6 +212,7 @@
                 <td data-label="Precio" class="primary-cell tabla-turnos__precio">{{ turno.precio|pesos }}</td>
                 <td data-label="Estado" class="tabla-turnos__estado">
                   {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+                  {% include "turnos/_cobro_badge.html" %}
                 </td>
                 <td data-label="Acciones" class="tabla-turnos__acciones">
                   <div class="actions-group">

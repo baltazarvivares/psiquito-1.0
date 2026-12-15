@@ -18,6 +18,12 @@
   --peligro-hover: #8A2823;
   --peligro-suave: #FBE9E5;
   --foco: #2E4F86;
+  /* Botón de Mercado Pago (color de marca). Texto blanco en negrita de 20px
+     (texto grande: AA pide 3:1; #3483FA sobre blanco da ~3.6:1). El foco
+     usa --texto: contrasta >3:1 con el azul y con el fondo. */
+  --mp-azul: #3483FA;
+  --mp-azul-hover: #2968C8;
+  --mp-foco: var(--texto);
 
   /* Estados del turno (texto / fondo) */
   --estado-pendiente: #8A5A00;
@@ -3313,4 +3319,170 @@ form fieldset.field legend {
 .linea-tiempo__detalle {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+/* ---------- Botón "Pagar con Mercado Pago" (pagos/_boton_mercadopago.html) ---------- */
+
+.boton-mp {
+  margin: var(--esp-4) 0;
+}
+
+.btn-mp {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--esp-3);
+  min-height: 56px;
+  padding: var(--esp-2) var(--esp-5);
+  border: 2px solid var(--mp-azul);
+  border-radius: var(--radio-md);
+  background: var(--mp-azul);
+  color: #fff;
+  font-family: inherit;
+  font-size: var(--texto-md);
+  font-weight: 700;
+  line-height: 1.3;
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-mp:hover,
+.btn-mp:active {
+  background: var(--mp-azul-hover);
+  border-color: var(--mp-azul-hover);
+  color: #fff;
+  text-decoration: none;
+}
+
+.btn-mp:focus-visible {
+  outline: 3px solid var(--mp-foco);
+  outline-offset: 3px;
+}
+
+/* Tamaño fijo: si falta el archivo del logo, el texto no salta. */
+.btn-mp__logo {
+  flex: none;
+  width: auto;
+  height: 32px;
+  max-width: 64px;
+}
+
+.btn-mp__nota {
+  margin: var(--esp-2) 0 0;
+  font-size: var(--texto-xs);
+  color: var(--texto-secundario);
+}
+
+@media (max-width: 720px) {
+  .btn-mp {
+    display: flex;
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-mp {
+    transition: none;
+  }
+}
+
+/* Alto contraste de Windows: el fondo de color desaparece; el borde no. */
+@media (forced-colors: active) {
+  .btn-mp {
+    border: 2px solid ButtonText;
+    forced-color-adjust: auto;
+  }
+
+  .btn-mp:focus-visible {
+    outline-color: Highlight;
+  }
+}
+
+/* ---------- "Cobrar para confirmar": campo del alta/edición y etiquetas ---------- */
+
+.cobro-campos {
+  border: 0;
+  padding: 0;
+  margin: 0 0 18px;
+  min-width: 0;
+}
+
+.opciones-cobro {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--esp-3);
+}
+
+/* Opciones grandes: toda la etiqueta es zona de toque (≥44px). */
+.opcion-cobro {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  padding: var(--esp-3) var(--esp-4);
+  border: 2px solid var(--borde-campo);
+  border-radius: var(--radio-sm);
+  background: var(--superficie);
+  font-size: var(--texto-base);
+  cursor: pointer;
+}
+
+.opcion-cobro input[type="radio"] {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+
+/* Elegida: borde + fondo + negrita (no solo el color). */
+.opcion-cobro:has(input:checked) {
+  border-color: var(--primario);
+  background: var(--primario-suave);
+  font-weight: 600;
+}
+
+.opcion-cobro:has(input:focus-visible) {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.opcion-cobro:has(input:disabled) {
+  border-style: dashed;
+  color: var(--texto-secundario);
+  cursor: not-allowed;
+}
+
+.badge-cobro {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.badge-cobro--pendiente {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+  border: 1px solid var(--estado-pendiente);
+}
+
+.badge-cobro--pagado {
+  background: var(--estado-confirmado-fondo);
+  color: var(--estado-confirmado);
+  border: 1px solid var(--estado-confirmado);
+}
+
+/* Monto a pagar en la página del link (grande y legible). */
+.monto-a-pagar {
+  margin: var(--esp-4) 0;
+  font-size: var(--texto-xl);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.monto-a-pagar__etiqueta {
+  display: block;
+  font-size: var(--texto-base);
+  font-weight: 600;
+  color: var(--texto-secundario);
 }

@@ -27,9 +27,13 @@ def formato_pesos_ui(valor, vacio=SIN_PRECIO):
         return vacio
     if not numero.is_finite():
         return vacio
-    numero = numero.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    decimales = 0 if numero == numero.to_integral_value() else 2
-    texto = formato_numero(numero, decimales)
+    try:
+        # Too many digits to round to cents (p. ej. 1e30): no se formatea.
+        numero = numero.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        decimales = 0 if numero == numero.to_integral_value() else 2
+        texto = formato_numero(numero, decimales)
+    except (InvalidOperation, ValueError, OverflowError):
+        return vacio
     if texto.startswith("-"):
         return f"-$ {texto[1:]}"
     return f"$ {texto}"

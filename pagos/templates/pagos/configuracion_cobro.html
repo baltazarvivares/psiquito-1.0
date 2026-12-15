@@ -102,6 +102,20 @@
       {% endif %}
       <div class="form-grid">
         {% for field in form %}
+          {% if field.name == "cobrar_turnos_del_profesional" %}
+          <fieldset class="field cobro-campos">
+            <legend>{{ field.label }}</legend>
+            <div class="opciones-cobro">
+              {% for opcion in field %}
+                <label class="opcion-cobro" for="{{ opcion.id_for_label }}">{{ opcion.tag }}<span>{{ opcion.choice_label }}</span></label>
+              {% endfor %}
+            </div>
+            <div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>
+            {% if field.errors %}
+              <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+            {% endif %}
+          </fieldset>
+          {% else %}
           <div class="field">
             <label for="{{ field.id_for_label }}">{{ field.label }}{% if not field.field.required %} <span class="secondary-cell">(opcional)</span>{% endif %}</label>
             {{ field }}
@@ -112,6 +126,7 @@
               <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
             {% endif %}
           </div>
+          {% endif %}
         {% endfor %}
       </div>
       <div class="form-actions">

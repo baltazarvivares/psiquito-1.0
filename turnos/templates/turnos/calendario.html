@@ -98,6 +98,7 @@
                       <span class="cal-lista__paciente">{% if item.turno.serie %}<span aria-hidden="true">↻</span><span class="visually-hidden">{{ item.turno.serie.etiqueta_sesion }}: </span>{% endif %}{{ item.turno.paciente }}</span>
                       <span class="cal-lista__detalle">
                         {% include "turnos/_estado_badge.html" with estado=item.turno.estado %}
+                        {% include "turnos/_cobro_badge.html" with turno=item.turno %}
                         <span>{{ item.turno.get_modalidad_display }}</span>
                         {% if item.turno.sin_reconfirmar %}<span class="cal-turno__aviso"><span aria-hidden="true">⚠</span> Sin reconfirmar</span>{% endif %}
                         {% if item.turno.en_conflicto_bloqueo %}<span class="cal-turno__aviso"><span aria-hidden="true">!</span> Choca con un bloqueo</span>{% endif %}
@@ -192,6 +193,7 @@
                     <span class="cal-turno__hora">{% include "turnos/_estado_icono.html" with estado=item.turno.estado %}{% if item.turno.serie %}<span class="cal-serie" aria-hidden="true">↻</span><span class="visually-hidden">{{ item.turno.serie.etiqueta_sesion }}: </span>{% endif %}{{ item.turno.hora|time:"H:i" }}–{{ item.hora_fin|time:"H:i" }}</span>
                     <span class="cal-turno__paciente">{{ item.turno.paciente }}</span>
                     <span class="visually-hidden">, {{ item.turno.get_modalidad_display }}</span>
+                    {% if item.turno.cobro_para_confirmar %}{% if item.turno.cobro_pagado %}<span class="cal-turno__aviso"><span aria-hidden="true">$✓</span> Pagado</span>{% elif item.turno.estado == 'pendiente' %}<span class="cal-turno__aviso"><span aria-hidden="true">$</span> Pago pendiente</span>{% endif %}{% endif %}
                     {% if item.turno.sin_reconfirmar %}<span class="cal-turno__aviso"><span aria-hidden="true">⚠</span> Sin reconfirmar</span>{% endif %}
                     {% if item.turno.en_conflicto_bloqueo %}<span class="cal-turno__aviso"><span aria-hidden="true">!</span> En conflicto con bloqueo</span>{% endif %}
                   </a>
@@ -227,7 +229,7 @@
                   <ul class="cal-mes__turnos">
                     {% for turno in dia.turnos %}
                       <li>
-                        <a href="{% url 'turnos:editar_turno' turno.idTurno %}?next={{ volver }}" class="cal-chip cal-turno--{{ turno.estado }}{% if turno.sin_reconfirmar %} cal-turno--sin-reconfirmar{% endif %}{% if turno.en_conflicto_bloqueo %} cal-turno--en-conflicto{% endif %}" title="{{ turno.hora|time:'H:i' }} · {{ turno.paciente }} · {{ turno.estado|etiqueta_estado }}{% if turno.sin_reconfirmar %} · Sin reconfirmar{% endif %}{% if turno.en_conflicto_bloqueo %} · Choca con un bloqueo{% endif %}{% if turno.serie %} · {{ turno.serie.etiqueta_sesion }}{% endif %}">{% include "turnos/_estado_icono.html" with estado=turno.estado %}{% if turno.sin_reconfirmar %}<span aria-hidden="true">⚠</span><span class="visually-hidden">Sin reconfirmar: </span>{% endif %}{% if turno.en_conflicto_bloqueo %}<span aria-hidden="true">!</span><span class="visually-hidden">Choca con un bloqueo: </span>{% endif %}{% if turno.serie %}<span class="cal-serie" aria-hidden="true">↻</span><span class="visually-hidden">{{ turno.serie.etiqueta_sesion }}: </span>{% endif %}<strong>{{ turno.hora|time:"H:i" }}</strong> {{ turno.paciente }}</a>
+                        <a href="{% url 'turnos:editar_turno' turno.idTurno %}?next={{ volver }}" class="cal-chip cal-turno--{{ turno.estado }}{% if turno.sin_reconfirmar %} cal-turno--sin-reconfirmar{% endif %}{% if turno.en_conflicto_bloqueo %} cal-turno--en-conflicto{% endif %}" title="{{ turno.hora|time:'H:i' }} · {{ turno.paciente }} · {{ turno.estado|etiqueta_estado }}{% if turno.sin_reconfirmar %} · Sin reconfirmar{% endif %}{% if turno.en_conflicto_bloqueo %} · Choca con un bloqueo{% endif %}{% if turno.serie %} · {{ turno.serie.etiqueta_sesion }}{% endif %}">{% include "turnos/_estado_icono.html" with estado=turno.estado %}{% if turno.sin_reconfirmar %}<span aria-hidden="true">⚠</span><span class="visually-hidden">Sin reconfirmar: </span>{% endif %}{% if turno.en_conflicto_bloqueo %}<span aria-hidden="true">!</span><span class="visually-hidden">Choca con un bloqueo: </span>{% endif %}{% if turno.cobro_para_confirmar %}{% if turno.cobro_pagado %}<span aria-hidden="true">$✓</span><span class="visually-hidden">Pagado: </span>{% elif turno.estado == 'pendiente' %}<span aria-hidden="true">$</span><span class="visually-hidden">Pago pendiente: </span>{% endif %}{% endif %}{% if turno.serie %}<span class="cal-serie" aria-hidden="true">↻</span><span class="visually-hidden">{{ turno.serie.etiqueta_sesion }}: </span>{% endif %}<strong>{{ turno.hora|time:"H:i" }}</strong> {{ turno.paciente }}</a>
                       </li>
                     {% endfor %}
                   </ul>

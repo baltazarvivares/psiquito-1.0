@@ -702,6 +702,13 @@ class Turno(models.Model):
     # que esta marca la saca de ``services.turnos_reales``: no aparece en las
     # listas, el resumen, el análisis ni "Mis turnos".
     retencion_liberada = models.BooleanField(default=False)
+    # "Cobrar para confirmar": turno que agendó el profesional y que queda
+    # "pendiente" (sin confirmar) hasta que el paciente lo paga por Mercado
+    # Pago; al aprobarse el pago pasa a "confirmado". No retiene ni libera el
+    # horario (es un turno real desde el principio): si no se paga, sigue
+    # sin confirmar. Nunca en series ni en reservas públicas (ver
+    # docs/PAGOS.md, "Cobrar para confirmar").
+    cobro_para_confirmar = models.BooleanField(default=False)
     # Sesión generada por una serie recurrente. Editar el turno lo cambia
     # solo a él (queda como excepción, sigue perteneciendo a la serie).
     serie = models.ForeignKey(

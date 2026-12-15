@@ -1,0 +1,21 @@
+{# Política de cancelación del profesional + casilla "Leí y acepto" (antes de pagar). Recibe `politica` y `form` (AceptarPoliticaForm). #}
+<section class="politica-cancelacion" aria-labelledby="titulo-politica">
+  <h3 id="titulo-politica">Política de cancelación</h3>
+  <div class="politica-cancelacion__texto">{{ politica|linebreaks }}</div>
+</section>
+
+{# El error se muestra una sola vez, ligado al checkbox; tras un POST inválido el foco va al checkbox (autofocus) y el lector de pantalla lee la descripción. #}
+<div class="field">
+  <label class="aceptar-politica" for="{{ form.acepta_politica.id_for_label }}">
+    <input type="checkbox"
+           name="{{ form.acepta_politica.html_name }}"
+           id="{{ form.acepta_politica.id_for_label }}"
+           required
+           {% if form.acepta_politica.value %}checked{% endif %}
+           {% if form.acepta_politica.errors %}aria-invalid="true" aria-describedby="{{ form.acepta_politica.auto_id }}-error" autofocus{% endif %}>
+    <span>{{ form.acepta_politica.label }}</span>
+  </label>
+  {% if form.acepta_politica.errors %}
+    <div class="field-error" id="{{ form.acepta_politica.auto_id }}-error">{{ form.acepta_politica.errors|first }}</div>
+  {% endif %}
+</div>

@@ -7,7 +7,7 @@ profesional se guardan solo cifrados (``CuentaMercadoPago``).
 """
 
 from datetime import timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -74,6 +74,10 @@ class ConfiguracionCobro(models.Model):
     )
     # Texto que ve el paciente antes de pagar (reintegros, cancelaciones).
     politica_cancelacion = models.TextField(blank=True)
+    # Valor inicial de "Cobro" al agendar un turno a mano ("Cobrar para
+    # confirmar", ``Turno.cobro_para_confirmar``). No cambia nada de las
+    # reservas online (esas dependen de ``modo``).
+    cobrar_turnos_del_profesional = models.BooleanField(default=False)
     actualizado_en = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -103,9 +107,18 @@ class ConfiguracionCobro(models.Model):
         ``None`` means nothing is charged: mode "sin_pago", a missing
         amount/percentage, or a result of zero or less. A fixed deposit is
         capped at the price (unless the price is 0: then the deposit itself);
-        a percentage is rounded half-up to cents.
+        a percentage is rounded half-up to cents. A price that is not a
+        finite number, or an amount too large to round to cents, also gives
+        ``None`` (never ``InvalidOperation``: it runs on form renders).
         """
-        precio = Decimal(str(precio or 0))
+        try:
+            return self._monto_a_cobrar(Decimal(str(precio or 0)))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+
+    def _monto_a_cobrar(self, precio):
+        if not precio.is_finite():
+            return None
         if self.modo == self.MODO_SENA_FIJA:
             if self.monto_fijo is None:
                 return None

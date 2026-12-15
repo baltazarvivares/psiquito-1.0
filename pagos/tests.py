@@ -1136,7 +1136,7 @@ class PantallaPagarTests(_PagoPendienteMixin, TestCase):
         self.assertContains(respuesta, 'role="alert"')
         self.assertContains(respuesta, "Mercado Pago no responde")
         # Se puede reintentar desde la misma pantalla.
-        self.assertContains(respuesta, "con Mercado Pago</button>")
+        self.assertContains(respuesta, '<button type="submit" class="btn-mp">')
 
     def test_error_permanente_de_mp_muestra_mensaje_sin_500(self):
         self.client.force_login(self.paciente)
@@ -1168,7 +1168,7 @@ class PantallaPagarTests(_PagoPendienteMixin, TestCase):
         respuesta = self.client.post(self.url, {"acepta_politica": "on"})
         self.assertEqual(respuesta.status_code, 200)
         self.assertContains(respuesta, "La reserva venció")
-        self.assertNotContains(respuesta, "con Mercado Pago</button>")
+        self.assertNotContains(respuesta, 'class="btn-mp"')
         self.crear.assert_not_called()
 
     def test_en_proceso_aprobado_o_vencido_muestra_el_estado_sin_boton(self):
@@ -1193,7 +1193,7 @@ class PantallaPagarTests(_PagoPendienteMixin, TestCase):
     def test_mis_turnos_tiene_el_boton_pagar_sin_token(self):
         self.client.force_login(self.paciente)
         respuesta = self.client.get(reverse("turnos:agenda"))
-        self.assertContains(respuesta, "Pagar ahora")
+        self.assertContains(respuesta, "Pagar $ 5.000 con Mercado Pago")
         self.assertContains(respuesta, f'href="{self.url}"')
 
 
@@ -2582,9 +2582,10 @@ class PanelPagosFiltrosTests(_PanelPagosMixin, TestCase):
 
     def test_paginas_del_profesional_con_contador_tienen_tope_de_consultas(self):
         # Detalle del pago (7 hoy, con la cuenta de MP que lo cobró) e inicio de
-        # la agenda (12 hoy, con la nav y el aviso de pagos): el contador es una
-        # sola consulta en ambas.
-        for url, tope in ((self._url_detalle(), 7), (reverse("turnos:agenda"), 12)):
+        # la agenda (13 hoy, con la nav, el aviso de pagos y la configuración de
+        # cobro + cuenta de MP del "Cobro" del alta rápida, en una consulta): el
+        # contador es una sola consulta en ambas.
+        for url, tope in ((self._url_detalle(), 7), (reverse("turnos:agenda"), 13)):
             with self.subTest(url=url):
                 with CaptureQueriesContext(connection) as capturadas:
                     respuesta = self.client.get(url)
@@ -3865,6 +3866,80 @@ class ClienteOAuthMPTests(SimpleTestCase):
         self._assert_sin_secretos([str(ctx.exception), *logs.output])
 
 
+@override_settings(**MARKETPLACE)
+class PerfilUsuarioMPTests(SimpleTestCase):
+    """``mp.perfil_usuario`` (``GET /users/me``) with the SDK mocked."""
+
+    def setUp(self):
+        parche = mock.patch("pagos.mp._sdk")
+        self.sdk = parche.start()()
+        self.addCleanup(parche.stop)
+        self.get = self.sdk.user.return_value.get
+
+    def test_tags_con_y_sin_test_user(self):
+        casos = (
+            ({"id": 123456789, "tags": ["normal", "test_user", "user_info_verified"]}, True),
+            ({"id": "123456789", "tags": ["normal", "user_info_verified"]}, False),
+            ({"id": 123456789}, False),
+            ({"id": 123456789, "tags": None}, False),
+            ({"id": 123456789, "tags": "test_user"}, False),
+        )
+        for cuerpo, es_prueba in casos:
+            with self.subTest(cuerpo=cuerpo):
+                self.get.return_value = _respuesta(200, {
+                    **cuerpo, "email": "vendedor@example.com", "nickname": "TESTUSER1",
+                })
+                self.get.reset_mock()
+                self.assertEqual(
+                    mp.perfil_usuario(TOKEN_QUE_SE_NOTA),
+                    {"id": "123456789", "es_prueba": es_prueba},
+                )
+                self.get.assert_called_once()
+                opciones = self.get.call_args.args[0]
+                self.assertEqual(opciones.access_token, TOKEN_QUE_SE_NOTA)
+                self.assertEqual(opciones.connection_timeout, mp.TIMEOUT_SEGUNDOS)
+
+    def test_id_invalido_es_error_permanente(self):
+        for user_id in ("abc", True, None, "1" * 40, {"id": 1}, ""):
+            with self.subTest(user_id=user_id):
+                self.get.return_value = _respuesta(200, {"id": user_id, "tags": ["test_user"]})
+                with self.assertLogs("pagos", "ERROR"), \
+                        self.assertRaises(mp.ErrorMPPermanente) as ctx:
+                    mp.perfil_usuario(TOKEN_QUE_SE_NOTA)
+                self.assertEqual(ctx.exception.codigo, mp.CODIGO_RESPUESTA_INCOMPLETA)
+
+    def test_errores_http_y_de_red_sin_el_token(self):
+        casos = (
+            (_respuesta(401, {"message": f"invalid token {TOKEN_QUE_SE_NOTA}"}),
+             mp.ErrorMPPermanente),
+            (_respuesta(500, {"message": "boom"}), mp.ErrorMPTransitorio),
+            (_respuesta(429, {"message": "too many"}), mp.ErrorMPTransitorio),
+            (requests.Timeout(f"timeout {TOKEN_QUE_SE_NOTA}"), mp.ErrorMPTransitorio),
+        )
+        for respuesta, clase in casos:
+            with self.subTest(clase=clase.__name__, respuesta=str(respuesta)[:30]):
+                if isinstance(respuesta, Exception):
+                    self.get.side_effect, self.get.return_value = respuesta, None
+                else:
+                    self.get.side_effect, self.get.return_value = None, respuesta
+                with self.assertLogs("pagos", "WARNING") as logs:
+                    with self.assertRaises(clase) as ctx:
+                        mp.perfil_usuario(TOKEN_QUE_SE_NOTA)
+                self.assertIsNone(ctx.exception.__cause__)
+                for texto in (str(ctx.exception), *logs.output):
+                    self.assertNotIn(TOKEN_QUE_SE_NOTA, texto)
+
+    def test_sin_token_o_sin_marketplace_no_llama(self):
+        for token in ("", None, "   "):
+            with self.subTest(token=token), self.assertRaises(mp.ErrorMPPermanente):
+                mp.perfil_usuario(token)
+        with override_settings(MP_MARKETPLACE_CONFIGURADO=False), \
+                self.assertRaises(mp.ErrorMPPermanente) as ctx:
+            mp.perfil_usuario(TOKEN_QUE_SE_NOTA)
+        self.assertEqual(ctx.exception.codigo, mp.CODIGO_NO_CONFIGURADO)
+        self.assertFalse(self.sdk.mock_calls)
+
+
 class _CuentaMPMixin(_ActoresMixin):
     def _crear_cuenta(
         self, psicologo=None, mp_user_id="123456789", vence_en_dias=150,
@@ -3898,6 +3973,11 @@ class VinculacionTests(_CuentaMPMixin, TestCase):
         self.url_config = reverse("pagos:configuracion_cobro")
         parche = mock.patch("pagos.mp.intercambiar_codigo", return_value=_datos_token())
         self.intercambiar = parche.start()
+        self.addCleanup(parche.stop)
+        parche = mock.patch(
+            "pagos.mp.perfil_usuario", return_value={"id": "123456789", "es_prueba": True}
+        )
+        self.perfil = parche.start()
         self.addCleanup(parche.stop)
 
     def _iniciar(self):
@@ -4045,27 +4125,139 @@ class VinculacionTests(_CuentaMPMixin, TestCase):
         self._assert_sin_secretos(logs.output, extra=(state,))
         self.intercambiar.assert_not_called()
 
-    def test_live_mode_incoherente_con_el_entorno(self):
-        casos = (
-            ("prueba", True, cuentas.MENSAJE_LIVE_MODE_PRUEBA),
-            ("produccion", False, cuentas.MENSAJE_LIVE_MODE_PRODUCCION),
-            ("prueba", None, cuentas.MENSAJE_LIVE_MODE_DESCONOCIDO),
-        )
-        for entorno, live_mode, mensaje in casos:
-            with self.subTest(entorno=entorno, live_mode=live_mode), \
-                    override_settings(MP_ENTORNO=entorno):
-                self.intercambiar.return_value = _datos_token(live_mode=live_mode)
-                self._iniciar()
-                respuesta = self._callback(code=CODE_QUE_SE_NOTA, state=self._state())
-                self.assertIn(mensaje, _mensajes(respuesta))
-                self.assertFalse(CuentaMercadoPago.objects.exists())
+    def _vincular(self, entorno, live_mode, perfil=None, perfil_error=None):
+        """Run a whole link in ``entorno``; return ``(mensajes, logs.output)``."""
+        self.intercambiar.return_value = _datos_token(live_mode=live_mode)
+        self.perfil.reset_mock()
+        self.perfil.return_value = perfil
+        self.perfil.side_effect = perfil_error
+        with override_settings(MP_ENTORNO=entorno), \
+                self.assertLogs("pagos", "DEBUG") as logs:
+            logging.getLogger("pagos").debug("inicio")
+            self._iniciar()
+            respuesta = self._callback(code=CODE_QUE_SE_NOTA, state=self._state())
+        return _mensajes(respuesta), logs.output
 
-    @override_settings(MP_ENTORNO="produccion")
-    def test_produccion_acepta_live_mode_true(self):
-        self.intercambiar.return_value = _datos_token(live_mode=True)
-        self._iniciar()
-        self._callback(code=CODE_QUE_SE_NOTA, state=self._state())
-        self.assertTrue(CuentaMercadoPago.objects.get().live_mode)
+    def _assert_rechazo(self, mensajes, logs, mensaje, live_mode, test_user):
+        self.assertIn(mensaje, mensajes)
+        self.assertFalse(CuentaMercadoPago.objects.exists())
+        rechazo = [linea for linea in logs if "tipo de cuenta" in linea]
+        self.assertEqual(len(rechazo), 1, logs)
+        self.assertIn(f"profesional {self.psicologo.pk} ", rechazo[0])
+        self.assertIn(f"live_mode={live_mode}", rechazo[0])
+        self.assertIn(f"test_user={test_user}", rechazo[0])
+        self.assertIn("token=APP_USR)", rechazo[0])
+        self._assert_sin_secretos(logs)
+
+    def test_prueba_live_mode_false_acepta_sin_consultar_el_perfil(self):
+        mensajes, _logs = self._vincular("prueba", False)
+        self.assertIn(pagos_views.MENSAJE_VINCULACION_OK, mensajes)
+        self.perfil.assert_not_called()
+        self.assertFalse(CuentaMercadoPago.objects.get().live_mode)
+
+    def test_prueba_live_mode_true_o_none_con_test_user_acepta(self):
+        for live_mode in (True, None):
+            with self.subTest(live_mode=live_mode):
+                CuentaMercadoPago.objects.all().delete()
+                mensajes, _logs = self._vincular(
+                    "prueba", live_mode, perfil={"id": "123456789", "es_prueba": True}
+                )
+                self.assertIn(pagos_views.MENSAJE_VINCULACION_OK, mensajes)
+                self.perfil.assert_called_once_with(ACCESS_NUEVO)
+                cuenta = CuentaMercadoPago.objects.get()
+                # Se guarda lo que decidió el perfil (cuenta de prueba -> False),
+                # también si el canje dijo live_mode=True.
+                self.assertIs(cuenta.live_mode, False)
+
+    def test_prueba_live_mode_true_o_none_sin_test_user_rechaza(self):
+        for live_mode in (True, None):
+            with self.subTest(live_mode=live_mode):
+                mensajes, logs = self._vincular(
+                    "prueba", live_mode, perfil={"id": "123456789", "es_prueba": False}
+                )
+                self.perfil.assert_called_once_with(ACCESS_NUEVO)
+                self._assert_rechazo(
+                    mensajes, logs, cuentas.MENSAJE_LIVE_MODE_PRUEBA, live_mode, False
+                )
+
+    def test_produccion_live_mode_false_rechaza_sin_consultar_el_perfil(self):
+        mensajes, logs = self._vincular("produccion", False)
+        self.perfil.assert_not_called()
+        self._assert_rechazo(
+            mensajes, logs, cuentas.MENSAJE_LIVE_MODE_PRODUCCION, False, "sin consultar"
+        )
+
+    def test_produccion_live_mode_true_o_none_con_test_user_rechaza(self):
+        for live_mode in (True, None):
+            with self.subTest(live_mode=live_mode):
+                mensajes, logs = self._vincular(
+                    "produccion", live_mode, perfil={"id": "123456789", "es_prueba": True}
+                )
+                self.perfil.assert_called_once_with(ACCESS_NUEVO)
+                self._assert_rechazo(
+                    mensajes, logs, cuentas.MENSAJE_LIVE_MODE_PRODUCCION, live_mode, True
+                )
+
+    def test_produccion_live_mode_true_o_none_sin_test_user_acepta(self):
+        for live_mode in (True, None):
+            with self.subTest(live_mode=live_mode):
+                CuentaMercadoPago.objects.all().delete()
+                mensajes, _logs = self._vincular(
+                    "produccion", live_mode, perfil={"id": "123456789", "es_prueba": False}
+                )
+                self.assertIn(pagos_views.MENSAJE_VINCULACION_OK, mensajes)
+                self.perfil.assert_called_once_with(ACCESS_NUEVO)
+                # None se reemplaza por el deducido (cuenta real -> True).
+                self.assertIs(CuentaMercadoPago.objects.get().live_mode, True)
+
+    def test_perfil_de_otro_usuario_rechaza(self):
+        for entorno, es_prueba in (("prueba", True), ("produccion", False)):
+            with self.subTest(entorno=entorno):
+                mensajes, logs = self._vincular(
+                    entorno, None, perfil={"id": "999", "es_prueba": es_prueba}
+                )
+                # Un solo warning (el de rechazo), sin el tag del perfil ajeno.
+                self.assertEqual(
+                    [linea for linea in logs if linea.startswith("WARNING")],
+                    [linea for linea in logs if "tipo de cuenta" in linea],
+                )
+                self._assert_rechazo(
+                    mensajes, logs, cuentas.MENSAJE_LIVE_MODE_DESCONOCIDO, None, "id distinto"
+                )
+
+    def test_falla_al_consultar_el_perfil_rechaza_con_mensaje_controlado(self):
+        casos = (
+            (mp.ErrorMPTransitorio(f"timeout {ACCESS_NUEVO}"), cuentas.MENSAJE_MP_NO_RESPONDE),
+            (mp.ErrorMPPermanente("x", status=401), cuentas.MENSAJE_LIVE_MODE_DESCONOCIDO),
+            (mp.ErrorMPPermanente("x", codigo=mp.CODIGO_RESPUESTA_INCOMPLETA),
+             cuentas.MENSAJE_LIVE_MODE_DESCONOCIDO),
+        )
+        for error, mensaje in casos:
+            with self.subTest(error=type(error).__name__, mensaje=mensaje):
+                mensajes, logs = self._vincular("prueba", None, perfil_error=error)
+                self._assert_rechazo(mensajes, logs, mensaje, None, "error")
+
+    def test_log_de_rechazo_solo_clasifica_el_token(self):
+        casos = (
+            ("TEST-3333333333333333-121212-tokendeprueba0000000-123456789", "TEST"),
+            (ACCESS_NUEVO, "APP_USR"),
+            ("raro-token-sin-prefijo-conocido-0000", "otro"),
+        )
+        for token, tipo in casos:
+            with self.subTest(tipo=tipo):
+                self.intercambiar.return_value = _datos_token(
+                    live_mode=True, access_token=token
+                )
+                self.perfil.return_value = {"id": "123456789", "es_prueba": False}
+                self._iniciar()
+                with self.assertLogs("pagos", "WARNING") as logs:
+                    self._callback(code=CODE_QUE_SE_NOTA, state=self._state())
+                salida = "\n".join(logs.output)
+                self.assertIn(f"token={tipo})", salida)
+                self.assertNotIn(token, salida)
+                # Ni pedazos del token más allá del prefijo.
+                self.assertNotIn(token[-12:], salida)
+                self.assertFalse(CuentaMercadoPago.objects.exists())
 
     def test_sin_refresh_token(self):
         self.intercambiar.side_effect = mp.ErrorMPPermanente(
@@ -4074,12 +4266,15 @@ class VinculacionTests(_CuentaMPMixin, TestCase):
         self._iniciar()
         respuesta = self._callback(code=CODE_QUE_SE_NOTA, state=self._state())
         self.assertIn(cuentas.MENSAJE_SIN_REFRESH, _mensajes(respuesta))
-        # Y si llegara vacío igual (defensa en profundidad).
+        # Y si llegara vacío igual (defensa en profundidad): se rechaza antes
+        # de consultar el perfil (/users/me), aunque live_mode lo pidiera.
         self.intercambiar.side_effect = None
-        self.intercambiar.return_value = _datos_token(refresh_token="")
+        self.intercambiar.return_value = _datos_token(refresh_token="", live_mode=True)
+        self.perfil.reset_mock()
         self._iniciar()
         respuesta = self._callback(code=CODE_QUE_SE_NOTA, state=self._state())
         self.assertIn(cuentas.MENSAJE_SIN_REFRESH, _mensajes(respuesta))
+        self.perfil.assert_not_called()
         self.assertFalse(CuentaMercadoPago.objects.exists())
 
     def test_errores_de_mp_al_canjear(self):
@@ -5787,3 +5982,339 @@ class IniciarPagoCuentaBloqueadaTests(_PagoPendienteMixin, TransactionTestCase):
         self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
         self.pago.refresh_from_db()
         self.assertEqual(self.pago.mp_collector_id, VENDEDOR)
+
+
+# --- "Cobrar para confirmar": turnos que agenda el profesional ---
+
+from turnos import services as turnos_services  # noqa: E402
+
+
+@override_settings(
+    MP_HABILITADO=True,
+    SITE_URL="https://psiquito.example.com",
+    MP_STATEMENT_DESCRIPTOR="PSIQUITO",
+)
+class CobrarParaConfirmarPagosTests(_NotificacionesMPMixin, TestCase):
+    """A staff "pendiente" appointment with ``cobro_para_confirmar`` (5000 deposit)."""
+
+    def setUp(self):
+        self._crear_actores()
+        self.cuenta_mp = self._vincular_cuenta()
+        self.config = ConfiguracionCobro.objects.create(
+            psicologo=self.psicologo, modo=ConfiguracionCobro.MODO_SENA_FIJA,
+            monto_fijo=Decimal("5000"),
+        )
+        self.turno = self._crear_turno(cobro_para_confirmar=True)
+        self.pago = turnos_services.preparar_pago_para_confirmar(self.turno)
+        self.instante_mp = timezone.now()
+
+    def _refrescar(self):
+        self.turno.refresh_from_db()
+        self.pago.refresh_from_db()
+
+    def _procesar_con_mails(self, datos):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self._procesar(datos)
+
+    def test_campos_nuevos_por_defecto_apagados(self):
+        otro = self._crear_turno(hora=time(12, 0))
+        self.assertFalse(otro.cobro_para_confirmar)
+        config = ConfiguracionCobro(psicologo=self.psicologo)
+        self.assertFalse(config.cobrar_turnos_del_profesional)
+
+    def test_el_pago_se_crea_al_ir_a_pagar_con_el_monto_de_la_configuracion(self):
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+        self.assertEqual(self.pago.monto, Decimal("5000.00"))
+        self.assertEqual(self.pago.psicologo_id, self.psicologo.pk)
+        self._refrescar()
+        # Sigue siendo un turno "Sin confirmar", sin retención.
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertIsNone(self.turno.retenido_hasta)
+        # Otro intento reutiliza el mismo pago aunque cambie la configuración.
+        self.config.monto_fijo = Decimal("8000")
+        self.config.save()
+        otra_vez = turnos_services.preparar_pago_para_confirmar(self.turno)
+        self.assertEqual(otra_vez.pk, self.pago.pk)
+        self.assertEqual(Pago.objects.count(), 1)
+
+    def test_turno_ya_pagado_o_sin_cobro_no_prepara_pago(self):
+        Pago.objects.filter(pk=self.pago.pk).update(estado=Pago.ESTADO_APROBADO)
+        with self.assertRaises(turnos_services.CobroParaConfirmarNoDisponible):
+            turnos_services.preparar_pago_para_confirmar(self.turno)
+        sin_cobro = self._crear_turno(hora=time(12, 0))
+        with self.assertRaises(turnos_services.CobroParaConfirmarNoDisponible):
+            turnos_services.preparar_pago_para_confirmar(sin_cobro)
+
+    def test_profesional_sin_cuenta_no_prepara_pago(self):
+        otro = self._crear_turno(hora=time(12, 0), cobro_para_confirmar=True)
+        self.cuenta_mp.delete()
+        with self.assertRaises(turnos_services.CobroParaConfirmarNoDisponible) as ctx:
+            turnos_services.preparar_pago_para_confirmar(otro)
+        self.assertIn("no puede recibir pagos online", str(ctx.exception))
+
+    def test_preferencia_vence_al_empezar_el_turno(self):
+        datos = datos_preferencia(self.pago, self.turno, vendedor=VENDEDOR)
+        inicio = timezone.make_aware(datetime.combine(self.turno.fecha, self.turno.hora))
+        self.assertEqual(datos["expiration_date_to"], inicio.isoformat(timespec="milliseconds"))
+        self.assertTrue(datos["expires"])
+        self.assertIn(f"vendedor={VENDEDOR}", datos["notification_url"])
+        clave = pagos_services.clave_idempotencia_preferencia(self.pago, VENDEDOR, self.turno)
+        self.assertTrue(clave.endswith("-203001071000"))
+
+    def test_iniciar_pago_crea_la_preferencia_con_el_token_del_profesional(self):
+        with mock.patch(
+            "pagos.services.mp.crear_preferencia", return_value=("123-abc", INIT_POINT)
+        ) as crear:
+            self.assertEqual(iniciar_pago(self.pago), INIT_POINT)
+        self.assertEqual(crear.call_args.kwargs["access_token"], TOKEN_QUE_SE_NOTA)
+        self._refrescar()
+        self.assertEqual(self.pago.mp_collector_id, VENDEDOR)
+        self.assertEqual(self.pago.comision, pagos_services.calcular_comision(Decimal("5000")))
+
+    def test_turno_que_ya_empezo_no_se_puede_pagar(self):
+        ahora = timezone.make_aware(datetime.combine(self.turno.fecha, self.turno.hora))
+        self.assertEqual(
+            pagos_services.motivo_no_pagable(self.turno, self.pago, ahora),
+            pagos_services.MENSAJE_TURNO_YA_EMPEZO,
+        )
+
+    def test_aprobado_confirma_el_turno_y_avisa(self):
+        self.pago.mp_preference_id = "pref-1"
+        self.pago.save(update_fields=["mp_preference_id"])
+        resultado = self._procesar_con_mails(self._datos_mp())
+        self.assertEqual(resultado, conciliacion.RESULTADO_CONFIRMADO)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
+        asuntos = [m.subject for m in mail.outbox]
+        self.assertEqual(len(asuntos), 2)
+        (al_profesional,) = [m for m in mail.outbox if self.psicologo.email in m.to]
+        self.assertIn("pagó su turno", al_profesional.subject)
+        self.assertIn("quedó confirmado", al_profesional.subject)
+        self.assertNotIn("agenda online", al_profesional.body)
+        (al_paciente,) = self._mails_paciente()
+        self.assertIn("quedó confirmado", al_paciente.subject)
+        self.assertIn("Tu pago se acreditó", al_paciente.body)
+        # Repetida: idempotente, sin otro mail.
+        self.assertEqual(
+            self._procesar_con_mails(self._datos_mp()), conciliacion.RESULTADO_SIN_CAMBIOS
+        )
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_rechazado_sigue_sin_confirmar_y_se_puede_reintentar(self):
+        self.assertEqual(
+            self._procesar(self._datos_mp("rejected")), conciliacion.RESULTADO_ACTUALIZADO
+        )
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_RECHAZADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertIsNone(pagos_services.motivo_no_pagable(self.turno, self.pago))
+        self.assertEqual(
+            turnos_services.preparar_pago_para_confirmar(self.turno).pk, self.pago.pk
+        )
+
+    def test_cancelado_en_mp_queda_reintentable(self):
+        self._procesar(self._datos_mp("cancelled"))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_CANCELADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertIsNone(pagos_services.motivo_no_pagable(self.turno, self.pago))
+
+    def test_turno_cancelado_y_pago_aprobado_queda_a_devolver(self):
+        Turno.objects.filter(pk=self.turno.pk).update(estado=Turno.ESTADO_CANCELADO)
+        with self.assertLogs("pagos", "WARNING"):
+            resultado = self._procesar_con_mails(self._datos_mp())
+        self.assertEqual(resultado, conciliacion.RESULTADO_A_DEVOLVER)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_A_DEVOLVER)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CANCELADO)
+        self.assertEqual(mail.outbox, [])
+
+    def test_reconciliar_confirma_igual_que_el_webhook(self):
+        self.pago.mp_preference_id = "pref-1"
+        self.pago.save(update_fields=["mp_preference_id"])
+        with mock.patch("pagos.mp.buscar_pagos", return_value=[self._datos_mp()]):
+            with self.captureOnCommitCallbacks(execute=True):
+                call_command("reconciliar_pagos", stdout=StringIO(), stderr=StringIO())
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
+
+    def test_limpiar_retenciones_no_toca_estos_turnos(self):
+        call_command("limpiar_retenciones", stdout=StringIO())
+        self._refrescar()
+        self.assertEqual(self.turno.estado, Turno.ESTADO_PENDIENTE)
+        self.assertFalse(self.turno.retencion_liberada)
+        self.assertEqual(self.pago.estado, Pago.ESTADO_PENDIENTE)
+
+    def test_regresion_turno_comun_pendiente_sigue_ya_confirmado(self):
+        comun = self._crear_turno(hora=time(12, 0))
+        resultado, _turno = turnos_services.confirmar_turno_pagado(comun)
+        self.assertEqual(resultado, turnos_services.PAGO_TURNO_YA_CONFIRMADO)
+        comun.refresh_from_db()
+        self.assertEqual(comun.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_reprogramar_descarta_la_preferencia_guardada(self):
+        Pago.objects.filter(pk=self.pago.pk).update(
+            mp_preference_id="pref-1", mp_init_point=INIT_POINT
+        )
+        turnos_services.guardar_turno_con_paciente(
+            self.psicologo,
+            {
+                "fecha": date(2030, 1, 8), "hora": time(10, 0),
+                "modalidad": Turno.MODALIDAD_VIRTUAL, "estado": Turno.ESTADO_PENDIENTE,
+                "precio": Decimal("20000"), "cobro_para_confirmar": True,
+            },
+            instancia=self.turno,
+        )
+        self._refrescar()
+        self.assertEqual((self.pago.mp_preference_id, self.pago.mp_init_point), ("", ""))
+        self.assertTrue(
+            self._eventos(detalle=pagos_services.DETALLE_PREFERENCIA_DESCARTADA).exists()
+        )
+
+    def _guardar_sin_cobro(self, estado=Turno.ESTADO_PENDIENTE):
+        return turnos_services.guardar_turno_con_paciente(
+            self.psicologo,
+            {
+                "fecha": self.turno.fecha, "hora": self.turno.hora,
+                "modalidad": Turno.MODALIDAD_VIRTUAL, "estado": estado,
+                "precio": Decimal("20000"), "cobro_para_confirmar": False,
+            },
+            instancia=self.turno,
+        )
+
+    def test_no_se_quita_el_cobro_con_un_link_de_pago_vivo(self):
+        for estado_pago in (Pago.ESTADO_PENDIENTE, Pago.ESTADO_RECHAZADO, Pago.ESTADO_CANCELADO):
+            with self.subTest(estado_pago=estado_pago):
+                Pago.objects.filter(pk=self.pago.pk).update(
+                    estado=estado_pago, mp_preference_id="pref-1", mp_init_point=INIT_POINT
+                )
+                with self.assertRaisesMessage(
+                    turnos_services.CobroParaConfirmarNoDisponible, "link de pago"
+                ):
+                    self._guardar_sin_cobro()
+                self._refrescar()
+                self.assertTrue(self.turno.cobro_para_confirmar)
+
+    def test_link_vivo_permite_cancelar_o_confirmar_a_mano(self):
+        Pago.objects.filter(pk=self.pago.pk).update(mp_preference_id="pref-1")
+        for estado in (Turno.ESTADO_CONFIRMADO, Turno.ESTADO_CANCELADO):
+            with self.subTest(estado=estado), transaction.atomic():
+                turno = self._guardar_sin_cobro(estado)
+                self.assertEqual(turno.estado, estado)
+                self.assertFalse(turno.cobro_para_confirmar)
+                transaction.set_rollback(True)
+
+    def test_sin_preferencia_o_turno_pasado_se_puede_quitar_el_cobro(self):
+        # El pago existe pero nunca se creó la preferencia: no hay link vivo.
+        turno = self._guardar_sin_cobro()
+        self.assertFalse(turno.cobro_para_confirmar)
+        # Con preferencia, pero el turno ya empezó (la preferencia venció).
+        Turno.objects.filter(pk=self.turno.pk).update(cobro_para_confirmar=True)
+        Pago.objects.filter(pk=self.pago.pk).update(mp_preference_id="pref-1")
+        self.turno.refresh_from_db()
+        inicio = timezone.make_aware(datetime.combine(self.turno.fecha, self.turno.hora))
+        self.assertFalse(turnos_services.tiene_link_de_pago_activo(self.turno, inicio))
+        self.assertTrue(
+            turnos_services.tiene_link_de_pago_activo(self.turno, inicio - timedelta(minutes=1))
+        )
+
+    def test_defensa_pago_aprobado_de_un_turno_al_que_le_quitaron_el_cobro(self):
+        # Llegó a pasar (p. ej. un link descartado al mover el turno): se
+        # confirma igual, vuelve a "cobrar para confirmar" y se avisa.
+        self.pago.mp_preference_id = "pref-1"
+        self.pago.save(update_fields=["mp_preference_id"])
+        Turno.objects.filter(pk=self.turno.pk).update(cobro_para_confirmar=False)
+        with self.assertLogs("pagos", "WARNING"):
+            resultado = self._procesar_con_mails(self._datos_mp())
+        self.assertEqual(resultado, conciliacion.RESULTADO_CONFIRMADO)
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
+        self.assertTrue(self.turno.cobro_para_confirmar)
+        (al_profesional,) = [m for m in mail.outbox if self.psicologo.email in m.to]
+        self.assertIn("pagó su turno", al_profesional.subject)
+
+    def test_pago_sobre_turno_confirmado_a_mano_avisa_al_profesional_una_vez(self):
+        self.pago.mp_preference_id = "pref-1"
+        self.pago.save(update_fields=["mp_preference_id"])
+        # El profesional lo confirmó a mano (y quitó el cobro) con el link vivo.
+        turno = self._guardar_sin_cobro(Turno.ESTADO_CONFIRMADO)
+        self.assertEqual(turno.estado, Turno.ESTADO_CONFIRMADO)
+        with self.assertLogs("pagos", "INFO") as logs:
+            resultado = self._procesar_con_mails(self._datos_mp())
+        self.assertEqual(resultado, conciliacion.RESULTADO_ACTUALIZADO)
+        self.assertTrue(any("ya estaba confirmado" in linea for linea in logs.output))
+        self._refrescar()
+        self.assertEqual(self.pago.estado, Pago.ESTADO_APROBADO)
+        self.assertEqual(self.turno.estado, Turno.ESTADO_CONFIRMADO)
+        (aviso,) = mail.outbox
+        self.assertEqual(aviso.to, [self.psicologo.email])
+        self.assertRegex(aviso.subject, r"Entró un pago de \$\s5\.000 por Mercado Pago")
+        self.assertIn(f"del {self.turno.fecha:%d/%m} de {self.paciente}", aviso.subject)
+        self.assertIn("ya estaba confirmado", aviso.subject)
+        # Reintento del webhook: sin otro mail.
+        self._procesar_con_mails(self._datos_mp())
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_defensa_no_aplica_a_pagos_adicionales_ni_sin_pago(self):
+        Turno.objects.filter(pk=self.turno.pk).update(cobro_para_confirmar=False)
+        Pago.objects.filter(pk=self.pago.pk).update(es_adicional=True)
+        resultado, turno = turnos_services.confirmar_turno_pagado(self.turno, self.pago)
+        self.assertEqual(resultado, turnos_services.PAGO_TURNO_YA_CONFIRMADO)
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+
+
+@override_settings(MP_HABILITADO=True)
+class BotonMercadoPagoTests(_PagoPendienteMixin, TestCase):
+    def setUp(self):
+        self._crear_reserva_pendiente()
+        self.client.force_login(self.paciente)
+
+    def test_pantalla_de_pago_usa_el_boton_de_mercado_pago(self):
+        respuesta = self.client.get(reverse("pagos:pagar", args=[self.turno.uuid]))
+        contenido = respuesta.content.decode()
+        self.assertIn('<button type="submit" class="btn-mp">', contenido)
+        self.assertRegex(contenido, r"Pagar \$\s5\.000 con Mercado Pago")
+        self.assertIn("el turno del 07/01/2030 a las 10:00 hs", contenido)
+        self.assertIn("Vas a ir al sitio seguro de Mercado Pago para pagar.", contenido)
+        # El logo es decorativo y no rompe nada si falta el archivo.
+        self.assertIn('alt=""', contenido)
+        self.assertIn("pagos/img/mercadopago.svg", contenido)
+        self.assertIn('onerror="this.hidden=true"', contenido)
+
+    def test_mis_turnos_muestra_el_boton_como_link(self):
+        respuesta = self.client.get(reverse("turnos:agenda"))
+        url = reverse("pagos:pagar", args=[self.turno.uuid])
+        self.assertContains(respuesta, f'<a href="{url}" class="btn-mp">')
+        self.assertContains(respuesta, "con Mercado Pago")
+
+
+class ConfiguracionCobrarTurnosDelProfesionalTests(_ActoresMixin, TestCase):
+    def setUp(self):
+        self._crear_actores()
+        self.client.force_login(self.psicologo)
+        self.url = reverse("pagos:configuracion_cobro")
+
+    def test_radio_accesible_y_se_guarda(self):
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "<legend>Turnos que creás vos</legend>", html=False)
+        self.assertContains(respuesta, "Por defecto, sin cobrar")
+        self.assertContains(respuesta, "Por defecto, cobrar para confirmar")
+        self.client.post(self.url, {
+            "modo": "sin_pago", "monto_fijo": "", "porcentaje": "",
+            "minutos_retencion": "30", "politica_cancelacion": "",
+            "cobrar_turnos_del_profesional": "True",
+        })
+        self.assertTrue(
+            ConfiguracionCobro.objects.get(psicologo=self.psicologo).cobrar_turnos_del_profesional
+        )
+        self.client.post(self.url, {
+            "modo": "sin_pago", "monto_fijo": "", "porcentaje": "",
+            "minutos_retencion": "30", "politica_cancelacion": "",
+            "cobrar_turnos_del_profesional": "False",
+        })
+        self.assertFalse(
+            ConfiguracionCobro.objects.get(psicologo=self.psicologo).cobrar_turnos_del_profesional
+        )

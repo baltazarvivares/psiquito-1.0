@@ -258,23 +258,93 @@ def _canjear_codigo(code, verifier):
         raise VinculacionFallida(MENSAJE_MP_RECHAZO) from None
 
 
-def _validar_live_mode(live_mode):
-    """``live_mode`` must match ``MP_ENTORNO`` (prueba -> False, produccion -> True)."""
-    esperado = settings.MP_ENTORNO == MP_ENTORNO_PRODUCCION
-    if live_mode is None:
-        raise VinculacionFallida(MENSAJE_LIVE_MODE_DESCONOCIDO)
-    if live_mode is not esperado:
-        raise VinculacionFallida(
-            MENSAJE_LIVE_MODE_PRODUCCION if esperado else MENSAJE_LIVE_MODE_PRUEBA
+def _tipo_de_token(access_token):
+    """Only the token's kind by prefix, for logs: ``"TEST"``, ``"APP_USR"`` or ``"otro"``."""
+    if access_token.startswith("TEST-"):
+        return "TEST"
+    if access_token.startswith("APP_USR-"):
+        return "APP_USR"
+    return "otro"
+
+
+def _rechazo_tipo_de_cuenta(psicologo, datos, test_user, mensaje):
+    """Log an account-type rejection (no token, only its kind); return the ``VinculacionFallida``.
+
+    ``test_user``: the profile's tag (True/False), ``"sin consultar"``,
+    ``"error"`` or ``"id distinto"`` (the profile is another user's).
+    """
+    logger.warning(
+        "Vinculación de MP del profesional %s rechazada por el tipo de cuenta "
+        "(MP_ENTORNO=%s, live_mode=%s, test_user=%s, token=%s).",
+        psicologo.pk, settings.MP_ENTORNO, datos["live_mode"], test_user,
+        _tipo_de_token(datos["access_token"]),
+    )
+    return VinculacionFallida(mensaje)
+
+
+def _validar_tipo_de_cuenta(psicologo, datos):
+    """The linked MP account must be a test one in "prueba" and a real one in "produccion".
+
+    ``datos`` is the code exchange's result. Returns the ``live_mode`` to
+    store. Rules:
+
+    - prueba + ``live_mode`` False -> accepted, no extra call.
+    - produccion + ``live_mode`` False -> rejected, no extra call.
+    - ``live_mode`` True or missing -> ``GET /users/me`` with the new token
+      (``mp.perfil_usuario``): its ``id`` must be the exchange's ``user_id``,
+      and the ``test_user`` tag decides (prueba needs it, produccion must
+      not have it). That tag is NOT documented by Mercado Pago: it is only
+      the fallback for when ``live_mode`` does not settle it (in the current
+      MP test scheme the app belongs to a test user and the exchange may
+      come without ``live_mode``).
+
+    When the profile was consulted, the stored ``live_mode`` is always the
+    deduced one (``not es_prueba``), never the exchange's raw value (a test
+    account may come with ``live_mode`` True). Every rejection logs one
+    warning without the token (``test_user="id distinto"`` when the
+    profile's id does not match). HTTP call:
+    must run outside any transaction or lock.
+    """
+    produccion = settings.MP_ENTORNO == MP_ENTORNO_PRODUCCION
+    live_mode = datos["live_mode"]
+    if live_mode is False:
+        if produccion:
+            raise _rechazo_tipo_de_cuenta(
+                psicologo, datos, "sin consultar", MENSAJE_LIVE_MODE_PRODUCCION
+            )
+        return False
+    try:
+        perfil = mp.perfil_usuario(datos["access_token"])
+    except mp.ErrorMP as exc:
+        mensaje = (
+            MENSAJE_MP_NO_RESPONDE
+            if isinstance(exc, mp.ErrorMPTransitorio)
+            else MENSAJE_LIVE_MODE_DESCONOCIDO
         )
+        raise _rechazo_tipo_de_cuenta(psicologo, datos, "error", mensaje) from None
+    if perfil["id"] != datos["user_id"]:
+        # Un solo warning: el tag del perfil no importa (es de otro usuario).
+        raise _rechazo_tipo_de_cuenta(
+            psicologo, datos, "id distinto", MENSAJE_LIVE_MODE_DESCONOCIDO
+        )
+    if perfil["es_prueba"] == produccion:
+        raise _rechazo_tipo_de_cuenta(
+            psicologo, datos, perfil["es_prueba"],
+            MENSAJE_LIVE_MODE_PRODUCCION if produccion else MENSAJE_LIVE_MODE_PRUEBA,
+        )
+    # Lo que decidió el perfil (no el valor crudo del canje, que pudo ser True
+    # en una cuenta de prueba).
+    return not perfil["es_prueba"]
 
 
 def completar_vinculacion(request, psicologo, code, state):
     """Finish the OAuth link (callback): check state, exchange the code, save the account.
 
     Steps: single-use state check (``_validar_state``); code exchange with
-    the PKCE verifier (outside any lock: it is an HTTP call); ``live_mode``
-    coherent with ``MP_ENTORNO``; a refresh token present. Then, under the
+    the PKCE verifier (outside any lock: it is an HTTP call); a refresh
+    token present (checked before any other call to MP); account type
+    coherent with ``MP_ENTORNO`` (``_validar_tipo_de_cuenta``, which may also
+    call MP: outside any lock too). Then, under the
     professional's lock: the MP user must not be linked to ANOTHER
     professional, and switching to a different MP account is allowed only
     when ``motivo_no_desvinculable`` is ``None`` (same rule as unlinking).
@@ -286,9 +356,10 @@ def completar_vinculacion(request, psicologo, code, state):
     if not isinstance(code, str) or not code.strip():
         raise VinculacionFallida(MENSAJE_STATE_INVALIDO)
     datos = _canjear_codigo(code.strip(), verifier)
-    _validar_live_mode(datos["live_mode"])
+    # Antes de consultar /users/me: sin refresh token no hay nada que guardar.
     if not datos["refresh_token"]:
         raise VinculacionFallida(MENSAJE_SIN_REFRESH)
+    live_mode = _validar_tipo_de_cuenta(psicologo, datos)
 
     mp_user_id = datos["user_id"]
     ahora = timezone.now()
@@ -321,7 +392,7 @@ def completar_vinculacion(request, psicologo, code, state):
             if nueva:
                 cuenta = CuentaMercadoPago(psicologo_id=psicologo.pk)
             cuenta.mp_user_id = mp_user_id
-            cuenta.live_mode = datos["live_mode"]
+            cuenta.live_mode = live_mode
             cuenta.set_tokens(
                 datos["access_token"], datos["refresh_token"], datos["expires_in"], ahora=ahora
             )

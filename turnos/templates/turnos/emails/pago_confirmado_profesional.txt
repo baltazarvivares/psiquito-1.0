@@ -1,0 +1,15 @@
+{% load formato %}{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
+
+{{ paciente }} pagó por Mercado Pago el turno que le agendaste{% if pago_monto %} ({% if pago_es_sena %}seña de{% else %}pago total de{% endif %} {{ pago_monto|pesos }}){% endif %}. Quedó confirmado: no se le pide que reconfirme su asistencia.
+
+Paciente: {{ paciente }}
+Email: {{ paciente.email }}
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs ({{ turno.duracion_minutos }} minutos)
+Modalidad: {{ turno.get_modalidad_display }}
+
+Ver el turno en tu panel:
+{{ url_turno }}
+
+Psiquito
+{% endautoescape %}

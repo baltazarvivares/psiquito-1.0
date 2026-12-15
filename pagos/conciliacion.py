@@ -33,6 +33,11 @@ Un único servicio (``procesar_pago_mp``) para el webhook y para el comando
 - Aprobado pero el turno ya no se puede confirmar (retención vencida con el
   horario tomado, turno cancelado/liberado, u otro pago del mismo turno ya
   aprobado): el pago queda "a_devolver" (la devolución es manual, P5).
+- "Cobrar para confirmar" (turno del profesional "pendiente" con
+  ``Turno.cobro_para_confirmar``): aprobado -> el turno pasa a "confirmado"
+  (``confirmar_turno_pagado``) con sus propios mails; cancelado en MP antes
+  de que empiece el turno -> "cancelado" (se puede reintentar). No tiene
+  retención: rechazado o vencido nunca libera el horario.
 - Segundo pago con dinero para un turno cuyo pago ya tiene otro pago de MP
   aprobado / en proceso / devuelto (p. ej. pagó dos veces la misma
   preferencia en dos pestañas): se crea otro ``Pago`` del mismo turno para
@@ -67,6 +72,8 @@ from .services import (
     cambiar_estado_pago,
     crear_pago_adicional,
     elegir_pago_principal,
+    es_cobro_para_confirmar,
+    inicio_del_turno,
     transicion_permitida,
 )
 
@@ -357,9 +364,27 @@ def procesar_pago_mp(datos, cuenta, origen=EventoPago.ORIGEN_WEBHOOK, ahora=None
     return resultado
 
 
-def _avisar_turno_confirmado(turno):
-    """Queue the booking emails; a failure is logged, never raised."""
+def _avisar_pago_sobre_turno_confirmado(turno, pago):
+    """Queue the professional's email (after the commit); a failure is logged, never raised."""
     try:
+        notificaciones.avisar_pago_sobre_turno_confirmado(turno, pago)
+    except Exception as exc:  # noqa: BLE001 - un mail no rompe el webhook
+        logger.error(
+            "No se pudo programar el aviso del pago %s del turno %s ya confirmado (%s).",
+            pago.pk, turno.pk, type(exc).__name__,
+        )
+
+
+def _avisar_turno_confirmado(turno):
+    """Queue the booking emails; a failure is logged, never raised.
+
+    A "cobrar para confirmar" appointment (booked by the professional) gets
+    its own emails ("X pagó y confirmó su turno"), not the public booking ones.
+    """
+    try:
+        if turno.cobro_para_confirmar:
+            notificaciones.avisar_turno_pagado_para_confirmar(turno)
+            return
         notificaciones.avisar_reserva_publica(
             turno,
             cuenta_nueva=not turno.paciente.has_usable_password(),
@@ -541,7 +566,12 @@ def _aplicar(turno_id, payment_id, datos, collector, origen, ahora):
             and turno.retenido_hasta is not None
             and turno.retenido_hasta > ahora
         )
-        nuevo = Pago.ESTADO_CANCELADO if retencion_vigente else Pago.ESTADO_VENCIDO
+        # "Cobrar para confirmar": sin retención; se puede reintentar hasta
+        # que empiece el turno.
+        cobro_vigente = es_cobro_para_confirmar(turno) and inicio_del_turno(turno) > ahora
+        nuevo = (
+            Pago.ESTADO_CANCELADO if retencion_vigente or cobro_vigente else Pago.ESTADO_VENCIDO
+        )
         return _cambiar(pago, nuevo, origen, DETALLE_CANCELADO + sufijo, campos), None
 
     if status in MP_DEVUELTOS:
@@ -731,6 +761,16 @@ def _aprobar(turno, pago, datos, campos, origen, sufijo, ahora):
         )
         if resultado_turno == PAGO_TURNO_CONFIRMADO:
             return RESULTADO_CONFIRMADO, turno
+        if not pago.es_adicional and turno is not None and turno.estado != Turno.ESTADO_PENDIENTE:
+            # El turno ya estaba confirmado (p. ej. a mano, con el link de
+            # pago todavía vivo): se avisa al profesional. Una sola vez: un
+            # reintento del webhook no vuelve a pasar a "aprobado".
+            logger.info(
+                "Pago %s aprobado para el turno %s, que ya estaba confirmado: se avisa al "
+                "profesional.",
+                pago.pk, turno.pk,
+            )
+            _avisar_pago_sobre_turno_confirmado(turno, pago)
         return RESULTADO_ACTUALIZADO, None
 
     # El turno no se pudo confirmar: el dinero hay que devolverlo (a mano).

@@ -15,7 +15,10 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
+from pagos.forms import AceptarPoliticaForm
+from pagos.models import Pago
 from pagos.services import url_pagar
+from pagos.views import iniciar_pago_y_redirigir, politica_de_cancelacion
 
 from . import analisis
 from . import calendario as cal
@@ -45,6 +48,7 @@ from .notificaciones import (
     avisar_cancelacion_paciente,
     avisar_cancelacion_por_profesional,
     avisar_cuenta_creada,
+    avisar_pago_para_confirmar,
     avisar_reprogramacion_paciente,
     avisar_reserva_publica,
     avisar_serie_agendada,
@@ -52,6 +56,7 @@ from .notificaciones import (
     url_absoluta,
 )
 from .services import (
+    ACCION_CANCELAR,
     ACCION_CONFIRMAR,
     FILTRO_SIN_OBRA_SOCIAL,
     MAX_RETENCIONES_POR_SESION,
@@ -69,10 +74,12 @@ from .services import (
     RESPUESTA_CANCELADO,
     RESPUESTA_CONFIRMADO,
     RESPUESTA_NO_APLICA,
+    RESPUESTA_REQUIERE_PAGO,
     RESPUESTA_VENCIDO,
     RESPUESTA_YA_CANCELADO,
     RESPUESTA_YA_CONFIRMADO,
     CambioNoPermitido,
+    CobroParaConfirmarNoDisponible,
     CuentaExistente,
     ObraSocialInvalida,
     ObraSocialNoDisponible,
@@ -91,6 +98,7 @@ from .services import (
     actualizar_estado_turno,
     actualizar_perfil_psicologo,
     actualizar_slug_agenda,
+    anotar_cobro_pagado,
     anotar_pago_en_proceso,
     asignar_obra_social_paciente,
     cancelar_pendiente_pago_paciente,
@@ -103,13 +111,16 @@ from .services import (
     crear_serie,
     confirmar_retencion,
     datos_agenda_paciente,
+    datos_pago_para_confirmar,
     disponibilidad_del_mes,
     disponibilidad_en_rango,
     eliminar_obra_social,
     enmascarar_email,
+    estado_cobro_turno,
     estado_respuesta_posible,
     estado_verificacion,
     filtrar_turnos_psicologo,
+    generar_token_accion,
     guardar_bloqueo,
     guardar_turno_con_paciente,
     horarios_para_reprogramar,
@@ -118,6 +129,7 @@ from .services import (
     motivo_cambio_no_permitido,
     motivo_reprogramacion_no_permitida,
     pacientes_del_psicologo,
+    preparar_pago_para_confirmar,
     previsualizar_serie,
     puede_completar_perfil,
     renombrar_obra_social,
@@ -197,7 +209,7 @@ def _build_agenda_context(
     # Inicio: turnos de hoy (todos los estados) y de los próximos 7 días
     # (sin cancelados). Solo lectura.
     hoy = timezone.localdate()
-    turnos_del_psicologo = (
+    turnos_del_psicologo = anotar_cobro_pagado(
         turnos_reales().filter(psicologo=psicologo).select_related("paciente", "serie")
     )
     turnos_hoy = turnos_del_psicologo.filter(fecha=hoy).order_by("hora")
@@ -297,9 +309,12 @@ def crear_turno(request):
                     form.cleaned_data,
                     datos_paciente=form.cleaned_data,
                 )
-                # New account without password: mail with the link to create it.
+                # New account without password: mail with the link to create
+                # it (and, with "Cobrar para confirmar", the payment link: one
+                # email, not two).
                 avisar_alta_paciente_por_profesional(turno)
         except (
+            CobroParaConfirmarNoDisponible,
             CuentaExistente,
             PacienteEmailAmbiguo,
             PacienteFueraDeCartera,
@@ -308,10 +323,15 @@ def crear_turno(request):
         ) as exc:
             form.add_error(None, str(exc))
         else:
-            messages.success(
-                request,
-                f"Turno agendado para {turno.paciente} el {turno.fecha:%d/%m/%Y} a las {turno.hora:%H:%M}.",
+            if turno.pedir_pago and form.paciente_elegido is not None:
+                avisar_pago_para_confirmar(turno)
+            mensaje = (
+                f"Turno agendado para {turno.paciente} el {turno.fecha:%d/%m/%Y} a las "
+                f"{turno.hora:%H:%M}."
             )
+            if turno.pedir_pago:
+                mensaje += " Le mandamos el link para pagarlo: al pagarlo, queda confirmado."
+            messages.success(request, mensaje)
             return redirect(next_url or reverse("turnos:agenda"))
 
     if next_url:
@@ -467,7 +487,7 @@ def editar_turno(request, id_turno):
                     form.cleaned_data,
                     instancia=turno,
                 )
-            except (TurnoEnElPasado, TurnoNoDisponible) as exc:
+            except (CobroParaConfirmarNoDisponible, TurnoEnElPasado, TurnoNoDisponible) as exc:
                 form.add_error(None, str(exc))
             else:
                 if turno.estado == Turno.ESTADO_CANCELADO:
@@ -475,7 +495,13 @@ def editar_turno(request, id_turno):
                     # ``estado_anterior`` was read under the lock: if the
                     # patient had already cancelled it, nothing is sent.
                     avisar_cancelacion_por_profesional([turno])
-                messages.success(request, "El turno fue actualizado correctamente.")
+                mensaje = "El turno fue actualizado correctamente."
+                if turno.pedir_pago:
+                    # "Cobrar para confirmar" just turned on (or the unpaid
+                    # appointment moved, which voids the old link).
+                    avisar_pago_para_confirmar(turno)
+                    mensaje += " Le mandamos al paciente el link para pagarlo."
+                messages.success(request, mensaje)
                 return _safe_redirect_back(request)
     else:
         form = EditarTurnoForm(instancia=turno, psicologo=psicologo)
@@ -1583,6 +1609,8 @@ def _url_agenda_por_id(psicologo_id):
     return reverse("turnos:agenda_publica", args=[slug]) if slug else ""
 
 
+MENSAJE_RESPUESTA_PAGADO = "Tu pago ya se acreditó y tu turno está confirmado. Te esperamos."
+
 MENSAJES_RESPUESTA = {
     RESPUESTA_CONFIRMADO: "¡Listo! Confirmaste tu asistencia. Te esperamos.",
     RESPUESTA_YA_CONFIRMADO: "Tu asistencia ya estaba confirmada. Te esperamos.",
@@ -1590,7 +1618,62 @@ MENSAJES_RESPUESTA = {
     RESPUESTA_YA_CANCELADO: "Este turno ya está cancelado.",
     RESPUESTA_VENCIDO: "Este turno ya pasó: el link no se puede usar.",
     RESPUESTA_NO_APLICA: "Este turno ya fue cerrado por el profesional: el link no se puede usar.",
+    RESPUESTA_REQUIERE_PAGO: "Para confirmar este turno tenés que pagarlo.",
 }
+
+
+def _pagar_para_confirmar(request, turno, fecha_hora):
+    """Payment page of a "cobrar para confirmar" appointment (its "confirm" link).
+
+    The signed link is enough (no login). GET shows the professional, date,
+    time, modality and the amount, the policy and the "Pagar $X con Mercado
+    Pago" button, plus "No puedo ir" (the cancel link). POST (policy
+    accepted) creates or reuses the "pendiente" ``Pago``
+    (``preparar_pago_para_confirmar``, re-checking the signed date/time
+    under the locks) and goes to Mercado Pago (``iniciar_pago``). Errors
+    are shown on the page (200), never a 500. An appointment already
+    confirmed, cancelled or past shows that instead.
+    """
+    resultado = estado_respuesta_posible(turno, ACCION_CONFIRMAR)
+    if resultado != RESPUESTA_REQUIERE_PAGO:
+        mensaje = MENSAJES_RESPUESTA.get(resultado, "")
+        if resultado == RESPUESTA_YA_CONFIRMADO and estado_cobro_turno(turno) == Pago.ESTADO_APROBADO:
+            mensaje = MENSAJE_RESPUESTA_PAGADO
+        return render(
+            request,
+            "turnos/responder_turno.html",
+            {"turno": turno, "resultado": resultado, "mensaje": mensaje},
+        )
+
+    error = ""
+    form = AceptarPoliticaForm(request.POST if request.method == "POST" else None)
+    if request.method == "POST" and form.is_valid():
+        try:
+            pago = preparar_pago_para_confirmar(turno, fecha_hora)
+        except CobroParaConfirmarNoDisponible as exc:
+            error = str(exc)
+        else:
+            respuesta, error = iniciar_pago_y_redirigir(pago)
+            if respuesta is not None:
+                return respuesta
+        turno.refresh_from_db()
+    datos = datos_pago_para_confirmar(turno)
+    return render(
+        request,
+        "turnos/responder_turno.html",
+        {
+            "turno": turno,
+            "pagar_para_confirmar": True,
+            "form": form,
+            "politica": politica_de_cancelacion(turno.psicologo),
+            "error_pago": error,
+            "url_cancelar": reverse(
+                "turnos:responder_turno",
+                args=[turno.pk, generar_token_accion(turno, ACCION_CANCELAR)],
+            ),
+            **datos,
+        },
+    )
 
 
 def responder_turno(request, id_turno, token):
@@ -1602,6 +1685,9 @@ def responder_turno(request, id_turno, token):
     """
     try:
         turno, accion, fecha_hora = validar_token_accion(token, id_turno)
+        if accion == ACCION_CONFIRMAR and turno.cobro_para_confirmar:
+            # "Cobrar para confirmar": the confirm link is the payment page.
+            return _pagar_para_confirmar(request, turno, fecha_hora)
         if request.method == "POST":
             # Re-checks the signed date/time under the row lock.
             resultado, turno = responder_reconfirmacion(turno, accion, fecha_hora)

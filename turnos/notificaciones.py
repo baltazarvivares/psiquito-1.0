@@ -29,13 +29,18 @@ from django.utils.http import urlencode, urlsafe_base64_encode
 from pagos.models import Pago
 from pagos.services import es_sena, pago_del_turno
 
+from .templatetags.formato import formato_pesos_ui
+
 from .services import (
     ACCION_CANCELAR,
     ACCION_CONFIRMAR,
     RETENCION_EMAIL_NO_UTILIZABLE,
     RETENCION_VERIFICACION,
+    datos_pago_para_confirmar,
+    estado_cobro_turno,
     generar_token_accion,
     generar_token_verificacion,
+    requiere_pago_para_confirmar,
     turno_futuro_activo,
 )
 
@@ -274,18 +279,30 @@ def avisar_verificacion_reserva(turno, tipo):
 
 
 def enviar_reconfirmacion(turno):
-    """Ask the patient to confirm tomorrow's appointment. Raises on failure."""
-    _enviar(
-        f"Confirmá tu turno de mañana con {turno.psicologo}",
-        "reconfirmacion",
-        {
-            **_contexto_turno(turno),
-            "url_confirmar": url_accion_turno(turno, ACCION_CONFIRMAR),
-            "url_cancelar": url_accion_turno(turno, ACCION_CANCELAR),
-            "url_mis_turnos": url_mis_turnos(),
-        },
-        turno.paciente.email,
-    )
+    """Ask the patient to confirm tomorrow's appointment. Raises on failure.
+
+    A "cobrar para confirmar" appointment still unpaid asks to pay it
+    instead: "Pagar para confirmar" (the same signed link) replaces
+    "Confirmo"; "No puedo ir" stays. If its payment is in process, the
+    email says so (no "Confirmo": it is confirmed when the payment is
+    credited).
+    """
+    contexto = {
+        **_contexto_turno(turno),
+        "url_confirmar": url_accion_turno(turno, ACCION_CONFIRMAR),
+        "url_cancelar": url_accion_turno(turno, ACCION_CANCELAR),
+        "url_mis_turnos": url_mis_turnos(),
+    }
+    asunto = f"Confirmá tu turno de mañana con {turno.psicologo}"
+    if requiere_pago_para_confirmar(turno):
+        estado_cobro = estado_cobro_turno(turno)
+        if estado_cobro == Pago.ESTADO_PENDIENTE:
+            contexto.update(_contexto_pago_para_confirmar(turno))
+            asunto = f"Pagá tu turno de mañana con {turno.psicologo} para confirmarlo"
+        elif estado_cobro == Pago.ESTADO_EN_PROCESO:
+            contexto["pago_en_proceso"] = True
+            asunto = f"Tu turno de mañana con {turno.psicologo}: tu pago se está procesando"
+    _enviar(asunto, "reconfirmacion", contexto, turno.paciente.email)
 
 
 def avisar_cancelacion_paciente(turno):
@@ -402,22 +419,128 @@ def avisar_cancelacion_por_profesional(turnos, ahora=None):
     )
 
 
+def _falta_pagar(turno):
+    """A "cobrar para confirmar" appointment still pending and without a payment going on."""
+    return (
+        requiere_pago_para_confirmar(turno)
+        and estado_cobro_turno(turno) == Pago.ESTADO_PENDIENTE
+    )
+
+
+def _contexto_pago_para_confirmar(turno):
+    """Payment request of a "cobrar para confirmar" appointment (for the emails).
+
+    The link is the signed "confirm" one of ``responder_turno``: for these
+    appointments it opens the payment page, without logging in. ``monto``
+    is the current configuration's (the payment is created, and its amount
+    fixed, when the patient goes to pay).
+    """
+    return {
+        "pagar_para_confirmar": True,
+        "monto_a_pagar": datos_pago_para_confirmar(turno)["monto"],
+        "url_pagar": url_accion_turno(turno, ACCION_CONFIRMAR),
+        "url_cancelar": url_accion_turno(turno, ACCION_CANCELAR),
+    }
+
+
 def avisar_alta_paciente_por_profesional(turno):
     """Welcome a patient the professional registered, with a link to set a password.
+
+    If the appointment asks for the payment to confirm it (``turno.pedir_pago``,
+    "cobrar para confirmar"), the same email carries the payment request:
+    one email, never a welcome plus a separate payment one.
 
     Sent after the commit; an SMTP failure is logged and does not undo the
     appointment (the patient can ask for a new link with "Olvidé mi
     contraseña").
     """
+    contexto = {
+        **_contexto_turno(turno),
+        "url_definir_contrasena": url_definir_contrasena(turno.paciente),
+        "url_recuperar": url_absoluta(reverse("usuarios:password_reset")),
+    }
+    asunto = f"{turno.psicologo} te agendó un turno el {turno.fecha:%d/%m} a las {turno.hora:%H:%M}"
+    if getattr(turno, "pedir_pago", False):
+        contexto.update(_contexto_pago_para_confirmar(turno))
+        asunto += ": pagalo para confirmarlo"
+    _programar(asunto, "bienvenida_paciente", contexto, turno.paciente.email, turno.pk)
+
+
+def avisar_pago_para_confirmar(turno):
+    """Ask the patient to pay a "cobrar para confirmar" appointment to confirm it.
+
+    "Tenés un turno el dd/mm a las hh:mm con X. Pagá $X para confirmarlo",
+    with the "Pagar para confirmar" button (signed link, no login) and "No
+    puedo ir". For a patient that already has an account (a new one gets it
+    inside the welcome email, ``avisar_alta_paciente_por_profesional``).
+    Inactive accounts get nothing. Sent after the commit; failures are only
+    logged.
+    """
+    if not turno.paciente.is_active or not _falta_pagar(turno):
+        return
     _programar(
-        f"{turno.psicologo} te agendó un turno el {turno.fecha:%d/%m} a las {turno.hora:%H:%M}",
-        "bienvenida_paciente",
+        f"Pagá tu turno del {turno.fecha:%d/%m} a las {turno.hora:%H:%M} con "
+        f"{turno.psicologo} para confirmarlo",
+        "pago_para_confirmar",
         {
             **_contexto_turno(turno),
-            "url_definir_contrasena": url_definir_contrasena(turno.paciente),
-            "url_recuperar": url_absoluta(reverse("usuarios:password_reset")),
+            **_contexto_pago_para_confirmar(turno),
+            "url_mis_turnos": url_mis_turnos(),
         },
         turno.paciente.email,
+        turno.pk,
+    )
+
+
+def avisar_turno_pagado_para_confirmar(turno):
+    """A "cobrar para confirmar" appointment was paid: it is confirmed now.
+
+    To the professional ("X pagó su turno: quedó confirmado") and to the
+    patient (the paid booking email, without the password block). Called by
+    the Mercado Pago webhook after ``confirmar_turno_pagado``; sent after
+    the commit, failures only logged.
+    """
+    contexto = _contexto_turno(turno)
+    pago = pago_del_turno(turno)
+    if pago is not None and pago.estado == Pago.ESTADO_APROBADO:
+        contexto.update(pago_monto=pago.monto, pago_es_sena=es_sena(pago, turno))
+    _programar(
+        f"{turno.paciente} pagó su turno del {turno.fecha:%d/%m} a las {turno.hora:%H:%M}: "
+        "quedó confirmado",
+        "pago_confirmado_profesional",
+        {**contexto, "url_turno": url_turno_en_panel(turno)},
+        turno.psicologo.email,
+        turno.pk,
+    )
+    _programar(
+        f"Tu turno con {turno.psicologo} quedó confirmado",
+        "reserva_paciente",
+        {**contexto, "pagado": True, "url_mis_turnos": url_mis_turnos()},
+        turno.paciente.email,
+        turno.pk,
+    )
+
+
+def avisar_pago_sobre_turno_confirmado(turno, pago):
+    """A payment was approved for an appointment that was already confirmed.
+
+    E.g. the professional confirmed it by hand (and removed the charge)
+    while the patient still had a live Mercado Pago link. Only to the
+    professional, so they know the money came in (and can refund it if the
+    patient had already paid another way). Called once by the webhook, when
+    the payment becomes "aprobado"; sent after the commit, failures only
+    logged.
+    """
+    _programar(
+        f"Entró un pago de {formato_pesos_ui(pago.monto)} por Mercado Pago para el turno "
+        f"del {turno.fecha:%d/%m} de {turno.paciente}, que ya estaba confirmado",
+        "pago_turno_ya_confirmado_profesional",
+        {
+            **_contexto_turno(turno),
+            "pago_monto": pago.monto,
+            "url_turno": url_turno_en_panel(turno),
+        },
+        turno.psicologo.email,
         turno.pk,
     )
 

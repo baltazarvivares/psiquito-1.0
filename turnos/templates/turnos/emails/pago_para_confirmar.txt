@@ -1,0 +1,22 @@
+{% load formato %}{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+Tenés un turno el {{ turno.fecha|date:"d/m" }} a las {{ turno.hora|time:"H:i" }} hs con {{ psicologo }}. {% if monto_a_pagar %}Pagá {{ monto_a_pagar|pesos }} para confirmarlo.{% else %}Pagalo para confirmarlo.{% endif %}
+
+Profesional: {{ psicologo }}
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs ({{ turno.duracion_minutos }} minutos)
+Modalidad: {{ turno.get_modalidad_display }}
+
+Pagar para confirmar (vas a pagar en el sitio seguro de Mercado Pago):
+{{ url_pagar }}
+
+Cuando el pago se acredite, tu turno queda confirmado y te avisamos por mail. Mientras no lo pagues, el turno figura "Sin confirmar".
+
+No puedo ir (cancela el turno y libera el horario):
+{{ url_cancelar }}
+
+También lo ves en "Mis turnos":
+{{ url_mis_turnos }}
+
+Psiquito
+{% endautoescape %}

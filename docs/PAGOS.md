@@ -220,7 +220,7 @@ el turno: son acciones separadas.
 |---|---|---|
 | Reserva pública | Email ingresado | Link de verificación (como siempre). |
 | Verificación con pago, cuenta recién creada | Paciente | Solo "Creá tu contraseña de Psiquito" (todavía no hay turno). |
-| Verificación con pago, paciente existente | — | Ninguno: ve la pantalla con el botón "Pagar ahora". |
+| Verificación con pago, paciente existente | — | Ninguno: ve la pantalla con el botón "Pagar $X con Mercado Pago". |
 | Pago aprobado y turno confirmado | Profesional | "Turno pagado y confirmado: ..." con el monto. |
 | Pago aprobado y turno confirmado | Paciente | "Tu turno con ... quedó confirmado" (con el link para crear contraseña si la cuenta todavía no tiene). |
 | La cuenta de MP pasa a "requiere volver a vincular" | Profesional | "Tu cuenta de Mercado Pago necesita volver a vincularse", con el link a Cobro online. **Una sola vez** por cada vez que se marca (no se repite aunque la cuenta siga marcada). |
@@ -229,8 +229,136 @@ No se mandan mails por rechazo, vencimiento ni "a devolver". Un error al
 programar los mails se loguea y no rompe el webhook.
 
 El paciente llega a la pantalla de pago desde la página que ve al verificar
-(o al reservar logueado) y desde "Mis turnos" ("Pagar ahora"). Quien no tiene
-sesión usa el link firmado `/pagos/pagar/<uuid>/<token>/`.
+(o al reservar logueado) y desde "Mis turnos" ("Pagar $X con Mercado Pago").
+Quien no tiene sesión usa el link firmado `/pagos/pagar/<uuid>/<token>/`.
+
+### Cobrar para confirmar (turnos del profesional)
+
+Además de las reservas online, el profesional puede pedir el pago de un
+turno que agenda él ("Nuevo turno" / "Editar turno", campo **Cobro**: "Sin
+cobrar" / "Cobrar para confirmar ($X)"). Las reservas públicas no cambian:
+siguen dependiendo solo de "Qué se cobra al reservar online".
+
+Flujo:
+
+1. El profesional agenda el turno con "Cobrar para confirmar"
+   (`Turno.cobro_para_confirmar`). El turno queda **"Sin confirmar"
+   (`pendiente`)**, como cualquier turno: ocupa su horario, **no** pasa a
+   `pendiente_pago`, no tiene `retenido_hasta` y nunca se libera por falta
+   de pago. No se crea ningún `Pago` todavía.
+2. El paciente recibe un mail "Tenés un turno el dd/mm a las hh:mm con X.
+   Pagá $X para confirmarlo" con el botón **"Pagar para confirmar"** y "No
+   puedo ir". Si el paciente es nuevo, el pedido de pago va **dentro** del mail
+   de bienvenida (con el link para crear la contraseña): un solo mail, no dos.
+   Al editar un turno y activar el cobro, se manda el mail de pago (una vez,
+   al activarlo); también si se mueve de día u horario un turno que cobra y
+   no está pagado (el link viejo deja de servir).
+3. El link es el de "Confirmo" de `turnos:responder_turno` (firmado, sin
+   login). En estos turnos, en vez de confirmar, muestra profesional, día,
+   hora, modalidad, el **monto** y "Al aprobarse el pago tu turno queda
+   confirmado", la política de cancelación (hay que aceptarla) y el botón
+   "Pagar $X con Mercado Pago"; abajo, "No puedo ir" (cancela). Los links
+   de un turno que cobra (el de pagar y su "No puedo ir") firman la fecha del
+   turno y sirven **hasta ese día** aunque pasen más de 60 días (los links de
+   turnos sin cobro mantienen el tope de 60 días); dejan de servir al empezar
+   el turno o si se reprograma, y si al turno le quitaron el cobro vuelven al
+   tope de 60 días. En "Mis turnos" el paciente tiene el mismo botón.
+4. Al tocar pagar (POST), `turnos.services.preparar_pago_para_confirmar`
+   crea el `Pago` "pendiente" (o reutiliza el principal si está pendiente,
+   rechazado o cancelado) con el **monto de la configuración vigente** (la
+   seña o el total de "Qué se cobra al reservar online": no se elige por
+   turno) y sigue el flujo de siempre: `iniciar_pago` (preferencia con el
+   token del profesional, comisión, idempotencia y `notification_url` con
+   `vendedor`). La preferencia vence cuando empieza el turno, y su clave de
+   idempotencia incluye fecha y hora (si el turno se mueve, se descarta la
+   preferencia guardada y se crea otra).
+5. Webhook (y `reconciliar_pagos`, que funciona igual): pago **aprobado** ->
+   `confirmar_turno_pagado` pasa el turno de `pendiente` a **`confirmado`**
+   y se mandan "X pagó su turno: quedó confirmado" al profesional y "Tu
+   turno quedó confirmado" al paciente. El paciente no se vuelve a agregar a
+   la cartera (ya estaba al agendarlo; si el profesional lo sacó, se
+   respeta). **Rechazado o cancelado en MP**: el turno sigue "Sin
+   confirmar" y el paciente puede reintentar (un "cancelado" de MP antes de
+   que empiece el turno deja el pago "cancelado", reintentable). **En
+   proceso**: sigue sin confirmar, sin botón, hasta que MP lo resuelva.
+   Si el turno se **canceló** antes de que llegara el pago aprobado, el pago
+   queda **"a devolver"**, como en las reservas.
+
+Decisiones:
+
+- **Disponible** solo si `MP_HABILITADO`, el profesional tiene una cuenta de
+  MP utilizable y la configuración da un monto para ese precio
+  (`turnos.services.cobro_para_confirmar`). Si no, la opción se ve
+  deshabilitada con el motivo (sin cuenta vinculada, cobro en "Sin pago",
+  configuración incompleta: seña sin monto o sin porcentaje -> "Completá la
+  configuración de cobro").
+  Un precio inicial de $ 0 **no** la deshabilita: decide el precio que se
+  envía (con $ 0 es un error de validación). Cuando el monto depende del
+  precio (porcentaje, total, o una seña fija mayor que el precio) la
+  etiqueta dice "según el precio del turno" y, con JS, se recalcula al
+  cambiar el precio (y se anuncia a lectores de pantalla). Si el paciente ya
+  abrió el link, el monto del pago creado queda fijo: la etiqueta muestra ese
+  monto y no se recalcula. Un precio inválido o fuera de rango es un error
+  del campo, nunca un 500. Se valida en el formulario y otra vez bajo el
+  lock al guardar.
+- Solo con estado **"Sin confirmar"**: elegir otro estado con cobro es un
+  error de validación (un turno que ya cobraba sí se puede cancelar). Si el
+  estado inicial o enviado es otro, "Cobrar" no es la opción por defecto y
+  se ve "El cobro para confirmar solo aplica a turnos Sin confirmar"; con JS,
+  cambiar el estado pasa el campo a "Sin cobrar".
+- Con un pago **aprobado o en proceso**, el cobro ya no se puede cambiar: en
+  "Editar turno" se ve "Pagado" (o "Pago en proceso") como texto.
+- **Link de pago vivo**: si el paciente ya abrió el link (hay un `Pago`
+  pendiente, rechazado o cancelado con preferencia de MP) y el turno no
+  empezó, el cobro no se puede quitar dejando el turno "Sin confirmar" en el
+  mismo día y horario (si pagara, quedaría pagado y sin confirmar). Sí se
+  puede confirmar, cancelar o mover el turno a la vez (al moverlo se
+  descarta el link guardado). Un pago que llegue después sobre un turno ya
+  confirmado queda aprobado y el profesional recibe **un** mail "Entró un
+  pago de $X por Mercado Pago para el turno del dd/mm de Paciente, que ya
+  estaba confirmado" (solo para el pago principal, no los adicionales; un
+  reintento del webhook no lo repite); si el turno está cancelado queda "a
+  devolver". Defensa: si igual llega un pago aprobado (no
+  adicional) de un turno "Sin confirmar" sin cobro (p. ej. un link
+  descartado al moverlo, que en MP sigue vivo hasta el horario viejo), el
+  turno se confirma, vuelve a "cobrar para confirmar" y se mandan los mails
+  de "pagó su turno" (warning en el log `pagos`).
+- **Series**: no aplica en esta versión. El campo se oculta al elegir
+  "Repetir" (sin JS, se ignora) y las sesiones de una serie nunca cobran.
+- **Sin retención**: un turno impago no se cancela solo; `limpiar_retenciones`
+  no lo toca (solo mira `por_verificar` y `pendiente_pago`). El
+  recordatorio del día anterior le cambia "Confirmo" por "Pagar para
+  confirmar" (mismo link); "No puedo ir" se mantiene. Con el pago **en
+  proceso** dice "Tu pago se está procesando..." (sin "Confirmo" ni
+  "Pagar").
+- Si el profesional después no puede cobrar (desvinculó la cuenta, pasó a
+  "Sin pago"), el link muestra "El profesional no puede recibir pagos
+  online en este momento" y el turno sigue sin confirmar; el profesional lo
+  confirma a mano si quiere.
+- **Cancelación por el profesional de un turno pagado**: igual que con las
+  reservas pagadas, cancelar el turno **no devuelve** el pago: el pago
+  queda "aprobado" y la devolución es manual desde el panel de pagos.
+- Etiquetas en la lista y el calendario del profesional: "$ Pago pendiente"
+  / "$✓ Pagado" (ícono + texto).
+- Valor inicial del campo: "Turnos que creás vos" en **Cobro online**
+  (`ConfiguracionCobro.cobrar_turnos_del_profesional`).
+
+### Botón "Pagar con Mercado Pago"
+
+`pagos/templates/pagos/_boton_mercadopago.html` (en la pantalla de pago, el
+aviso de reserva pendiente de pago, "Mis turnos" y el link de "cobrar para
+confirmar"): azul de Mercado Pago (`--mp-azul` #3483FA, hover/active
+`--mp-azul-hover` #2968C8), texto blanco en negrita de 20px ("Pagar $X con
+Mercado Pago", con el día y la hora como texto oculto), alto mínimo 56px,
+ancho completo en celular, foco de 3px con `--mp-foco` y borde visible en
+alto contraste (`forced-colors`). Debajo: "Vas a ir al sitio seguro de
+Mercado Pago para pagar."
+
+**Logo**: el botón usa `pagos/static/pagos/img/mercadopago.svg`, que **no
+está en el repositorio**: hay que poner el logo **oficial**, bajado de los
+recursos de marca de Mercado Pago (Mercado Pago Developers, "Recursos de
+marca" / brand assets), con ese nombre. Es decorativo (`alt=""`). Mientras
+no esté, la imagen se oculta sola y el botón se ve bien igual.
 
 ---
 
@@ -322,7 +450,7 @@ una clave: solo el nombre de la variable.
 
 | Variable | Ejemplo | ¿Obligatoria? | Qué valida el arranque |
 |---|---|---|---|
-| `MP_ENTORNO` | `prueba` | No (default `prueba`) | `prueba` o `produccion`. Con `prueba` el canje del código pide credenciales de prueba (`test_token=true`) y solo se aceptan cuentas con `live_mode` falso; con `produccion`, solo cuentas reales (`live_mode` verdadero). |
+| `MP_ENTORNO` | `prueba` | No (default `prueba`) | `prueba` o `produccion`. Con `prueba` el canje del código pide credenciales de prueba (`test_token=true`) y solo se aceptan cuentas de prueba; con `produccion`, solo cuentas reales. El tipo de cuenta sale de `live_mode` y, cuando falta o es `true`, de `GET /users/me` (ver 3.1). |
 | `MP_CLIENT_ID` | (Client ID de la aplicación) | Obligatoria con `produccion` | — |
 | `MP_CLIENT_SECRET` | (Client Secret de la aplicación) | Obligatoria con `produccion` | — |
 | `MP_WEBHOOK_SECRET` | (clave secreta de webhooks) | Obligatoria con `produccion` | — |
@@ -408,10 +536,11 @@ Mercado Pago":
 2. El profesional inicia sesión en MP con **su** cuenta y acepta los
    permisos.
 3. MP vuelve a `/pagos/mercadopago/callback/`; Psiquito canjea el código,
-   verifica que `live_mode` coincida con `MP_ENTORNO`, que haya refresh token
-   y que esa cuenta de MP no esté vinculada a **otro** profesional, y guarda
-   los tokens cifrados. Mensaje: "Listo: vinculaste tu cuenta de Mercado
-   Pago. Ya podés elegir qué cobrar al reservar."
+   verifica que haya refresh token, que el tipo de cuenta (prueba o real)
+   coincida con `MP_ENTORNO` (regla en 3.1) y que esa cuenta de MP no esté
+   vinculada a **otro** profesional, y guarda los tokens cifrados. Mensaje:
+   "Listo: vinculaste tu cuenta de Mercado Pago. Ya podés elegir qué cobrar
+   al reservar."
 
 Después ve el estado ("Vinculada" / "Requiere volver a vincular"), la cuenta
 enmascarada (`•••1234`, los últimos 4 dígitos del user id de MP) y la fecha
@@ -426,8 +555,9 @@ Mensajes de error de la vinculación (en la misma pantalla):
 | "Cancelaste la vinculación..." | El profesional canceló en MP. |
 | "Mercado Pago no aceptó la vinculación..." | MP rechazó el canje (código inválido, redirect URI distinta de la registrada, credenciales de la aplicación equivocadas). |
 | "Mercado Pago no otorgó el permiso para mantener la cuenta vinculada..." | La aplicación no tiene `offline_access` (no vino refresh token). |
-| "Este sitio está en modo de prueba: vinculá una cuenta de prueba..." / "Esa es una cuenta de prueba de Mercado Pago: para cobrar tenés que vincular tu cuenta real." | `live_mode` no coincide con `MP_ENTORNO`. |
-| "No pudimos verificar el tipo de cuenta de Mercado Pago..." | La respuesta del token no trajo `live_mode`: la vinculación se rechaza. |
+| "Este sitio está en modo de prueba: vinculá una cuenta de prueba..." / "Esa es una cuenta de prueba de Mercado Pago: para cobrar tenés que vincular tu cuenta real." | El tipo de cuenta (por `live_mode` o, si hace falta, por `GET /users/me`) no coincide con `MP_ENTORNO`. |
+| "No pudimos verificar el tipo de cuenta de Mercado Pago..." | Hacía falta consultar `GET /users/me` y MP respondió con error, o devolvió otro usuario que el del canje. |
+| "Mercado Pago no respondió y la cuenta no se vinculó..." | MP no respondió (timeout, 429, 5xx) al canje o a `GET /users/me`. |
 | "Esa cuenta de Mercado Pago ya está vinculada a otro profesional de Psiquito..." | Una cuenta de MP sirve para un solo profesional. |
 | "Tu sesión se había cerrado antes de terminar la vinculación..." | Volvió de MP sin sesión iniciada. |
 
@@ -510,6 +640,7 @@ utilizable solo puede guardar "Sin pago".
 | Porcentaje del precio del turno (%) | Solo para seña en porcentaje, de 1 a 100. Se redondea a centavos. |
 | Minutos para pagar antes de liberar el horario | Entre 15 y 60. Default: `PAGO_RETENCION_MINUTOS_DEFAULT`. |
 | Política de cancelación y devoluciones | La ve el paciente antes de pagar y tiene que aceptarla. Vacía: se muestra un texto genérico. |
+| Turnos que creás vos | "Por defecto, sin cobrar" / "Por defecto, cobrar para confirmar": opción inicial de "Cobro" al agendar un turno a mano (ver [Cobrar para confirmar](#cobrar-para-confirmar-turnos-del-profesional)). No afecta a las reservas online. |
 
 Moneda: solo pesos argentinos (`ARS`). El monto, la moneda y la comisión
 quedan fijos en el `Pago` al verificar el email: cambiar la configuración
@@ -566,9 +697,31 @@ Pasos:
    MP_COMISION_PORCENTAJE=0  # o p. ej. 5 para probar marketplace_fee
    ```
 
-   Con `MP_ENTORNO=prueba` el canje del código manda `test_token=true` y
-   la vinculación exige `live_mode: false` en la respuesta (una cuenta real
-   se rechaza con "Este sitio está en modo de prueba...").
+   Con `MP_ENTORNO=prueba` el canje del código manda `test_token=true`.
+   Para decidir si la cuenta vinculada es de prueba o real:
+
+   | `MP_ENTORNO` | `live_mode` del canje | Resultado |
+   |---|---|---|
+   | `prueba` | `false` | Se acepta (sin más llamadas). |
+   | `prueba` | `true` o ausente | `GET /users/me`: se acepta solo si tiene la etiqueta `test_user`. |
+   | `produccion` | `false` | Se rechaza ("Esa es una cuenta de prueba..."). |
+   | `produccion` | `true` o ausente | `GET /users/me`: se rechaza si tiene la etiqueta `test_user`. |
+
+   Con el esquema de prueba actual de MP (la aplicación pertenece a un
+   usuario de prueba y usa sus credenciales "de producción"), el canje
+   puede venir **sin** `live_mode`: por eso existe el respaldo. La etiqueta
+   `test_user` de `/users/me` **no está documentada por MP**: se usa solo
+   cuando `live_mode` falta o es `true`. Además el `id` de `/users/me` tiene
+   que ser el `user_id` del canje, y si la consulta falla la vinculación se
+   rechaza. Cuando se consultó el perfil, se guarda **siempre** el
+   `live_mode` deducido de él (`false` para una cuenta de prueba, `true`
+   para una real), no el valor crudo del canje (que pudo venir `true` en una
+   cuenta de prueba). El refresh token se verifica **antes** de consultar
+   `/users/me`. Cada rechazo por tipo de cuenta deja **un** warning en el log
+   `pagos` con el id del profesional, `MP_ENTORNO`, `live_mode`, si tenía
+   `test_user` (`sin consultar`, `error` o `id distinto` cuando el perfil es
+   de otro usuario) y el tipo de token solo por prefijo (`TEST`, `APP_USR` u
+   `otro`), nunca el token.
 
 ### 3.2 Túnel https
 
@@ -788,8 +941,13 @@ documento:
       vendedor en el cuerpo y `data.id` en la query (para la firma). Si
       viene distinto, la desvinculación desde MP no se detecta (igual se
       detecta al renovar, por `invalid_grant`, o al consultar un pago).
-- [ ] **`live_mode` en la respuesta del token**: si MP no lo manda, **toda
-      vinculación se rechaza** ("No pudimos verificar el tipo de cuenta...").
+- [ ] **`live_mode` en la respuesta del token**: en sandbox (app de un
+      usuario de prueba) vino **sin** `live_mode`; la vinculación cae al
+      respaldo `GET /users/me` + etiqueta `test_user` (no documentada por
+      MP). Si MP dejara de mandar esa etiqueta, en `prueba` toda vinculación
+      sin `live_mode` se rechazaría ("Este sitio está en modo de prueba...")
+      y en `produccion` una cuenta de prueba sin `live_mode` pasaría como
+      real.
 - [ ] **`binary_mode`** hace difícil probar "pendiente" (`CONT`): el estado
       "en proceso" probablemente no se vea en sandbox.
 - [ ] **`collector_id` en la respuesta de `obtener_pago`** (y de la

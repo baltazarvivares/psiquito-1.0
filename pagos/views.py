@@ -112,6 +112,36 @@ def _turno_y_pago_accesibles(request, uuid_turno, token):
     return turno, pago
 
 
+def politica_de_cancelacion(psicologo):
+    """The professional's cancellation policy, or the default one."""
+    politica = configuracion_de(psicologo).politica_cancelacion.strip()
+    return politica or POLITICA_POR_DEFECTO
+
+
+def iniciar_pago_y_redirigir(pago):
+    """``(respuesta, error)``: the redirect to Mercado Pago, or a message for the user.
+
+    Starts the payment (``iniciar_pago``) and redirects only to a Mercado
+    Pago host (``init_point_confiable``). "Not payable" and Mercado Pago
+    errors come back as ``error`` (``respuesta`` is ``None``), never raised.
+    Shared by the payment page and the "cobrar para confirmar" link.
+    """
+    try:
+        init_point = iniciar_pago(pago)
+    except PagoNoIniciable as exc:
+        return None, str(exc)
+    except mp.ErrorMPTransitorio:
+        return None, MENSAJE_MP_NO_RESPONDE
+    except mp.ErrorMP:
+        return None, MENSAJE_MP_ERROR
+    if init_point_confiable(init_point):
+        return HttpResponseRedirect(init_point), ""
+    logger.error(
+        "El link de pago del pago %s no es de Mercado Pago: no se redirige.", pago.pk
+    )
+    return None, MENSAJE_MP_ERROR
+
+
 def _url_agenda(psicologo):
     if psicologo.is_active and psicologo.slug:
         return reverse("turnos:agenda_publica", args=[psicologo.slug])
@@ -135,29 +165,15 @@ def pagar(request, uuid_turno, token=None):
     if request.method == "POST":
         form = AceptarPoliticaForm(request.POST)
         if form.is_valid():
-            try:
-                init_point = iniciar_pago(pago)
-            except PagoNoIniciable as exc:
-                error = str(exc)
-            except mp.ErrorMPTransitorio:
-                error = MENSAJE_MP_NO_RESPONDE
-            except mp.ErrorMP:
-                error = MENSAJE_MP_ERROR
-            else:
-                if init_point_confiable(init_point):
-                    return HttpResponseRedirect(init_point)
-                logger.error(
-                    "El link de pago del pago %s no es de Mercado Pago: no se redirige.",
-                    pago.pk,
-                )
-                error = MENSAJE_MP_ERROR
+            respuesta, error = iniciar_pago_y_redirigir(pago)
+            if respuesta is not None:
+                return respuesta
             turno.refresh_from_db()
             pago.refresh_from_db()
     else:
         form = AceptarPoliticaForm()
 
     motivo = motivo_no_pagable(turno, pago)
-    politica = configuracion_de(turno.psicologo).politica_cancelacion.strip()
     return render(
         request,
         "pagos/pagar.html",
@@ -166,7 +182,7 @@ def pagar(request, uuid_turno, token=None):
             "pago": pago,
             "form": form,
             "es_sena": es_sena(pago, turno),
-            "politica": politica or POLITICA_POR_DEFECTO,
+            "politica": politica_de_cancelacion(turno.psicologo),
             "pagable": motivo is None,
             "motivo": motivo,
             "error": error,

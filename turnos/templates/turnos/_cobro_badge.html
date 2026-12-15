@@ -1,0 +1,2 @@
+{# Etiqueta de cobro de un turno "Cobrar para confirmar": ícono (decorativo) + texto. Recibe `turno` (con `cobro_pagado`, ver services.anotar_cobro_pagado). #}
+{% if turno.cobro_para_confirmar %}{% if turno.cobro_pagado %}<span class="badge badge-cobro badge-cobro--pagado"><span aria-hidden="true">$✓</span> Pagado</span>{% elif turno.estado == 'pendiente' %}<span class="badge badge-cobro badge-cobro--pendiente"><span aria-hidden="true">$</span> Pago pendiente</span>{% endif %}{% endif %}

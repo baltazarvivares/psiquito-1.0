@@ -1,0 +1,20 @@
+{% load static formato %}{% comment %}
+Botón "Pagar $X con Mercado Pago" (estilo de Mercado Pago: que se note que lleva a MP).
+Recibe:
+  - monto: lo que se paga (opcional; sin monto dice "Pagar con Mercado Pago").
+  - turno: para el texto oculto con el día y la hora (opcional).
+  - href: si viene, es un link (<a>) a la pantalla de pago; si no, es el
+    botón de envío (<button type="submit">) del formulario que lo incluye.
+Logo: pagos/static/pagos/img/mercadopago.svg es el logo OFICIAL de Mercado
+Pago, que no se versiona dibujado a mano: bajalo de los recursos de marca de
+Mercado Pago (Mercado Pago Developers > "Recursos de marca" / brand assets) y
+guardalo con ese nombre. Es decorativo (alt=""): el texto ya dice "Mercado
+Pago". Si el archivo no está, la imagen se oculta (onerror) y el botón se ve
+igual (solo el texto).
+{% endcomment %}<div class="boton-mp">
+  {% if href %}<a href="{{ href }}" class="btn-mp">{% else %}<button type="submit" class="btn-mp">{% endif %}
+    <img src="{% static 'pagos/img/mercadopago.svg' %}" alt="" class="btn-mp__logo" width="48" height="32" onerror="this.hidden=true">
+    <span class="btn-mp__texto">Pagar {% if monto %}{{ monto|pesos }} {% endif %}con Mercado Pago{% if turno %}<span class="visually-hidden"> el turno del {{ turno.fecha|date:"d/m/Y" }} a las {{ turno.hora|time:"H:i" }} hs</span>{% endif %}</span>
+  {% if href %}</a>{% else %}</button>{% endif %}
+  <p class="btn-mp__nota">Vas a ir al sitio seguro de Mercado Pago para pagar.</p>
+</div>

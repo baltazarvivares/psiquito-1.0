@@ -9,7 +9,7 @@ psicólogo o el turno tiene que bloquearlos ANTES de llamarla.
 """
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import urlencode, urlsplit
 
@@ -314,6 +314,7 @@ MENSAJE_RESERVA_VENCIDA = (
     "horario nuevo en la agenda del profesional."
 )
 MENSAJE_PAGO_NO_DISPONIBLE = "Este pago ya no se puede completar."
+MENSAJE_TURNO_YA_EMPEZO = "Este turno ya pasó: no se puede pagar."
 # La cuenta del profesional está bloqueada (se está renovando su token).
 MENSAJE_PAGO_PREPARANDOSE = (
     "Estamos terminando de preparar el pago. Probá de nuevo en unos segundos."
@@ -431,10 +432,11 @@ def datos_preferencia(pago, turno=None, vendedor=""):
             "failure": _url_absoluta("pagos:retorno", "fallo"),
             "pending": _url_absoluta("pagos:retorno", "pendiente"),
         },
-        # El link de pago vence con la retención del horario.
+        # El link de pago vence con la retención del horario (o, en un turno
+        # "cobrar para confirmar", que no tiene retención, cuando empieza).
         "expires": True,
         "expiration_date_from": _fecha_mp(pago.creado_en - MARGEN_INICIO_PREFERENCIA),
-        "expiration_date_to": _fecha_mp(turno.retenido_hasta),
+        "expiration_date_to": _fecha_mp(vencimiento_link_de_pago(turno)),
         # Modo binario: el pago queda aprobado o rechazado al instante, sin
         # quedar "pendiente" (p. ej. en revisión manual). Encaja con una
         # retención corta: no hay que sostener el horario esperando.
@@ -475,17 +477,45 @@ def datos_preferencia(pago, turno=None, vendedor=""):
     return datos
 
 
+def inicio_del_turno(turno):
+    """Aware start of ``turno`` (stored as local date + time)."""
+    return timezone.make_aware(datetime.combine(turno.fecha, turno.hora))
+
+
+def es_cobro_para_confirmar(turno):
+    """A pending staff appointment that is confirmed by paying it ("cobrar para confirmar")."""
+    return turno.cobro_para_confirmar and turno.estado == Turno.ESTADO_PENDIENTE
+
+
+def vencimiento_link_de_pago(turno):
+    """When the Checkout Pro link of ``turno``'s payment expires.
+
+    The end of the hold; a "cobrar para confirmar" appointment has none
+    (it is a real appointment): its start.
+    """
+    if turno.retenido_hasta is None and turno.cobro_para_confirmar:
+        return inicio_del_turno(turno)
+    return turno.retenido_hasta
+
+
 def motivo_no_pagable(turno, pago, ahora=None):
     """Message for the user if ``pago`` cannot be started now, else ``None``.
 
-    Payable: the appointment is "pendiente_pago" with its hold current, and
-    the payment is "pendiente", "rechazado" or "cancelado" (a retry).
+    Payable: the appointment is "pendiente_pago" with its hold current, or
+    a "cobrar para confirmar" one still "pendiente" that has not started;
+    and the payment is "pendiente", "rechazado" or "cancelado" (a retry).
     """
     ahora = ahora or timezone.now()
     if pago.estado == Pago.ESTADO_APROBADO:
         return MENSAJE_PAGO_APROBADO
     if pago.estado == Pago.ESTADO_EN_PROCESO:
         return MENSAJE_PAGO_EN_PROCESO
+    if es_cobro_para_confirmar(turno):
+        if inicio_del_turno(turno) <= ahora:
+            return MENSAJE_TURNO_YA_EMPEZO
+        if pago.estado not in ESTADOS_PAGO_INICIABLES:
+            return MENSAJE_PAGO_NO_DISPONIBLE
+        return None
     if turno.estado != Turno.ESTADO_PENDIENTE_PAGO:
         if turno.retencion_liberada:
             return MENSAJE_RESERVA_VENCIDA
@@ -541,13 +571,42 @@ def _sin_cobro_online(pago, motivo):
 MAX_CLAVE_IDEMPOTENCIA = 64
 
 
-def clave_idempotencia_preferencia(pago, mp_user_id):
+def clave_idempotencia_preferencia(pago, mp_user_id, turno=None):
     """Idempotency key of ``pago``'s preference for the seller ``mp_user_id``.
 
     ``pref-<pago.pk>-<mp_user_id>`` (at most 64 chars): retries for the same
-    seller reuse it; a preference for another account never does.
+    seller reuse it; a preference for another account never does. For a
+    "cobrar para confirmar" appointment (``turno``) the date and time are
+    appended: its link expires when the appointment starts, so a
+    rescheduled one needs a new preference (another body, another key).
     """
-    return f"pref-{pago.pk}-{mp_user_id}"[:MAX_CLAVE_IDEMPOTENCIA]
+    clave = f"pref-{pago.pk}-{mp_user_id}"
+    if turno is not None and turno.cobro_para_confirmar and turno.retenido_hasta is None:
+        clave += f"-{turno.fecha:%Y%m%d}{turno.hora:%H%M}"
+    return clave[:MAX_CLAVE_IDEMPOTENCIA]
+
+
+DETALLE_PREFERENCIA_DESCARTADA = "preferencia descartada: el turno cambió de día u horario"
+
+
+def descartar_preferencias_del_turno(turno):
+    """Forget the Checkout Pro links of ``turno``'s payments that can still be started.
+
+    For a "cobrar para confirmar" appointment moved to another date/time:
+    its link expired at the old start, so the next attempt creates a new
+    preference (``iniciar_pago``). Audit event (same status, origin
+    "sistema"). The caller holds the psychologist's and the appointment's
+    locks.
+    """
+    pagos = Pago.objects.select_for_update().filter(
+        turno_id=turno.pk, estado__in=ESTADOS_PAGO_INICIABLES
+    ).exclude(mp_preference_id="", mp_init_point="")
+    for pago in pagos:
+        cambiar_estado_pago(
+            pago, pago.estado, EventoPago.ORIGEN_SISTEMA,
+            detalle=DETALLE_PREFERENCIA_DESCARTADA,
+            mp_preference_id="", mp_init_point="",
+        )
 
 
 def iniciar_pago(pago, ahora=None):
@@ -610,7 +669,7 @@ def iniciar_pago(pago, ahora=None):
     except cuentas.CuentaNoUtilizable as exc:
         raise _sin_cobro_online(pago, exc.codigo) from None
     preference_id, init_point = mp.crear_preferencia(
-        datos, clave_idempotencia_preferencia(pago, cuenta.mp_user_id),
+        datos, clave_idempotencia_preferencia(pago, cuenta.mp_user_id, turno),
         access_token=access_token,
     )
 
