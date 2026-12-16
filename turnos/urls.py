@@ -104,6 +104,16 @@ urlpatterns = [
         views.actualizar_configuracion_turnos,
         name="actualizar_configuracion_turnos",
     ),
+    path(
+        "turnos/estado-seleccionados/",
+        views.cambiar_estado_turnos_seleccionados,
+        name="cambiar_estado_turnos_seleccionados",
+    ),
+    path(
+        "turnos/eliminar-seleccionados/",
+        views.eliminar_turnos_seleccionados,
+        name="eliminar_turnos_seleccionados",
+    ),
     path("turnos/series/", views.series, name="series"),
     path(
         "turnos/series/<int:id_serie>/cancelar/",

@@ -10061,3 +10061,144 @@ class CobroParaConfirmarReprogramacionTests(_CobroParaConfirmarMixin, TestCase):
         self.assertEqual(movido.estado, Turno.ESTADO_PENDIENTE)
         pago.refresh_from_db()
         self.assertEqual((pago.mp_preference_id, pago.mp_init_point), ("", ""))
+
+
+class BorrarVariosTurnosTests(_PsicologoYPacienteMixin, TestCase):
+    """Tabla "Todos los turnos": borrar varios turnos a la vez."""
+
+    def setUp(self):
+        self._crear_actores()
+        self.client.force_login(self.psicologo)
+        self.url = reverse("turnos:eliminar_turnos_seleccionados")
+
+    def _avisos(self, paciente):
+        return [m for m in mail.outbox if m.to == [paciente.email]]
+
+    def test_borra_los_elegidos_y_avisa_un_mail_por_paciente(self):
+        t1 = self._turno(self.lunes, time(9))
+        t2 = self._turno(self.lunes, time(11))
+        self.psicologo.pacientes.add(self.paciente_ajeno)
+        t3 = self._turno(self.lunes, time(13), paciente=self.paciente_ajeno)
+        queda = self._turno(self.lunes, time(15))
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(
+                self.url, {"turnos": [t1.pk, t2.pk, t3.pk]}, follow=True
+            )
+        self.assertContains(r, "Se borraron 3 turnos.")
+        self.assertEqual(
+            list(Turno.objects.filter(psicologo=self.psicologo)), [queda]
+        )
+        self.assertEqual(len(self._avisos(self.paciente)), 1)
+        self.assertEqual(len(self._avisos(self.paciente_ajeno)), 1)
+
+    def test_no_borra_turnos_de_otro_psicologo(self):
+        ajeno = self._turno(
+            self.lunes, time(9), psicologo=self.otro_psicologo, paciente=self.paciente_ajeno
+        )
+        propio = self._turno(self.lunes, time(10))
+        r = self.client.post(self.url, {"turnos": [ajeno.pk, propio.pk]}, follow=True)
+        self.assertContains(r, "Se borró 1 turno.")
+        self.assertTrue(Turno.objects.filter(pk=ajeno.pk).exists())
+        self.assertFalse(Turno.objects.filter(pk=propio.pk).exists())
+
+    def test_conserva_los_que_tienen_pagos(self):
+        from pagos.models import Pago
+
+        con_pago = self._turno(self.lunes, time(9))
+        Pago.objects.create(turno=con_pago, psicologo=self.psicologo, monto=Decimal("1"))
+        sin_pago = self._turno(self.lunes, time(10))
+        r = self.client.post(self.url, {"turnos": [con_pago.pk, sin_pago.pk]}, follow=True)
+        self.assertContains(r, "Se borró 1 turno.")
+        self.assertContains(r, "1 turno no se borró porque tiene pagos registrados")
+        self.assertTrue(Turno.objects.filter(pk=con_pago.pk).exists())
+        self.assertFalse(Turno.objects.filter(pk=sin_pago.pk).exists())
+
+    def test_sin_elegir_ninguno_avisa(self):
+        turno = self._turno(self.lunes, time(9))
+        r = self.client.post(self.url, {"turnos": ["abc"]}, follow=True)
+        self.assertContains(r, "No elegiste ningún turno para borrar.")
+        self.assertTrue(Turno.objects.filter(pk=turno.pk).exists())
+
+    def test_solo_psicologos_y_solo_post(self):
+        turno = self._turno(self.lunes, time(9))
+        self.assertEqual(self.client.get(self.url).status_code, 405)
+        self.client.force_login(self.paciente)
+        self.assertEqual(self.client.post(self.url, {"turnos": [turno.pk]}).status_code, 403)
+        self.client.logout()
+        r = self.client.post(self.url, {"turnos": [turno.pk]})
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(Turno.objects.filter(pk=turno.pk).exists())
+
+    def test_la_tabla_muestra_casillas_y_detalle(self):
+        turno = self._turno(self.lunes, time(9))
+        r = self.client.get(reverse("turnos:agenda"))
+        self.assertContains(r, f'name="turnos" value="{turno.pk}" form="form-turnos-seleccionados"')
+        self.assertContains(r, "Borrar elegidos")
+        self.assertContains(r, f'id="detalle-{turno.pk}"')
+        self.assertContains(r, "Obra social")
+
+
+class CambiarEstadoVariosTurnosTests(_PsicologoYPacienteMixin, TestCase):
+    """Tabla "Todos los turnos": cambiar el estado de varios a la vez."""
+
+    def setUp(self):
+        self._crear_actores()
+        self.client.force_login(self.psicologo)
+        self.url = reverse("turnos:cambiar_estado_turnos_seleccionados")
+
+    def test_cambia_el_estado_de_los_elegidos(self):
+        t1 = self._turno(self.lunes, time(9), estado=Turno.ESTADO_PENDIENTE)
+        t2 = self._turno(self.lunes, time(11), estado=Turno.ESTADO_PENDIENTE)
+        otro = self._turno(self.lunes, time(13), estado=Turno.ESTADO_PENDIENTE)
+        r = self.client.post(
+            self.url, {"turnos": [t1.pk, t2.pk], "estado": "confirmado"}, follow=True
+        )
+        self.assertContains(r, "Listo: 2 turnos quedaron como &#x27;Confirmado&#x27;.")
+        for turno, esperado in ((t1, "confirmado"), (t2, "confirmado"), (otro, "pendiente")):
+            turno.refresh_from_db()
+            self.assertEqual(turno.estado, esperado)
+
+    def test_cancelar_varios_avisa_un_mail_por_paciente(self):
+        t1 = self._turno(self.lunes, time(9))
+        t2 = self._turno(self.lunes, time(11))
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(self.url, {"turnos": [t1.pk, t2.pk], "estado": "cancelado"})
+        avisos = [m for m in mail.outbox if m.to == [self.paciente.email]]
+        self.assertEqual(len(avisos), 1)
+
+    def test_estado_invalido_o_sin_turnos(self):
+        turno = self._turno(self.lunes, time(9), estado=Turno.ESTADO_PENDIENTE)
+        r = self.client.post(self.url, {"turnos": [turno.pk], "estado": "por_verificar"}, follow=True)
+        self.assertContains(r, "Elegí a qué estado querés pasar los turnos.")
+        r = self.client.post(self.url, {"estado": "confirmado"}, follow=True)
+        self.assertContains(r, "No elegiste ningún turno.")
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_no_toca_turnos_de_otro_psicologo(self):
+        ajeno = self._turno(
+            self.lunes, time(9), psicologo=self.otro_psicologo, paciente=self.paciente_ajeno,
+            estado=Turno.ESTADO_PENDIENTE,
+        )
+        self.client.post(self.url, {"turnos": [ajeno.pk], "estado": "cancelado"})
+        ajeno.refresh_from_db()
+        self.assertEqual(ajeno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_reactivar_con_superposicion_informa_y_sigue_con_los_demas(self):
+        cancelado = self._turno(self.lunes, time(9), estado=Turno.ESTADO_CANCELADO)
+        self._turno(self.lunes, time(9))  # ocupa el horario
+        libre = self._turno(self.lunes, time(12), estado=Turno.ESTADO_CANCELADO)
+        r = self.client.post(
+            self.url, {"turnos": [cancelado.pk, libre.pk], "estado": "confirmado"}, follow=True
+        )
+        self.assertContains(r, "1 turno no se pudieron cambiar")
+        cancelado.refresh_from_db()
+        libre.refresh_from_db()
+        self.assertEqual(cancelado.estado, Turno.ESTADO_CANCELADO)
+        self.assertEqual(libre.estado, Turno.ESTADO_CONFIRMADO)
+
+    def test_solo_psicologos(self):
+        turno = self._turno(self.lunes, time(9), estado=Turno.ESTADO_PENDIENTE)
+        self.client.force_login(self.paciente)
+        r = self.client.post(self.url, {"turnos": [turno.pk], "estado": "cancelado"})
+        self.assertEqual(r.status_code, 403)

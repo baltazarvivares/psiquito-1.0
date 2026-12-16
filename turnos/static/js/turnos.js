@@ -798,3 +798,143 @@ if (menusAcciones.length) {
     });
   });
 }
+
+// ---------------------------------------------------------------------------
+// Tabla "Todos los turnos": "Ver más" abre los datos de cada turno y las
+// casillas permiten borrar varios a la vez. Sin JS el detalle queda visible
+// y el botón "Borrar elegidos" igual funciona (el servidor valida todo).
+// ---------------------------------------------------------------------------
+(function tablaTurnos() {
+  const filas = Array.from(document.querySelectorAll("[data-turno-fila]"));
+  if (!filas.length) {
+    return;
+  }
+
+  filas.forEach((fila) => {
+    const boton = fila.querySelector("[data-boton-detalle]");
+    const detalle = fila.querySelector("[data-detalle]");
+    const texto = fila.querySelector("[data-texto-detalle]");
+    if (!boton || !detalle) {
+      return;
+    }
+    const abrir = (abierto) => {
+      detalle.hidden = !abierto;
+      boton.setAttribute("aria-expanded", abierto ? "true" : "false");
+      fila.classList.toggle("turno-fila--abierta", abierto);
+      if (texto) {
+        texto.textContent = abierto ? "Ver menos" : "Ver más";
+      }
+    };
+    abrir(false);
+    boton.addEventListener("click", () => abrir(detalle.hidden));
+  });
+
+  const form = document.querySelector("[data-form-seleccionados]");
+  const casillas = Array.from(document.querySelectorAll("[data-casilla-turno]"));
+  const todos = document.querySelector("[data-seleccionar-todos]");
+  const contador = document.querySelector("[data-seleccion-contador]");
+  const barra = document.querySelector("[data-seleccion-barra]");
+  const acciones = document.querySelector("[data-seleccion-acciones]");
+  const selectEstado = document.querySelector("[data-estado-seleccionados]");
+  const botonEstado = document.querySelector("[data-boton-cambiar-estado]");
+  const botonBorrar = document.querySelector("[data-boton-borrar-seleccionados]");
+  const botonQuitar = document.querySelector("[data-quitar-seleccion]");
+  if (!form || !casillas.length) {
+    return;
+  }
+
+  const elegidas = () => casillas.filter((c) => c.checked);
+  const textoCantidad = (n) => (n === 1 ? "1 turno" : n + " turnos");
+
+  const actualizar = () => {
+    const cantidad = elegidas().length;
+    casillas.forEach((c) => {
+      c.closest("[data-turno-fila]").classList.toggle("turno-fila--elegida", c.checked);
+    });
+    if (contador) {
+      contador.textContent =
+        cantidad === 0
+          ? "Marcá las casillas para cambiar el estado o borrar varios turnos a la vez."
+          : "Elegiste " + textoCantidad(cantidad) + ".";
+    }
+    if (acciones) {
+      acciones.hidden = cantidad === 0;
+    }
+    if (botonBorrar) {
+      botonBorrar.textContent = cantidad > 1 ? "Borrar los " + cantidad + " turnos" : "Borrar el turno";
+    }
+    if (botonQuitar) {
+      botonQuitar.hidden = cantidad === 0;
+    }
+    if (barra) {
+      barra.classList.toggle("seleccion-barra--activa", cantidad > 0);
+    }
+    if (todos) {
+      todos.checked = cantidad === casillas.length;
+      todos.indeterminate = cantidad > 0 && cantidad < casillas.length;
+    }
+  };
+
+  casillas.forEach((c) => c.addEventListener("change", actualizar));
+  if (todos) {
+    todos.addEventListener("change", () => {
+      casillas.forEach((c) => {
+        c.checked = todos.checked;
+      });
+      actualizar();
+    });
+  }
+  if (botonQuitar) {
+    botonQuitar.addEventListener("click", () => {
+      casillas.forEach((c) => {
+        c.checked = false;
+      });
+      actualizar();
+      if (todos) {
+        todos.focus();
+      }
+    });
+  }
+
+  const listaTurnos = (lista) => {
+    const nombres = lista.slice(0, 5).map((c) => "• " + c.dataset.descripcion);
+    if (lista.length > 5) {
+      nombres.push("• y " + (lista.length - 5) + " más");
+    }
+    return nombres.join("\n");
+  };
+
+  form.addEventListener("submit", (evento) => {
+    const lista = elegidas();
+    if (!lista.length) {
+      evento.preventDefault();
+      return;
+    }
+    let mensaje;
+    if (evento.submitter === botonBorrar) {
+      mensaje =
+        (lista.length === 1
+          ? "¿Borrar definitivamente este turno?"
+          : "¿Borrar definitivamente estos " + lista.length + " turnos?") +
+        "\n\n" + listaTurnos(lista) +
+        "\n\nEsta acción no se puede deshacer. Si el paciente no viene, usá Cancelar o Ausente.";
+    } else {
+      if (selectEstado && !selectEstado.value) {
+        evento.preventDefault();
+        selectEstado.focus();
+        return;
+      }
+      const etiqueta = selectEstado.options[selectEstado.selectedIndex].text;
+      mensaje =
+        "¿Pasar " + textoCantidad(lista.length) + " a \"" + etiqueta + "\"?\n\n" + listaTurnos(lista);
+      if (selectEstado.value === "cancelado") {
+        mensaje += "\n\nA los pacientes con turnos futuros les llega un mail avisando la cancelación.";
+      }
+    }
+    if (!window.confirm(mensaje)) {
+      evento.preventDefault();
+    }
+  });
+
+  actualizar();
+})();

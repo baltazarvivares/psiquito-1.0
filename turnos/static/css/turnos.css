@@ -3,6 +3,10 @@
    quedan como alias para el CSS que todavía no se rediseñó.
    ========================================================================== */
 :root {
+  --punto-confirmado: #2E9E4F;
+  --punto-pendiente: #E8B100;
+  --punto-rojo: #D0352B;
+  --punto-realizado: #3B78C3;
   /* Colores */
   --fondo: #FAF7F2;
   --superficie: #FFFFFF;
@@ -32,8 +36,8 @@
   --estado-confirmado-fondo: #E5F2E6;
   --estado-realizado: #2C5A85;
   --estado-realizado-fondo: #E4EEF7;
-  --estado-ausente: #5B4B6B;
-  --estado-ausente-fondo: #EFEAF3;
+  --estado-ausente: #A3302A;
+  --estado-ausente-fondo: #FBE9E5;
   --estado-cancelado: #A23B2A;
   --estado-cancelado-fondo: #FBE9E5;
 
@@ -1180,15 +1184,7 @@ tbody tr:last-child td {
   flex-basis: 100%;
 }
 
-.tabla-turnos__acciones {
-  min-width: 17em;
-}
-
-.tabla-turnos__acciones .actions-group {
-  gap: var(--esp-4);
-}
-
-/* Tabla de turnos → tarjetas apiladas en pantallas chicas. */
+/* Inicio en pantallas chicas. */
 @media (max-width: 720px) {
   .inicio-header__acciones {
     align-items: stretch;
@@ -1215,7 +1211,254 @@ tbody tr:last-child td {
   .proximo-turno > :nth-child(n + 3) {
     grid-column: 1 / -1;
   }
+}
 
+/* ---------- Tabla "Todos los turnos" ----------
+   Cada turno es un <tbody>: la fila principal (lo importante) y la fila de
+   detalle que abre "Ver más". En celular cada turno es una tarjeta. */
+
+.texto-suave {
+  color: var(--texto-secundario);
+}
+
+.seleccion-barra {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-3);
+  margin-bottom: var(--esp-4);
+  padding: var(--esp-3) var(--esp-4);
+  background: var(--superficie-suave);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-md);
+}
+
+.seleccion-barra--activa {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--peligro-suave);
+  border-color: var(--peligro);
+}
+
+.seleccion-barra__fila,
+.seleccion-barra__estado {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--esp-2) var(--esp-4);
+}
+
+.seleccion-barra__estado label {
+  font-weight: 600;
+}
+
+.seleccion-barra__estado select {
+  width: auto;
+  min-height: var(--toque-min);
+}
+
+.seleccion-barra__todos {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.seleccion-barra__contador {
+  flex: 1 1 14em;
+  margin: 0;
+}
+
+.seleccion-barra__acciones {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--esp-3);
+  padding-top: var(--esp-3);
+  border-top: 1px solid var(--borde);
+}
+
+.casilla-turno {
+  width: 26px;
+  height: 26px;
+  margin: 0;
+  accent-color: var(--primario);
+  cursor: pointer;
+}
+
+.tabla-turnos {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.tabla-turnos td {
+  vertical-align: middle;
+}
+
+.tabla-turnos th.tabla-turnos__check,
+.tabla-turnos td.tabla-turnos__check {
+  width: 1%;
+  padding-right: 0;
+}
+
+/* Franja de color a la izquierda según el estado. */
+.turno-fila__principal > td:first-child {
+  border-left: 5px solid transparent;
+}
+
+.turno-fila--pendiente .turno-fila__principal > td:first-child { border-left-color: var(--punto-pendiente); }
+.turno-fila--confirmado .turno-fila__principal > td:first-child { border-left-color: var(--punto-confirmado); }
+.turno-fila--realizado .turno-fila__principal > td:first-child { border-left-color: var(--punto-realizado); }
+.turno-fila--ausente .turno-fila__principal > td:first-child,
+.turno-fila--cancelado .turno-fila__principal > td:first-child { border-left-color: var(--punto-rojo); }
+
+.turno-fila--elegida .turno-fila__principal > td {
+  background: var(--peligro-suave);
+}
+
+.turno-fila--abierta .turno-fila__principal > td {
+  border-bottom-color: transparent;
+}
+
+.tabla-turnos__fecha {
+  white-space: nowrap;
+}
+
+.tabla-turnos__dia {
+  display: block;
+  font-weight: 600;
+}
+
+.tabla-turnos__hora {
+  color: var(--texto-secundario);
+}
+
+.tabla-turnos__paciente {
+  font-size: var(--texto-md);
+  font-weight: 600;
+}
+
+/* Estado como punto de color; el nombre sale al pasar el mouse o tocarlo. */
+.estado-punto {
+  position: relative;
+  display: inline-block;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--borde-campo);
+  vertical-align: middle;
+  cursor: help;
+}
+
+.estado-punto--confirmado { background: var(--punto-confirmado); }
+.estado-punto--pendiente { background: var(--punto-pendiente); }
+.estado-punto--ausente,
+.estado-punto--cancelado { background: var(--punto-rojo); }
+.estado-punto--realizado { background: var(--punto-realizado); }
+
+.estado-punto[data-etiqueta]:hover::after,
+.estado-punto[data-etiqueta]:focus-visible::after,
+.estado-punto[data-etiqueta]:focus::after {
+  content: attr(data-etiqueta);
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  padding: var(--esp-1) var(--esp-3);
+  border-radius: var(--radio-sm);
+  background: var(--texto);
+  color: var(--superficie);
+  font-size: var(--texto-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.estado-punto[data-etiqueta]:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 3px;
+}
+
+.tabla-turnos__estado {
+  text-align: center;
+}
+
+.leyenda-estados {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--esp-2) var(--esp-5);
+  margin: 0 0 var(--esp-4);
+  padding: 0;
+  list-style: none;
+  font-size: var(--texto-xs);
+  color: var(--texto-secundario);
+}
+
+.leyenda-estados li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+}
+
+.leyenda-estados .estado-punto {
+  width: 14px;
+  height: 14px;
+  cursor: default;
+}
+
+.tabla-turnos__botones {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--esp-2);
+}
+
+.boton-detalle::after {
+  content: " ▾";
+}
+
+.boton-detalle[aria-expanded="true"]::after {
+  content: " ▴";
+}
+
+.tabla-turnos .turno-fila__detalle > td {
+  padding-top: 0;
+  background: var(--superficie-suave);
+  border-bottom: 1px solid var(--borde);
+}
+
+.turno-detalle {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12em, 1fr));
+  gap: var(--esp-3) var(--esp-5);
+  margin: 0;
+  padding: var(--esp-4) 0 var(--esp-3);
+}
+
+.turno-detalle dt {
+  font-size: var(--texto-xs);
+  color: var(--texto-secundario);
+}
+
+.turno-detalle dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.turno-detalle__acciones {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--esp-2);
+  padding-top: var(--esp-3);
+  border-top: 1px solid var(--borde);
+}
+
+@media (max-width: 720px) {
   .tabla-turnos-wrap {
     overflow: visible;
   }
@@ -1237,23 +1480,42 @@ tbody tr:last-child td {
     width: 100%;
   }
 
-  /* Tarjeta compacta: fecha y hora + estado / paciente / modalidad y
-     precio / acciones. Sin etiquetas repetidas. */
-  .tabla-turnos tr {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas:
-      "fecha estado"
-      "paciente paciente"
-      "modalidad precio"
-      "acciones acciones";
-    gap: var(--esp-1) var(--esp-3);
-    align-items: center;
+  /* Tarjeta: casilla + fecha + estado / paciente / obra social / botones. */
+  .turno-fila {
     margin-bottom: var(--esp-3);
-    padding: var(--esp-3) var(--esp-4);
     border: 1px solid var(--borde);
+    border-left-width: 6px;
     border-radius: var(--radio-md);
     background: var(--superficie);
+    overflow: hidden;
+  }
+
+  .turno-fila--pendiente { border-left-color: var(--punto-pendiente); }
+  .turno-fila--confirmado { border-left-color: var(--punto-confirmado); }
+  .turno-fila--realizado { border-left-color: var(--punto-realizado); }
+  .turno-fila--ausente,
+  .turno-fila--cancelado { border-left-color: var(--punto-rojo); }
+
+  .turno-fila__principal > td:first-child {
+    border-left: none;
+  }
+
+  .tabla-turnos tr.turno-fila__principal {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "check fecha estado"
+      "check paciente paciente"
+      "check obra obra"
+      "acciones acciones acciones";
+    gap: var(--esp-1) var(--esp-3);
+    align-items: center;
+    padding: var(--esp-3) var(--esp-4);
+  }
+
+  .turno-fila--elegida .turno-fila__principal,
+  .turno-fila--elegida .turno-fila__principal > td {
+    background: var(--peligro-suave);
   }
 
   .tabla-turnos td,
@@ -1263,36 +1525,112 @@ tbody tr:last-child td {
     border-bottom: none;
   }
 
+  .tabla-turnos td.tabla-turnos__check { grid-area: check; align-self: start; width: auto; }
   .tabla-turnos__fecha { grid-area: fecha; }
-  .tabla-turnos__estado { grid-area: estado; justify-self: end; }
+  .tabla-turnos__estado { grid-area: estado; justify-self: end; text-align: right; }
   .tabla-turnos__paciente { grid-area: paciente; }
-  .tabla-turnos__modalidad { grid-area: modalidad; }
-  .tabla-turnos__precio { grid-area: precio; justify-self: end; }
+  .tabla-turnos__obra-social { grid-area: obra; }
+
+  .tabla-turnos__dia {
+    display: inline;
+  }
 
   .tabla-turnos td.tabla-turnos__acciones {
     grid-area: acciones;
     margin-top: var(--esp-2);
-    padding-top: var(--esp-3);
-    border-top: 1px solid var(--borde);
   }
 
-  /* Fecha y hora en una sola línea. */
-  .tabla-turnos__fecha > div:nth-child(-n + 2) {
-    display: inline;
-    font-weight: 600;
+  .tabla-turnos__botones {
+    justify-content: stretch;
   }
 
-  .tabla-turnos__paciente .primary-cell {
-    font-size: var(--texto-md);
+  .tabla-turnos__botones > *,
+  .tabla-turnos__botones .btn {
+    flex: 1 1 0;
+    width: 100%;
   }
 
-  /* Los datos de contacto están en "Editar". */
-  .tabla-turnos__contacto {
+  .tabla-turnos tr.turno-fila__detalle > td {
+    padding: 0 var(--esp-4) var(--esp-4);
+  }
+
+  .turno-detalle {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .turno-detalle__acciones .inline-form,
+  .turno-detalle__acciones .btn {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  /* Con turnos elegidos, la barra queda fija abajo de la pantalla
+     (al alcance del pulgar) y no tapa la lista. */
+  .seleccion-barra--activa {
+    position: fixed;
+    top: auto;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    margin: 0;
+    gap: var(--esp-2);
+    border-radius: var(--radio-md) var(--radio-md) 0 0;
+    box-shadow: 0 -6px 18px rgba(43, 42, 40, 0.18);
+  }
+
+  .seleccion-barra--activa .seleccion-barra__todos,
+  .seleccion-barra--activa .seleccion-barra__estado label {
     display: none;
   }
 
-  .tabla-turnos__acciones {
+  .seleccion-barra--activa .seleccion-barra__fila {
+    flex-wrap: nowrap;
+    justify-content: space-between;
+  }
+
+  .seleccion-barra--activa .seleccion-barra__contador {
+    flex: 1 1 auto;
+    font-weight: 600;
+  }
+
+  .seleccion-barra--activa .seleccion-barra__acciones {
+    padding-top: var(--esp-2);
+    gap: var(--esp-2);
+  }
+
+  .seleccion-barra__estado {
+    flex: 1 1 100%;
+    flex-wrap: nowrap;
+    gap: var(--esp-2);
+  }
+
+  .seleccion-barra__estado select {
+    flex: 1 1 auto;
     min-width: 0;
+  }
+
+  .seleccion-barra__acciones > .btn {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  /* Lugar para la barra fija: que no tape el último turno. */
+  body:has(.seleccion-barra--activa) {
+    padding-bottom: 190px;
+  }
+
+  /* El punto está arriba a la derecha de la tarjeta: el cartel se abre a su izquierda. */
+  .tabla-turnos__estado .estado-punto[data-etiqueta]:hover::after,
+  .tabla-turnos__estado .estado-punto[data-etiqueta]:focus::after {
+    top: 50%;
+    bottom: auto;
+    left: auto;
+    right: calc(100% + 8px);
+    transform: translateY(-50%);
+  }
+
+  .seleccion-barra__estado .btn {
+    white-space: nowrap;
   }
 }
 

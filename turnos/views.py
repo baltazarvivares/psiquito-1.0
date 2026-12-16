@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.db import transaction
 from django.db.models import ProtectedError
 from django.http import Http404, HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -1794,6 +1795,119 @@ def eliminar_turno(request, id_turno):
         f"Se eliminó el turno de {paciente_nombre} ({fecha_str}).",
     )
     return _safe_redirect_back(request)
+
+def _turnos_elegidos(request):
+    """Own appointments ticked in the "Todos los turnos" table.
+
+    Ids of other psychologists or that no longer exist are ignored.
+    """
+    ids = [valor for valor in request.POST.getlist("turnos") if valor.isdigit()]
+    return list(
+        turnos_reales()
+        .filter(psicologo=request.user.psicologo, idTurno__in=ids)
+        .select_related("paciente", "psicologo")
+        .order_by("fecha", "hora")
+    )
+
+
+def _avisar_cancelaciones_por_paciente(turnos):
+    """One cancellation email per patient, with all of their dates."""
+    por_paciente = {}
+    for turno in turnos:
+        por_paciente.setdefault(turno.paciente_id, []).append(turno)
+    for turnos_paciente in por_paciente.values():
+        avisar_cancelacion_por_profesional(turnos_paciente)
+
+
+def _cantidad_turnos(cantidad):
+    return "1 turno" if cantidad == 1 else f"{cantidad} turnos"
+
+
+@login_required
+@require_POST
+def cambiar_estado_turnos_seleccionados(request):
+    """Change the status of several appointments of the psychologist at once."""
+    if not hasattr(request.user, "psicologo"):
+        return HttpResponseForbidden("No tenés permisos para administrar turnos.")
+
+    nuevo_estado = request.POST.get("estado", "").strip()
+    if nuevo_estado not in set(Turno.ESTADOS_TURNO):
+        messages.error(request, "Elegí a qué estado querés pasar los turnos.")
+        return _safe_redirect_back(request)
+    turnos = _turnos_elegidos(request)
+    if not turnos:
+        messages.error(request, "No elegiste ningún turno.")
+        return _safe_redirect_back(request)
+
+    cambiados, con_conflicto = [], 0
+    for turno in turnos:
+        try:
+            cambiados.append(actualizar_estado_turno(turno, nuevo_estado))
+        except TurnoNoDisponible:
+            con_conflicto += 1
+    if nuevo_estado == Turno.ESTADO_CANCELADO:
+        _avisar_cancelaciones_por_paciente(cambiados)
+
+    etiqueta = ESTADO_LABELS.get(nuevo_estado, nuevo_estado)
+    if cambiados:
+        verbo = "quedó" if len(cambiados) == 1 else "quedaron"
+        messages.success(
+            request,
+            f"Listo: {_cantidad_turnos(len(cambiados))} {verbo} como '{etiqueta}'.",
+        )
+    if con_conflicto:
+        messages.error(
+            request,
+            f"{_cantidad_turnos(con_conflicto)} no se pudieron cambiar porque su "
+            "horario se superpone con otro turno reservado.",
+        )
+    return _safe_redirect_back(request)
+
+
+@login_required
+@require_POST
+def eliminar_turnos_seleccionados(request):
+    """Delete several appointments of the psychologist at once.
+
+    The ones with payments are kept (same rule as ``eliminar_turno``) and the
+    psychologist is told how many were left and why.
+    """
+    if not hasattr(request.user, "psicologo"):
+        return HttpResponseForbidden("No tenés permisos para administrar turnos.")
+
+    turnos = _turnos_elegidos(request)
+    if not turnos:
+        messages.error(request, "No elegiste ningún turno para borrar.")
+        return _safe_redirect_back(request)
+
+    borrados, con_pagos = [], 0
+    for turno in turnos:
+        if turno.pagos.exists():
+            con_pagos += 1
+            continue
+        try:
+            with transaction.atomic():
+                turno.delete()
+        except ProtectedError:
+            # Se registró un pago entre el control y el borrado.
+            con_pagos += 1
+            continue
+        borrados.append(turno)
+
+    if borrados:
+        _avisar_cancelaciones_por_paciente(borrados)
+        if len(borrados) == 1:
+            messages.success(request, "Se borró 1 turno.")
+        else:
+            messages.success(request, f"Se borraron {len(borrados)} turnos.")
+    if con_pagos:
+        if con_pagos == 1:
+            texto = "1 turno no se borró porque tiene pagos registrados"
+        else:
+            texto = f"{con_pagos} turnos no se borraron porque tienen pagos registrados"
+        messages.error(request, f"{texto}: cancelalos en lugar de borrarlos.")
+    return _safe_redirect_back(request)
+
 
 # --- El paciente cancela o cambia su turno desde "Mis turnos" ---
 
