@@ -224,6 +224,14 @@ def _reducir_preapproval(cuerpo, operacion, preapproval_id=None):
     recurrencia = recurrencia if isinstance(recurrencia, dict) else {}
     datos["transaction_amount"] = recurrencia.get("transaction_amount")
     datos["currency_id"] = recurrencia.get("currency_id")
+    # Señales de que el preapproval llegó a autorizarse (ver
+    # ``services._hubo_autorizacion``). De la tarjeta solo si hay una cargada
+    # (nunca su id); de ``summarized`` la cantidad de cobros y la fecha del último.
+    resumen = cuerpo.get("summarized")
+    resumen = resumen if isinstance(resumen, dict) else {}
+    datos["cobros_realizados"] = resumen.get("charged_quantity")
+    datos["fecha_ultimo_cobro"] = resumen.get("last_charged_date")
+    datos["con_medio_de_pago"] = bool(cuerpo.get("card_id"))
     return datos
 
 

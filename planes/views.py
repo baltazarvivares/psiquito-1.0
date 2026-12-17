@@ -4,6 +4,8 @@ Vistas finas: la lógica está en ``planes.services``. Solo psicólogos
 (``_psicologo_o_403``, igual que ``pagos``).
 """
 
+import logging
+
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.http import HttpResponseForbidden, HttpResponseRedirect
@@ -13,6 +15,8 @@ from django.views.decorators.http import require_GET, require_POST
 from . import services
 from .forms import CancelarProForm
 from .models import Suscripcion
+
+logger = logging.getLogger("planes")
 
 MENSAJE_SOLO_PROFESIONALES = "Esta sección es solo para profesionales."
 MENSAJE_PRO_CANCELADO = (
@@ -33,8 +37,10 @@ def planes(request):
     """The professional's plan, its status and the Free vs Pro comparison.
 
     Mercado Pago comes back here (``back_url``, with ``preapproval_id`` in
-    the query, never trusted): a pending subscription is re-synced with MP
-    (best effort) and, if still pending, a "waiting for MP" note is shown.
+    the query, never trusted): a pending subscription not updated in the
+    last seconds is re-synced with MP (best effort,
+    ``services.sincronizar_al_volver``) and, if still pending, a "waiting
+    for MP" note is shown.
     """
     psicologo, denegado = _psicologo_o_403(request)
     if denegado:
@@ -71,7 +77,12 @@ def pasarme_a_pro(request):
     except services.SuscripcionNoIniciable as exc:
         messages.error(request, str(exc))
         return redirect("planes:planes")
-    if not suscripcion.mp_init_point.startswith("https://"):
+    if not services.init_point_valido(suscripcion.mp_init_point):
+        # Nunca se redirige fuera de Mercado Pago (fila adulterada o respuesta rara).
+        logger.error(
+            "Link de Mercado Pago inválido en la suscripción %s: no se redirige.",
+            suscripcion.pk,
+        )
         messages.error(request, services.MENSAJE_MP_ERROR)
         return redirect("planes:planes")
     return HttpResponseRedirect(suscripcion.mp_init_point)

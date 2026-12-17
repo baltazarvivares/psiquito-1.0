@@ -1120,7 +1120,7 @@ class _SuscripcionMixin(_PlanesMixin):
             self.mocks[nombre] = parche.start()
             self.addCleanup(parche.stop)
         self.mocks["crear_preapproval"].return_value = {
-            "id": PRE_ID, "init_point": "https://mp.example/checkout/1", "status": "pending",
+            "id": PRE_ID, "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1", "status": "pending",
             "last_modified": _fecha_iso(self.ahora),
         }
 
@@ -1128,7 +1128,7 @@ class _SuscripcionMixin(_PlanesMixin):
         datos = {
             "id": PRE_ID, "status": status,
             "external_reference": f"suscripcion-{suscripcion.pk}" if suscripcion else "",
-            "init_point": "https://mp.example/checkout/1",
+            "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1",
             "next_payment_date": _fecha_iso(self.ahora + timedelta(days=30)),
             "last_modified": _fecha_iso(self.ahora + timedelta(seconds=segundos)),
             "date_created": _fecha_iso(self.ahora),
@@ -1177,7 +1177,7 @@ class IniciarSuscripcionTests(_SuscripcionMixin, TestCase):
         suscripcion.refresh_from_db()
         self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_PENDIENTE)
         self.assertEqual(suscripcion.mp_preapproval_id, PRE_ID)
-        self.assertEqual(suscripcion.mp_init_point, "https://mp.example/checkout/1")
+        self.assertEqual(suscripcion.mp_init_point, "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1")
         self.assertTrue(suscripcion.con_prueba_gratis)
         self.assertEqual(suscripcion.monto_ars, Decimal("12346"))
         self.assertEqual(suscripcion.cotizacion_usada, Decimal("1234.56"))
@@ -1215,16 +1215,17 @@ class IniciarSuscripcionTests(_SuscripcionMixin, TestCase):
         for numero, (nombre, preparar) in enumerate(casos):
             with self.subTest(caso=nombre):
                 self.mocks["crear_preapproval"].return_value = {
-                    "id": f"pre-vieja-{numero}", "init_point": "https://mp.example/checkout/v",
+                    "id": f"pre-vieja-{numero}", "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=v",
                 }
                 vieja = services.iniciar_suscripcion(self.psicologo)
                 preparar(vieja)
                 self.mocks["crear_preapproval"].return_value = {
-                    "id": f"pre-nueva-{numero}", "init_point": "https://mp.example/checkout/n",
+                    "id": f"pre-nueva-{numero}", "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=n",
                 }
                 nueva = services.iniciar_suscripcion(self.psicologo)
                 self.assertNotEqual(vieja.pk, nueva.pk)
-                self.mocks["cancelar_preapproval"].assert_called_with(f"pre-vieja-{numero}")
+                # Una pendiente reemplazada se cancela solo acá (S4).
+                self.mocks["cancelar_preapproval"].assert_not_called()
                 vieja.refresh_from_db()
                 self.assertEqual(vieja.estado, Suscripcion.ESTADO_CANCELADA)
                 self.assertTrue(vieja.eventos.filter(detalle__icontains="reemplazada").exists())
@@ -1235,18 +1236,19 @@ class IniciarSuscripcionTests(_SuscripcionMixin, TestCase):
                 Suscripcion.objects.filter(pk=nueva.pk).update(estado=Suscripcion.ESTADO_CANCELADA)
 
     def test_si_no_se_puede_cancelar_la_vieja_no_crea_otra(self):
+        # Solo las pausadas se cancelan en MP al reemplazarlas.
         _cotizacion("1500")
-        vieja = services.iniciar_suscripcion(self.psicologo)
-        Suscripcion.objects.filter(pk=vieja.pk).update(
-            creada_en=timezone.now() - timedelta(hours=25)
+        vieja = self._suscripcion(
+            Suscripcion.ESTADO_PAUSADA, mp_preapproval_id=PRE_ID, autorizada_en=self.ahora,
         )
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("paused")
         self.mocks["cancelar_preapproval"].side_effect = ErrorMPTransitorio("x")
         with self.assertRaises(services.SuscripcionNoIniciable):
             services.iniciar_suscripcion(self.psicologo)
         vieja.refresh_from_db()
-        self.assertEqual(vieja.estado, Suscripcion.ESTADO_PENDIENTE)
+        self.assertEqual(vieja.estado, Suscripcion.ESTADO_PAUSADA)
         self.assertEqual(Suscripcion.objects.count(), 1)
-        self.assertEqual(self.mocks["crear_preapproval"].call_count, 1)
+        self.mocks["crear_preapproval"].assert_not_called()
 
     def test_ya_pro(self):
         _cotizacion("1500")
@@ -1372,7 +1374,10 @@ class SincronizarSuscripcionTests(_SuscripcionMixin, TestCase):
         Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
             estado=Suscripcion.ESTADO_AUTORIZADA
         )
-        self.mocks["obtener_preapproval"].return_value = self._datos_mp("cancelled")
+        # GET antes del PUT (sigue autorizada) y después (ya cancelada).
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("authorized"), self._datos_mp("cancelled", segundos=5),
+        ]
         with self.captureOnCommitCallbacks(execute=True):
             services.cancelar_suscripcion(self.psicologo)
         self.mocks["cancelar_preapproval"].assert_called_once_with(PRE_ID)
@@ -1383,6 +1388,7 @@ class SincronizarSuscripcionTests(_SuscripcionMixin, TestCase):
         self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
 
     def test_cancelar_sin_suscripcion_o_con_error_de_mp(self):
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("pending")
         self.mocks["cancelar_preapproval"].side_effect = ErrorMPTransitorio("x")
         with self.assertRaises(services.SuscripcionNoCancelable):
             services.cancelar_suscripcion(self.psicologo)
@@ -1661,7 +1667,7 @@ class IniciarSuscripcionS3Tests(_SuscripcionMixin, TestCase):
 
         def registrar(*args, **kwargs):
             profundidades.append(len(connection.savepoint_ids))
-            return {"id": "pre-1", "init_point": "https://mp.example/checkout/1"}
+            return {"id": "pre-1", "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1"}
 
         self.mocks["crear_preapproval"].side_effect = registrar
         vieja = services.iniciar_suscripcion(self.psicologo)
@@ -1674,12 +1680,14 @@ class IniciarSuscripcionS3Tests(_SuscripcionMixin, TestCase):
         )
         self.mocks["crear_preapproval"].side_effect = lambda *a, **k: (
             profundidades.append(len(connection.savepoint_ids))
-            or {"id": "pre-2", "init_point": "https://mp.example/checkout/2"}
+            or {"id": "pre-2", "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=2"}
         )
         nueva = services.iniciar_suscripcion(self.psicologo)
         self.assertNotEqual(vieja.pk, nueva.pk)
-        # crear, GET, cancelar y crear: todas fuera de cualquier transacción.
-        self.assertEqual(profundidades, [base] * 4)
+        # crear, GET y crear (la pendiente vieja no se cancela en MP): todas
+        # fuera de cualquier transacción.
+        self.assertEqual(profundidades, [base] * 3)
+        self.mocks["cancelar_preapproval"].assert_not_called()
 
     def test_cotizacion_vieja_no_se_suscribe(self):
         _cotizacion("1500", dias_atras=4)
@@ -1733,7 +1741,7 @@ class IniciarSuscripcionS3Tests(_SuscripcionMixin, TestCase):
         pendiente = services.iniciar_suscripcion(self.psicologo)
         self.mocks["obtener_preapproval"].return_value = self._datos_mp("cancelled", segundos=5)
         self.mocks["crear_preapproval"].return_value = {
-            "id": "pre-nueva", "init_point": "https://mp.example/checkout/n",
+            "id": "pre-nueva", "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=n",
         }
         nueva = services.iniciar_suscripcion(self.psicologo)
         self.assertNotEqual(nueva.pk, pendiente.pk)
@@ -1745,7 +1753,7 @@ class IniciarSuscripcionS3Tests(_SuscripcionMixin, TestCase):
         self.mocks["obtener_preapproval"].side_effect = ErrorMPPermanente("x", status=404)
         self.mocks["cancelar_preapproval"].side_effect = ErrorMPPermanente("x", status=404)
         self.mocks["crear_preapproval"].return_value = {
-            "id": "pre-nueva", "init_point": "https://mp.example/checkout/n",
+            "id": "pre-nueva", "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=n",
         }
         with self.assertLogs("planes", "WARNING"):
             nueva = services.iniciar_suscripcion(self.psicologo)
@@ -1798,13 +1806,13 @@ class IniciarSuscripcionS3Tests(_SuscripcionMixin, TestCase):
             # El webhook llega antes de que se guarde el id (por external_reference).
             pk = int(datos["external_reference"].split("-")[1])
             Suscripcion.objects.filter(pk=pk).update(mp_preapproval_id=PRE_ID)
-            return {"id": PRE_ID, "init_point": "https://mp.example/checkout/1"}
+            return {"id": PRE_ID, "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1"}
 
         self.mocks["crear_preapproval"].side_effect = crear_y_notificar
         suscripcion = services.iniciar_suscripcion(self.psicologo)
         suscripcion.refresh_from_db()
         self.assertEqual(suscripcion.mp_preapproval_id, PRE_ID)
-        self.assertEqual(suscripcion.mp_init_point, "https://mp.example/checkout/1")
+        self.assertEqual(suscripcion.mp_init_point, "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1")
 
 
 class RegistrarCobroS3Tests(_SuscripcionMixin, TestCase):
@@ -2149,7 +2157,7 @@ class PantallaPlanesTests(_SuscripcionMixin, TestCase):
         self.assertEqual(cliente.post(reverse("planes:pasarme_a_pro")).status_code, 403)
         respuesta = self.client.post(reverse("planes:pasarme_a_pro"))
         self.assertEqual(respuesta.status_code, 302)
-        self.assertEqual(respuesta["Location"], "https://mp.example/checkout/1")
+        self.assertEqual(respuesta["Location"], "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1")
         suscripcion = Suscripcion.objects.get()
         self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_PENDIENTE)
 
@@ -2162,7 +2170,7 @@ class PantallaPlanesTests(_SuscripcionMixin, TestCase):
         self.assertContains(respuesta, "Pendiente de confirmar en Mercado Pago")
         self.assertNotContains(respuesta, "Estamos esperando la confirmación")
         respuesta = self.client.post(reverse("planes:pasarme_a_pro"))
-        self.assertEqual(respuesta["Location"], "https://mp.example/checkout/1")
+        self.assertEqual(respuesta["Location"], "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1")
         self.assertEqual(self.mocks["crear_preapproval"].call_count, 1)
 
     def test_errores_del_servicio_como_mensaje(self):
@@ -2183,16 +2191,23 @@ class PantallaPlanesTests(_SuscripcionMixin, TestCase):
         self.client.force_login(self.psicologo)
         self.client.post(reverse("planes:pasarme_a_pro"))
         self.mocks["obtener_preapproval"].reset_mock()
+
+        def envejecer():
+            Suscripcion.objects.update(actualizada_en=timezone.now() - timedelta(seconds=31))
+
+        envejecer()
         respuesta = self.client.get(self.url, {"preapproval_id": "cualquiera"})
         self.mocks["obtener_preapproval"].assert_called_once_with(PRE_ID)
         self.assertContains(respuesta, "Estamos esperando la confirmación de Mercado Pago")
         # MP falla: la pantalla carga igual.
+        envejecer()
         self.mocks["obtener_preapproval"].side_effect = ErrorMPTransitorio("x")
         with self.assertLogs("planes", "WARNING"):
             respuesta = self.client.get(self.url, {"preapproval_id": PRE_ID})
         self.assertEqual(respuesta.status_code, 200)
         self.assertContains(respuesta, "Estamos esperando la confirmación de Mercado Pago")
         # Ya autorizó: es Pro, sin el aviso de espera.
+        envejecer()
         self.mocks["obtener_preapproval"].side_effect = None
         self.mocks["obtener_preapproval"].return_value = self._datos_mp("authorized", segundos=5)
         with self.captureOnCommitCallbacks(execute=True):
@@ -2202,7 +2217,10 @@ class PantallaPlanesTests(_SuscripcionMixin, TestCase):
 
     def test_cancelar_pro(self):
         self._suscripcion(mp_preapproval_id=PRE_ID, autorizada_en=self.ahora)
-        self.mocks["obtener_preapproval"].return_value = self._datos_mp("cancelled", segundos=5)
+        # GET antes del PUT (autorizada) y después (cancelada).
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("authorized"), self._datos_mp("cancelled", segundos=5),
+        ]
         self.client.force_login(self.psicologo)
         # Sin confirmar: no se cancela.
         respuesta = self.client.post(reverse("planes:cancelar_pro"), follow=True)
@@ -2222,6 +2240,7 @@ class PantallaPlanesTests(_SuscripcionMixin, TestCase):
 
     def test_cancelar_con_error_de_mp(self):
         self._suscripcion(mp_preapproval_id=PRE_ID, autorizada_en=self.ahora)
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("authorized")
         self.mocks["cancelar_preapproval"].side_effect = ErrorMPTransitorio("x")
         self.client.force_login(self.psicologo)
         respuesta = self.client.post(
@@ -2277,3 +2296,379 @@ class PantallaPlanesTests(_SuscripcionMixin, TestCase):
         # Con Pro, sin aviso.
         self._suscripcion()
         self.assertNotContains(self.client.get(reverse("turnos:pacientes")), "del plan Gratis")
+
+
+# --- S4: arreglos de la revisión de S3 -----------------------------------------
+
+
+class ReemplazoYCancelacionS4Tests(_SuscripcionMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        _cotizacion("1500")
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("pending")
+
+    def _pausada(self, **extra):
+        return self._suscripcion(
+            Suscripcion.ESTADO_PAUSADA, mp_preapproval_id=PRE_ID,
+            autorizada_en=self.ahora - timedelta(days=40), **extra,
+        )
+
+    # 1. Reemplazo de una pendiente o pausada.
+
+    def test_pendiente_reemplazada_solo_se_cancela_aca(self):
+        pendiente = services.iniciar_suscripcion(self.psicologo)
+        self.assertTrue(pendiente.con_prueba_gratis)
+        Suscripcion.objects.filter(pk=pendiente.pk).update(
+            creada_en=timezone.now() - timedelta(hours=25)
+        )
+        self.mocks["crear_preapproval"].return_value = {
+            "id": "pre-nueva",
+            "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=n",
+        }
+        nueva = services.iniciar_suscripcion(self.psicologo)
+        self.assertNotEqual(nueva.pk, pendiente.pk)
+        self.mocks["cancelar_preapproval"].assert_not_called()
+        pendiente.refresh_from_db()
+        self.assertEqual(pendiente.estado, Suscripcion.ESTADO_CANCELADA)
+        self.assertIsNone(pendiente.autorizada_en)
+        # La nueva conserva la prueba: la vieja nunca se autorizó.
+        self.assertTrue(nueva.con_prueba_gratis)
+        # Después el profesional autoriza la vieja en MP: se cancela allá, no
+        # revive, y su prueba queda usada.
+        with self.assertLogs("planes", "ERROR"):
+            self._sincronizar(self._datos_mp("authorized", segundos=5))
+        pendiente.refresh_from_db()
+        self.assertEqual(pendiente.estado, Suscripcion.ESTADO_CANCELADA)
+        self.assertIsNotNone(pendiente.autorizada_en)
+        self.mocks["cancelar_preapproval"].assert_called_once_with(PRE_ID)
+        self.assertTrue(uso_prueba_gratis(self.psicologo))
+        self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
+
+    def test_pausada_autorizada_justo_antes_del_put_no_se_reemplaza(self):
+        pausada = self._pausada()
+        # El GET de ``_vigente_al_dia`` dice pausada; el de antes del PUT, autorizada.
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("paused"), self._datos_mp("authorized", segundos=5),
+        ]
+        with self.captureOnCommitCallbacks(execute=True), \
+                self.assertRaises(services.SuscripcionNoIniciable) as ctx:
+            services.iniciar_suscripcion(self.psicologo)
+        self.assertEqual(str(ctx.exception), services.MENSAJE_YA_ES_PRO)
+        self.mocks["cancelar_preapproval"].assert_not_called()
+        self.mocks["crear_preapproval"].assert_not_called()
+        pausada.refresh_from_db()
+        self.assertEqual(pausada.estado, Suscripcion.ESTADO_AUTORIZADA)
+
+    def test_pausada_se_cancela_en_mp_fuera_de_transaccion_y_se_crea_otra(self):
+        pausada = self._pausada()
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("paused")
+        base = len(connection.savepoint_ids)
+        profundidades = []
+        self.mocks["cancelar_preapproval"].side_effect = lambda *a: (
+            profundidades.append(len(connection.savepoint_ids)) or {}
+        )
+        self.mocks["crear_preapproval"].return_value = {
+            "id": "pre-nueva",
+            "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=n",
+        }
+        nueva = services.iniciar_suscripcion(self.psicologo)
+        self.assertNotEqual(nueva.pk, pausada.pk)
+        self.assertFalse(nueva.con_prueba_gratis)
+        self.mocks["cancelar_preapproval"].assert_called_once_with(PRE_ID)
+        self.assertEqual(profundidades, [base])
+        # Se relee de MP justo antes del PUT (además del GET inicial).
+        self.assertEqual(self.mocks["obtener_preapproval"].call_count, 2)
+        pausada.refresh_from_db()
+        self.assertEqual(pausada.estado, Suscripcion.ESTADO_CANCELADA)
+
+    # 2. Cancelación por el profesional y señales de autorización.
+
+    def test_cancelar_pendiente_que_mp_ya_autorizo_gasta_la_prueba(self):
+        pendiente = self._suscripcion(
+            Suscripcion.ESTADO_PENDIENTE, mp_preapproval_id=PRE_ID, con_prueba_gratis=True,
+        )
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("authorized"), self._datos_mp("cancelled", segundos=5),
+        ]
+        with self.captureOnCommitCallbacks(execute=True):
+            services.cancelar_suscripcion(self.psicologo)
+        self.mocks["cancelar_preapproval"].assert_called_once_with(PRE_ID)
+        pendiente.refresh_from_db()
+        self.assertEqual(pendiente.estado, Suscripcion.ESTADO_CANCELADA)
+        self.assertIsNotNone(pendiente.autorizada_en)
+        self.assertTrue(uso_prueba_gratis(self.psicologo))
+
+    def test_cancelar_la_que_mp_ya_cancelo_no_hace_put(self):
+        suscripcion = self._suscripcion(mp_preapproval_id=PRE_ID, autorizada_en=self.ahora)
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("cancelled")
+        with self.captureOnCommitCallbacks(execute=True):
+            services.cancelar_suscripcion(self.psicologo)
+        self.mocks["cancelar_preapproval"].assert_not_called()
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_CANCELADA)
+
+    def test_cancelar_si_mp_no_responde_al_get_no_cambia_nada(self):
+        suscripcion = self._suscripcion(mp_preapproval_id=PRE_ID, autorizada_en=self.ahora)
+        self.mocks["obtener_preapproval"].side_effect = ErrorMPTransitorio("x")
+        with self.assertRaises(services.SuscripcionNoCancelable):
+            services.cancelar_suscripcion(self.psicologo)
+        self.mocks["cancelar_preapproval"].assert_not_called()
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_AUTORIZADA)
+
+    def test_sincronizar_a_cancelada_o_pausada_con_senales_marca_autorizada_en(self):
+        suscripcion = self._suscripcion(
+            Suscripcion.ESTADO_PENDIENTE, mp_preapproval_id=PRE_ID, con_prueba_gratis=True,
+        )
+        casos = (
+            ("cobros en MP", "cancelled", {"cobros_realizados": 1}, {}),
+            ("último cobro en MP", "cancelled",
+             {"fecha_ultimo_cobro": _fecha_iso(self.ahora)}, {}),
+            ("tarjeta cargada", "paused", {"con_medio_de_pago": True}, {}),
+            ("cobro registrado acá", "cancelled", {}, {"ultimo_cobro_en": self.ahora}),
+        )
+        for nombre, status, extra_mp, extra_local in casos:
+            with self.subTest(caso=nombre):
+                Suscripcion.objects.filter(pk=suscripcion.pk).update(**{
+                    "estado": Suscripcion.ESTADO_PENDIENTE, "autorizada_en": None,
+                    "mp_fecha_ultima_actualizacion": None, "ultimo_cobro_en": None,
+                    **extra_local,
+                })
+                self._sincronizar(self._datos_mp(status, **extra_mp))
+                suscripcion.refresh_from_db()
+                self.assertIsNotNone(suscripcion.autorizada_en)
+        # Sin señales (``next_payment_date`` sola no cuenta: MP la pone en
+        # las pendientes): checkout abandonado, la prueba sigue disponible.
+        Suscripcion.objects.filter(pk=suscripcion.pk).update(
+            estado=Suscripcion.ESTADO_PENDIENTE, autorizada_en=None,
+            mp_fecha_ultima_actualizacion=None, ultimo_cobro_en=None,
+        )
+        self._sincronizar(self._datos_mp(
+            "cancelled", cobros_realizados=0, fecha_ultimo_cobro=None, con_medio_de_pago=False,
+        ))
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_CANCELADA)
+        self.assertIsNone(suscripcion.autorizada_en)
+        self.assertFalse(uso_prueba_gratis(self.psicologo))
+
+    def test_prueba_usada_si_hubo_cobros_aunque_falte_autorizada_en(self):
+        self._suscripcion(
+            Suscripcion.ESTADO_CANCELADA, con_prueba_gratis=True,
+            ultimo_cobro_estado=Suscripcion.COBRO_APROBADO,
+        )
+        self.assertTrue(uso_prueba_gratis(self.psicologo))
+
+    # 3. 400/404 en el PUT cuando MP no la conoce.
+
+    def test_cancelar_400_o_404_si_mp_no_la_conoce_cancela_solo_aca(self):
+        for status in (400, 404):
+            with self.subTest(status=status):
+                suscripcion = self._suscripcion(
+                    mp_preapproval_id=f"pre-{status}", autorizada_en=self.ahora,
+                )
+                self.mocks["obtener_preapproval"].side_effect = ErrorMPPermanente("x", status=404)
+                self.mocks["cancelar_preapproval"].side_effect = ErrorMPPermanente(
+                    "x", status=status
+                )
+                with self.assertLogs("planes", "WARNING"), \
+                        self.captureOnCommitCallbacks(execute=True):
+                    services.cancelar_suscripcion(self.psicologo)
+                suscripcion.refresh_from_db()
+                self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_CANCELADA)
+
+    def test_cancelar_400_si_mp_la_conoce_es_error(self):
+        suscripcion = self._suscripcion(mp_preapproval_id=PRE_ID, autorizada_en=self.ahora)
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("authorized")
+        self.mocks["cancelar_preapproval"].side_effect = ErrorMPPermanente("x", status=400)
+        with self.assertRaises(services.SuscripcionNoCancelable):
+            services.cancelar_suscripcion(self.psicologo)
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_AUTORIZADA)
+
+
+@override_settings(**MP_PLANES)
+class MPPlanesS4Tests(SimpleTestCase):
+    def setUp(self):
+        planes_mp.olvidar_token()
+        self.addCleanup(planes_mp.olvidar_token)
+        parche = mock.patch("planes.mp.requests.request")
+        self.request = parche.start()
+        self.addCleanup(parche.stop)
+
+    def test_senales_de_autorizacion_sin_datos_de_la_tarjeta(self):
+        self.request.return_value = _Respuesta(200, _cuerpo_preapproval(
+            card_id=123456789, payment_method_id="visa",
+            summarized={"charged_quantity": 2, "last_charged_date": "2026-12-01T10:00:00.000-03:00",
+                        "semaphore": "green"},
+        ))
+        datos = planes_mp.obtener_preapproval(PRE_ID)
+        self.assertEqual(datos["cobros_realizados"], 2)
+        self.assertEqual(datos["fecha_ultimo_cobro"], "2026-12-01T10:00:00.000-03:00")
+        self.assertIs(datos["con_medio_de_pago"], True)
+        self.assertNotIn("card_id", datos)
+        self.assertNotIn(123456789, datos.values())
+        self.request.return_value = _Respuesta(200, _cuerpo_preapproval(status="pending"))
+        datos = planes_mp.obtener_preapproval(PRE_ID)
+        self.assertIsNone(datos["cobros_realizados"])
+        self.assertIs(datos["con_medio_de_pago"], False)
+
+
+class AjustarMontosS4Tests(_SuscripcionMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        _cotizacion("1600")
+        self.suscripcion = self._suscripcion(
+            mp_preapproval_id=PRE_ID, proximo_cobro=self.ahora + timedelta(days=2),
+        )
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp(
+            next_payment_date=_fecha_iso(self.suscripcion.proximo_cobro),
+        )
+
+    def test_put_fuera_de_transaccion(self):
+        base = len(connection.savepoint_ids)
+        profundidades = []
+        self.mocks["modificar_monto"].side_effect = lambda *a: (
+            profundidades.append(len(connection.savepoint_ids)) or {}
+        )
+        resumen = services.ajustar_montos(self.ahora)
+        self.assertEqual(resumen.ajustadas, [self.suscripcion.pk])
+        self.assertEqual(profundidades, [base])
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.monto_ars, Decimal("16000"))
+        self.assertEqual(self.suscripcion.ajustada_para, self.suscripcion.proximo_cobro)
+
+    def test_si_cambia_durante_el_put_no_se_guarda(self):
+        casos = (
+            ("pausada", {"estado": Suscripcion.ESTADO_PAUSADA}),
+            ("ya ajustada", {"ajustada_para": self.ahora + timedelta(days=2),
+                             "monto_ars": Decimal("16000")}),
+        )
+        for nombre, cambios in casos:
+            with self.subTest(caso=nombre):
+                Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
+                    estado=Suscripcion.ESTADO_AUTORIZADA, ajustada_para=None,
+                    monto_ars=Decimal("15000"),
+                )
+                EventoSuscripcion.objects.all().delete()
+                self.mocks["modificar_monto"].reset_mock()
+                self.mocks["modificar_monto"].side_effect = lambda *a, c=cambios: (
+                    Suscripcion.objects.filter(pk=self.suscripcion.pk).update(**c) and {}
+                )
+                with mock.patch("planes.services.sincronizar_suscripcion",
+                                return_value=services.RESULTADO_SIN_CAMBIOS), \
+                        self.assertLogs("planes", "INFO"):
+                    resumen = services.ajustar_montos(self.ahora)
+                self.mocks["modificar_monto"].assert_called_once()
+                self.assertEqual((resumen.ajustadas, resumen.sin_cambio), ([], []))
+                self.assertFalse(EventoSuscripcion.objects.filter(origen="ajuste").exists())
+
+
+class RegistrarCobroS4Tests(_SuscripcionMixin, TestCase):
+    def test_sin_fecha_no_pisa_ultimo_cobro_en(self):
+        antes = self.ahora - timedelta(days=10)
+        suscripcion = self._suscripcion(mp_preapproval_id=PRE_ID, ultimo_cobro_en=antes)
+        self.mocks["obtener_authorized_payment"].return_value = {
+            "id": 7001, "preapproval_id": PRE_ID, "status": "processed",
+            "last_modified": None, "date_created": None,
+            "payment": {"id": 1, "status": "approved", "status_detail": "accredited"},
+        }
+        self.assertEqual(services.registrar_cobro("7001"), services.RESULTADO_ACTUALIZADA)
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.ultimo_cobro_estado, Suscripcion.COBRO_APROBADO)
+        self.assertEqual(suscripcion.ultimo_cobro_en, antes)
+        # Sin fecha previa tampoco se inventa una.
+        Suscripcion.objects.filter(pk=suscripcion.pk).update(
+            ultimo_cobro_en=None, ultimo_cobro_estado="", detalle="",
+        )
+        services.registrar_cobro("7001")
+        suscripcion.refresh_from_db()
+        self.assertIsNone(suscripcion.ultimo_cobro_en)
+        self.assertEqual(suscripcion.ultimo_cobro_estado, Suscripcion.COBRO_APROBADO)
+
+
+class AvisoLimiteConReservasS4Tests(_PlanesMixin, _ReservaConPagoMixin, TestCase):
+    def setUp(self):
+        _ReservaConPagoMixin.setUp(self)
+        self._numero = 0
+
+    def _reserva_online(self, paciente, hora="09:00"):
+        return turnos_services.guardar_turno_con_paciente(
+            self.psicologo,
+            {
+                "fecha": self.lunes, "hora": hora, "modalidad": Turno.MODALIDAD_VIRTUAL,
+                "estado": Turno.ESTADO_PENDIENTE, "precio": self.psicologo.precio_turno,
+            },
+            paciente=paciente, validar_horario=True, reserva_online=True,
+        )
+
+    def test_el_aviso_cuenta_igual_que_el_limite(self):
+        self._llenar_cartera(14)
+        turno = self._reserva_online(self._paciente_nuevo(en_cartera=False))
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        aviso = services.aviso_limite_pacientes(self.psicologo)
+        self.assertEqual(aviso, {"cantidad": 15, "maximo": 15, "lleno": True, "reservas": 1})
+        self.assertFalse(puede_agregar_paciente(self.psicologo))
+        self.client.force_login(self.psicologo)
+        respuesta = self.client.get(reverse("turnos:pacientes"))
+        self.assertContains(
+            respuesta,
+            "Tenés 15 de 15 lugares ocupados del plan Gratis "
+            "(incluye 1 reserva con pago pendiente).",
+        )
+        self.assertContains(respuesta, "No podés agregar pacientes nuevos")
+
+
+class PantallaPlanesS4Tests(_SuscripcionMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        _cotizacion("1500")
+        self.url = reverse("planes:planes")
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("pending")
+        self.client.force_login(self.psicologo)
+
+    def test_volver_de_mp_no_resincroniza_si_se_actualizo_hace_poco(self):
+        self.client.post(reverse("planes:pasarme_a_pro"))
+        self.mocks["obtener_preapproval"].reset_mock()
+        respuesta = self.client.get(self.url, {"preapproval_id": PRE_ID})
+        self.mocks["obtener_preapproval"].assert_not_called()
+        self.assertContains(respuesta, "Estamos esperando la confirmación de Mercado Pago")
+        Suscripcion.objects.update(actualizada_en=timezone.now() - timedelta(seconds=31))
+        self.client.get(self.url, {"preapproval_id": PRE_ID})
+        self.assertEqual(self.mocks["obtener_preapproval"].call_count, 1)
+        # La sincronización guardó la fila: recargar enseguida no vuelve a consultar.
+        self.client.get(self.url, {"preapproval_id": PRE_ID})
+        self.assertEqual(self.mocks["obtener_preapproval"].call_count, 1)
+
+    def test_init_point_valido(self):
+        validos = (
+            "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=1",
+            "https://mercadopago.com.ar/x",
+            "https://www.mercadopago.com/x",
+            "https://WWW.MercadoPago.com.ar:443/x",
+        )
+        invalidos = (
+            "", None, "http://www.mercadopago.com.ar/x",
+            "https://mercadopago.com.ar.evil.example/x",
+            "https://evilmercadopago.com.ar/x",
+            "https://www.mercadopago.com.ar@evil.example/x",
+            "https://user:pass@www.mercadopago.com.ar/x",
+            "https://www.mercadopago.com.ar:8443/x",
+            "https://www.mercadopago.com.br/x",
+            "javascript:alert(1)",
+            "https://[::1/x",
+        )
+        for url in validos:
+            with self.subTest(url=url):
+                self.assertTrue(services.init_point_valido(url))
+        for url in invalidos:
+            with self.subTest(url=url):
+                self.assertFalse(services.init_point_valido(url))
+
+    def test_init_point_de_otro_host_no_se_sigue(self):
+        self.mocks["crear_preapproval"].return_value = {
+            "id": PRE_ID, "init_point": "https://mercadopago.com.ar.evil.example/checkout",
+        }
+        with self.assertLogs("planes", "ERROR"):
+            respuesta = self.client.post(reverse("planes:pasarme_a_pro"), follow=True)
+        self.assertRedirects(respuesta, self.url)
+        self.assertContains(respuesta, services.MENSAJE_MP_ERROR)
