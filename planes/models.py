@@ -51,14 +51,17 @@ class Suscripcion(models.Model):
     }
 
     # Resultado del último cobro mensual informado por MP
-    # (``authorized_payment``).
+    # (``authorized_payment``). "devuelto": MP lo cobró y después lo devolvió
+    # o hubo un contracargo (no es un rechazo: no se avisa como tal).
     COBRO_APROBADO = "aprobado"
     COBRO_RECHAZADO = "rechazado"
     COBRO_PENDIENTE = "pendiente"
+    COBRO_DEVUELTO = "devuelto"
     COBRO_CHOICES = (
         (COBRO_APROBADO, "Aprobado"),
         (COBRO_RECHAZADO, "Rechazado"),
         (COBRO_PENDIENTE, "Pendiente"),
+        (COBRO_DEVUELTO, "Devuelto o contracargo"),
     )
 
     psicologo = models.ForeignKey(
@@ -94,6 +97,9 @@ class Suscripcion(models.Model):
     # Código corto de MP (p. ej. "cc_rejected_insufficient_amount"); nunca
     # datos de la tarjeta ni el body de la respuesta.
     detalle = models.CharField(max_length=100, blank=True)
+    # Id del ``authorized_payment`` del último mail de cobro rechazado: MP
+    # reintenta el mismo cobro varias veces y se avisa una sola vez por cobro.
+    cobro_rechazo_avisado_id = models.CharField(max_length=64, blank=True)
     # ``last_modified`` de MP: una notificación más vieja no pisa el estado.
     mp_fecha_ultima_actualizacion = models.DateTimeField(null=True, blank=True)
     # Primera vez que quedó autorizada: con esto ya usó la prueba gratis.
@@ -172,6 +178,10 @@ class CotizacionDolar(models.Model):
     # De dónde salió (p. ej. "dolarapi").
     fuente = models.CharField(max_length=50)
     obtenida_en = models.DateTimeField(default=timezone.now)
+    # Valor que la API dio después de esta cotización y se rechazó por saltar
+    # más de ``FACTOR_MAXIMO_DE_SALTO`` veces: si la corrida siguiente lo
+    # repite, se acepta (``planes.cotizacion._verificar_salto``).
+    salto_rechazado = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
 
     class Meta:
         ordering = ("-fecha", "casa")

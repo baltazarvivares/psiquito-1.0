@@ -339,6 +339,13 @@ PLAN_DOLAR_API_URL = validar_url_cotizacion(
     os.getenv("PLAN_DOLAR_API_URL", ""),
     default="https://dolarapi.com/v1/dolares/{casa}",
 )
+# Antigüedad máxima (días) de la última cotización guardada para cobrar el
+# plan Pro: más vieja, no se crean suscripciones ni se ajustan montos.
+PLAN_COTIZACION_MAX_DIAS = validar_entero(
+    "PLAN_COTIZACION_MAX_DIAS",
+    os.getenv("PLAN_COTIZACION_MAX_DIAS", "3").strip() or "3",
+    minimo=1,
+)
 # Access token de la cuenta de MP de Psiquito (cobra las suscripciones Pro).
 # Opcional: sin él se pide uno con client_credentials (MP_CLIENT_ID /
 # MP_CLIENT_SECRET, la cuenta dueña de la aplicación). Ver planes/mp.py.

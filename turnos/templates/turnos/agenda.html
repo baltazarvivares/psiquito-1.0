@@ -41,6 +41,8 @@
     </div>
   {% endif %}
 
+  {% load planes_panel %}{% aviso_cobro_rechazado %}
+
   {# Si el alta desde esta pantalla falló, el formulario va primero. #}
   {% if show_create_form %}
     {% include "turnos/_panel_alta_turno.html" %}

@@ -117,7 +117,7 @@ def _cuerpo_json(respuesta):
         return None
 
 
-def _http(metodo, url, operacion, secreto=None, **kwargs):
+def _http(metodo, url, operacion, **kwargs):
     """``requests.request`` translating network errors (never chained)."""
     try:
         return requests.request(metodo, url, timeout=TIMEOUT_SEGUNDOS, **kwargs)
@@ -197,7 +197,7 @@ def _llamar(metodo, ruta, operacion, json=None, clave_idempotencia=None):
         if clave_idempotencia:
             headers["X-Idempotency-Key"] = str(clave_idempotencia)[:64]
         respuesta = _http(
-            metodo, f"{URL_API}{ruta}", operacion, secreto=token, json=json, headers=headers
+            metodo, f"{URL_API}{ruta}", operacion, json=json, headers=headers
         )
         if (
             respuesta.status_code == 401

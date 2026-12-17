@@ -1,0 +1,6 @@
+{% if rechazado %}
+  <div class="alert alert--info" role="status">
+    <span class="alert__icono" aria-hidden="true">ℹ</span>
+    <span>No pudimos cobrar la cuota de tu plan Pro: revisá tu medio de pago en Mercado Pago. <a href="{% url 'planes:planes' %}">Ver mi plan</a></span>
+  </div>
+{% endif %}

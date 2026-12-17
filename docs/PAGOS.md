@@ -182,16 +182,26 @@ App `planes` (`planes/mp.py`, `planes/services.py`, `planes/cotizacion.py`).
   (`CotizacionDolar`, una por día), **redondeado hacia arriba a pesos
   enteros** (`ROUND_CEILING`: nunca se cobra menos que el precio en
   dólares y el monto no tiene centavos; p. ej. 10 x 1234,56 = 12345,60 ->
-  $ 12346). Sin ninguna cotización guardada no se puede suscribir.
-- **Alta** (`iniciar_suscripcion`, bajo el lock del profesional): se crea la
+  $ 12346). Sin una cotización de los últimos `PLAN_COTIZACION_MAX_DIAS`
+  días (3) no se puede suscribir ni se ajustan montos.
+- **Alta** (`iniciar_suscripcion`, desde la pantalla **Plan**): se crea la
   `Suscripcion` "pendiente" y el preapproval **sin plan** (`POST /preapproval`,
   `status: pending`, `reason` "Psíquito Pro", `external_reference`
   `suscripcion-<id>`, `payer_email` del profesional, `back_url` a la
   pantalla de planes, `auto_recurring` mensual en ARS y
   `free_trial` de 1 mes **solo si nunca tuvo una suscripción autorizada**).
-  El profesional autoriza en el `init_point`. Un nuevo clic reutiliza la
-  pendiente si tiene menos de 24 h y el mismo monto; si no, la cancela (en
-  MP y acá) y crea otra. Si MP falla, no queda nada creado.
+  El profesional autoriza en el `init_point`. **No se tiene ningún lock
+  mientras se habla con MP**: la fila local se crea en una transacción
+  corta y la restricción única `suscripcion_vigente_unica` (una vigente
+  por profesional) hace de mutex (un segundo pedido simultáneo recibe "Ya
+  hay una suscripción en curso. Probá de nuevo en unos segundos."); el
+  `POST` va fuera de toda transacción y otra transacción corta guarda el
+  id y el `init_point`. Si MP falla, la fila local se borra.
+  Antes de reutilizar o reemplazar una pendiente o pausada, **se relee de
+  MP** (`GET /preapproval`): si ya está `authorized`, queda Pro acá ("Ya
+  tenés el plan Pro", sin cancelarla ni darle otra prueba gratis). Un nuevo
+  clic reutiliza la pendiente si tiene menos de 24 h, el mismo monto y MP
+  la conoce; si no, la cancela (en MP y acá) y crea otra.
 - **Estado** (webhook `subscription_preapproval` y la red de seguridad de
   `ajustar_suscripciones`): siempre se relee `GET /preapproval/{id}`;
   `authorized` = Pro (también durante la prueba gratis), `paused` /
@@ -200,12 +210,41 @@ App `planes` (`planes/mp.py`, `planes/services.py`, `planes/cotizacion.py`).
   profesional: Pro activado, Pro terminado.
 - **Cobros mensuales** (webhook `subscription_authorized_payment`):
   `GET /authorized_payments/{id}`; se guarda el resultado del último cobro
-  (estado y `status_detail`, nunca datos de la tarjeta). Un rechazo manda
-  un mail ("MP lo reintenta; revisá tu medio de pago") pero **no** pasa a
-  Gratis: eso lo decide el estado del preapproval cuando MP lo pausa o
-  cancela.
-- **Monto mensual**: `ajustar_suscripciones` lo actualiza antes de cada
-  cobro (`PUT /preapproval/{id}` con `auto_recurring.transaction_amount`).
+  (estado y `status_detail`, nunca datos de la tarjeta). Un cobro
+  programado sin pago todavía (`scheduled`) no pisa el resultado del
+  anterior. Un rechazo manda un mail ("MP lo reintenta; revisá tu medio de
+  pago") **una vez por cobro** (MP reintenta el mismo `authorized_payment`
+  varias veces: se guarda el último id avisado) y solo si la suscripción
+  sigue autorizada; **no** pasa a Gratis: eso lo decide el estado del
+  preapproval cuando MP lo pausa o cancela. Una devolución o contracargo
+  (`refunded` / `charged_back`) queda "Devuelto o contracargo", sin mail de
+  rechazo.
+- **Monto mensual**: `ajustar_suscripciones` primero relee cada
+  suscripción de MP y después actualiza el monto antes de cada cobro
+  (`PUT /preapproval/{id}` con `auto_recurring.transaction_amount`).
+- **Pantalla Plan** (`/planes/`, link "Plan" en la navegación del panel):
+  plan actual, pacientes (N de 15 o ilimitados), comisión vigente, estado
+  de la suscripción (activa, en prueba gratis hasta..., pendiente de
+  confirmar en MP, pausada, cancelada), próximo cobro con fecha y monto y
+  el resultado del último cobro. Compara Gratis y Pro con el precio en
+  pesos del día y la fecha de la cotización. "Pasarme a Pro" (o "Continuar
+  en Mercado Pago" si hay una pendiente) lleva al `init_point`; "Cancelar
+  Pro" pide confirmación. Es también la `back_url` de MP: al volver, si la
+  suscripción sigue pendiente, se relee de MP (sin bloquear la pantalla si
+  falla) y se muestra "Estamos esperando la confirmación de Mercado Pago".
+  Sin `MP_HABILITADO` (o sin cotización reciente) se muestran los planes
+  con el botón deshabilitado y la explicación. Avisos en el panel: en
+  **Pacientes**, con el plan Gratis desde 13 de 15 ("Tenés 15 de 15
+  pacientes del plan Gratis..."); en el **Inicio**, si el último cobro de
+  Pro fue rechazado.
+- **El 3% se cobra a todos desde el deploy**: todo profesional sin
+  suscripción autorizada es Gratis, así que desde que se despliega esta
+  versión **todos los cobros online nuevos** llevan la comisión del plan
+  Gratis (`PLAN_GRATIS_COMISION_PORCENTAJE`), incluidos los de quienes
+  antes pagaban `MP_COMISION_PORCENTAJE` (que ya no se usa). Los pagos ya
+  creados conservan su `Pago.comision`. Avisales a los profesionales
+  **antes** del deploy (y del tope de 15 pacientes: quienes ya tengan más
+  los conservan, pero no pueden sumar nuevos).
 - **Webhook**: mismas reglas de firma; data.id inválido -> 400; procesado,
   viejo o desconocido -> 200; error transitorio de MP -> 503; otro error de
   MP (p. ej. token de Psiquito rechazado) -> 500, para que MP reintente.
@@ -528,6 +567,7 @@ una clave: solo el nombre de la variable.
 | `PLAN_PRO_PRECIO_USD` | `10` | No (default `10`) | Mayor que 0 y hasta 1000, hasta 2 decimales. Precio mensual del plan Pro en dólares. |
 | `PLAN_PRO_DOLAR_CASA` | `oficial` | No (default `oficial`) | Solo letras (`oficial`, `blue`, ...). Cotización de dolarapi.com que se usa. |
 | `PLAN_DOLAR_API_URL` | `https://dolarapi.com/v1/dolares/{casa}` | No (ese default) | https y con `{casa}` una vez. |
+| `PLAN_COTIZACION_MAX_DIAS` | `3` | No (default `3`) | Entero, 1 o más. Antigüedad máxima de la última cotización guardada para cobrar el plan Pro: más vieja (la API viene fallando hace días), no se crean suscripciones ("No pudimos obtener la cotización del dólar...") ni se ajustan montos, y se loguea un error. |
 | `MP_PSIQUITO_ACCESS_TOKEN` | (access token de la cuenta de Psiquito) | No | Sin espacios. Cobra las suscripciones Pro. Vacío: se pide uno con `client_credentials` (`MP_CLIENT_ID`/`MP_CLIENT_SECRET`) y se guarda en memoria hasta 10 minutos antes de vencer. |
 | `MP_STATEMENT_DESCRIPTOR` | `PSIQUITO` | No (default `PSIQUITO`) | No vacío, hasta 22 caracteres. Es lo que ve el paciente en el resumen de la tarjeta. |
 | `MP_WEBHOOK_TOLERANCIA_SEGUNDOS` | `300` | No (default `300`) | Entero, 1 o más. Antigüedad máxima (hacia atrás o adelante) del `ts` de la firma. |
@@ -1031,6 +1071,57 @@ documento:
       búsqueda): sin él, **todo pago se ignora** ("... de otra cuenta que la
       consultada") porque no se puede comprobar que sea del profesional.
 
+### 3.9 Probar el plan Pro (suscripciones)
+
+Las suscripciones se cobran en la **cuenta de Psiquito** (la dueña de la
+aplicación), no en la de un profesional.
+
+1. **Credenciales**. En prueba, `MP_PSIQUITO_ACCESS_TOKEN` con el access
+   token **de prueba** de la cuenta vendedora de prueba dueña de la
+   aplicación (Tus integraciones → la aplicación → Credenciales de prueba).
+   Si lo dejás vacío se pide uno con `client_credentials`
+   (`MP_CLIENT_ID`/`MP_CLIENT_SECRET`); si MP lo rechaza al crear la
+   suscripción, cargá el token explícito. Reiniciá el `runserver`.
+2. **Webhook**: en la aplicación, activá el evento **Planes y
+   suscripciones** ([3.5](#35-webhooks-en-mercado-pago), paso 3). Sin él no
+   llegan `subscription_preapproval` ni `subscription_authorized_payment`
+   (la red de seguridad de `ajustar_suscripciones` igual relee una vez por
+   día las que no tuvieron novedades).
+3. **Cotización**: `python manage.py actualizar_cotizacion_dolar` (tiene que
+   decir "Plan Pro: $ ... por mes"). Sin cotización de los últimos
+   `PLAN_COTIZACION_MAX_DIAS` días el botón queda deshabilitado.
+4. **Alta**: con `SITE_URL` en el túnel https, entrá como un profesional
+   (cuyo mail sea el de un **comprador de prueba** de MP: `payer_email`
+   tiene que ser de la misma clase de cuenta que el vendedor) → **Plan** →
+   **Pasarme a Pro**. En MP, iniciá sesión con ese comprador de prueba y
+   autorizá con una tarjeta de prueba ([3.6](#36-tarjetas-de-prueba-y-resultados)).
+5. **Vuelta**: MP vuelve a `/planes/?preapproval_id=...`. Si el webhook
+   todavía no llegó, la pantalla relee la suscripción y muestra "Estamos
+   esperando la confirmación de Mercado Pago"; al recargar con la
+   suscripción `authorized`, dice "Tu plan actual: Pro", con "En prueba
+   gratis hasta ..." si era la primera vez, y llega el mail "Ya tenés el
+   plan Pro de Psiquito". En el admin, `Suscripciones` muestra los eventos.
+6. **Comisión**: con Pro, una reserva con cobro crea el pago con
+   `Pago.comision` 0 (sin `marketplace_fee`).
+7. **Cancelar**: **Plan** → **Cancelar mi plan Pro** → marcar la casilla →
+   **Cancelar Pro**. Vuelve a Gratis al instante, con el mail "Tu plan Pro
+   terminó" y los pacientes intactos.
+8. **Cobro rechazado** (difícil de forzar en sandbox: el primer cobro es
+   después del mes de prueba). Para probarlo, suscribite con un profesional
+   que ya haya usado la prueba (cobra al autorizar) usando la tarjeta de
+   prueba con el nombre de titular `OTHE`: llega `subscription_authorized_payment`
+   rechazado, el mail "No pudimos cobrar tu plan Pro" y el aviso en Plan y
+   en el Inicio. Pendiente de confirmar en la primera prueba real: si MP
+   manda el estado del cobro dentro de `payment.status` como espera el
+   código.
+9. **Ajuste del monto**: con una suscripción autorizada, en el shell
+   cambiá `proximo_cobro` a mañana y la cotización de hoy, y corré
+   `python manage.py ajustar_suscripciones`: tiene que decir "Monto
+   ajustado: 1" y en MP la suscripción tiene el monto nuevo (si la
+   re-sincronización trae de MP otra fecha de próximo cobro, se usa esa:
+   probalo con una suscripción cuyo próximo cobro real esté a 3 días o
+   menos).
+
 ---
 
 ## 4. Operación
@@ -1042,8 +1133,8 @@ documento:
 | `renovar_tokens_mp` | Una vez por día (p. ej. 4:00) | Renueva los tokens de las cuentas que vencen en menos de 30 días. Las que reciben `invalid_grant` quedan "Requiere volver a vincular" (con mail). Imprime contadores e ids de cuenta, nunca tokens. `--dry-run` solo lista. |
 | `reconciliar_pagos` | Cada 10 minutos, **antes** de `limpiar_retenciones` | Rescate de notificaciones perdidas (abajo). |
 | `limpiar_retenciones` | Cada 10 minutos, después de `reconciliar_pagos` | Libera las reservas vencidas y borra los datos de las retenciones (privacidad). |
-| `actualizar_cotizacion_dolar` | Una vez por día (p. ej. 3:00) | Guarda la cotización de venta del dólar del día (`PLAN_PRO_DOLAR_CASA`) para el precio en pesos del plan Pro. Si la API falla (o devuelve un valor fuera de rango o con un salto de más de 3 veces respecto del último), se sigue usando la última guardada y el comando termina con error. |
-| `ajustar_suscripciones` | Una vez por día, después de `actualizar_cotizacion_dolar` | Para cada suscripción Pro autorizada que se cobra en 3 días o menos y no se ajustó para ese cobro, recalcula el monto en pesos y, si cambió, lo modifica en MP. Además re-consulta en MP las suscripciones vigentes sin novedades en 24 h (por si se perdió un webhook). Imprime contadores e ids; termina con error si alguna falló o no hay cotización. |
+| `actualizar_cotizacion_dolar` | Una vez por día (p. ej. 3:00) | Guarda la cotización de venta del dólar del día (`PLAN_PRO_DOLAR_CASA`) para el precio en pesos del plan Pro. Si la API falla (o devuelve un valor fuera de rango o con un salto de más de 3 veces respecto del último), se sigue usando la última guardada y el comando termina con error. Un salto de más de 3 veces que **se repite** en la corrida siguiente se acepta (ver abajo). |
+| `ajustar_suscripciones` | Una vez por día, después de `actualizar_cotizacion_dolar` (p. ej. 3:30) | Primero re-consulta en MP las suscripciones a ajustar y las vigentes sin novedades en 24 h (por si se perdió un webhook). Después, para cada suscripción Pro autorizada que se cobra en 3 días o menos y no se ajustó para ese cobro, recalcula el monto en pesos y, si cambió, lo modifica en MP. Imprime contadores e ids; termina con error si alguna falló, si MP no encuentra alguna ("no las encuentra": revisala en el admin y en MP) o si no hay cotización de los últimos `PLAN_COTIZACION_MAX_DIAS` días. |
 
 Manual (no se programa): `recifrar_tokens_mp`, solo al rotar
 `MP_TOKENS_CLAVE` ([2.3](#23-variables-de-entorno)). `--dry-run` informa
@@ -1102,6 +1193,23 @@ schtasks /Create /SC MINUTE /MO 10 /TN "Psiquito pagos y retenciones" /TR "C:\ps
 schtasks /Create /SC DAILY /ST 04:00 /TN "Psiquito renovar tokens MP" /TR "C:\psiquito-tareas\renovar_tokens.bat"
 ```
 
+Y uno diario para el plan Pro, `C:\psiquito-tareas\planes.bat` (la
+cotización primero, el ajuste después):
+
+```bat
+@echo off
+cd /d C:\ruta\psiquito-1.0
+venv\Scripts\python.exe manage.py actualizar_cotizacion_dolar >> C:\psiquito-tareas\tareas.log 2>&1
+venv\Scripts\python.exe manage.py ajustar_suscripciones >> C:\psiquito-tareas\tareas.log 2>&1
+```
+
+```bat
+schtasks /Create /SC DAILY /ST 03:00 /TN "Psiquito plan Pro" /TR "C:\psiquito-tareas\planes.bat"
+```
+
+`ajustar_suscripciones` corre aunque falle la cotización: con la de ayer
+(dentro de `PLAN_COTIZACION_MAX_DIAS`) ajusta igual y además re-sincroniza.
+
 Si preferís tareas separadas para reconciliar y limpiar, dejá la
 reconciliación cada 10 minutos y la limpieza en otro horario (p. ej. cada
 hora empezando a las `00:15`, con `/SC HOURLY /ST 00:15`), así a los :10
@@ -1113,7 +1221,29 @@ carpeta del proyecto, sin importar el directorio de trabajo.
 ```cron
 */10 * * * * cd /ruta/psiquito-1.0 && venv/bin/python manage.py reconciliar_pagos >> logs/tareas.log 2>&1; venv/bin/python manage.py limpiar_retenciones >> logs/tareas.log 2>&1
 0 4 * * * cd /ruta/psiquito-1.0 && venv/bin/python manage.py renovar_tokens_mp >> logs/tareas.log 2>&1
+0 3 * * * cd /ruta/psiquito-1.0 && venv/bin/python manage.py actualizar_cotizacion_dolar >> logs/tareas.log 2>&1; venv/bin/python manage.py ajustar_suscripciones >> logs/tareas.log 2>&1
 ```
+
+**Corregir una cotización mala.** Si se guardó un valor equivocado (por
+ejemplo, la API devolvió dos días seguidos un valor con la coma corrida y
+se aceptó por repetirse), corregilo en el shell antes de que se use para
+ajustar montos; las cotizaciones no se editan desde el admin (solo
+lectura):
+
+```
+python manage.py shell
+>>> from planes.models import CotizacionDolar
+>>> CotizacionDolar.objects.filter(casa="oficial").order_by("-fecha")[:5].values("pk", "fecha", "valor_venta", "salto_rechazado")
+>>> CotizacionDolar.objects.filter(pk=<id>).update(valor_venta="1234.50", salto_rechazado=None)
+```
+
+(o borrá la fila con `.delete()`: se usa la anterior). Si con el valor malo
+ya se ajustó el monto de alguna suscripción (evento "Monto ajustado de ...
+a ..." en el admin), poné `ajustada_para` en vacío en esas suscripciones y
+volvé a correr `ajustar_suscripciones` para que lo corrija en MP antes del
+cobro. `salto_rechazado` es el valor que se rechazó en la última corrida
+por saltar más de 3 veces: si la próxima corrida da lo mismo (±5%), se
+acepta; borralo para que no se acepte.
 
 ### 4.2 Panel de pagos del profesional
 
@@ -1297,9 +1427,19 @@ Devoluciones desde el panel:
       siempre sobrescribe `X-Forwarded-Proto`.
 - [ ] `MP_STATEMENT_DESCRIPTOR` con el texto que querés en el resumen (hasta
       22 caracteres).
-- [ ] Programar `reconciliar_pagos` + `limpiar_retenciones` cada 10 minutos y
-      `renovar_tokens_mp` una vez por día ([4.1](#41-tareas-programadas)), y
-      revisar que el log se escriba.
+- [ ] Programar `reconciliar_pagos` + `limpiar_retenciones` cada 10 minutos,
+      `renovar_tokens_mp` una vez por día y `actualizar_cotizacion_dolar` +
+      `ajustar_suscripciones` una vez por día ([4.1](#41-tareas-programadas)),
+      y revisar que el log se escriba. Correr `actualizar_cotizacion_dolar`
+      una vez a mano antes de abrir el plan Pro.
+- [ ] Plan Pro: evento **Planes y suscripciones** activado en el webhook de
+      la aplicación productiva y `MP_PSIQUITO_ACCESS_TOKEN` con el access
+      token **productivo** de la cuenta de Psiquito (o vacío para usar
+      `client_credentials`). Probar una suscripción real y cancelarla.
+- [ ] Avisar a los profesionales **antes del deploy** que desde ese momento
+      todos están en el plan Gratis: comisión del
+      `PLAN_GRATIS_COMISION_PORCENTAJE` en cada cobro online nuevo y tope de
+      15 pacientes para sumar nuevos (ver [Plan Pro](#plan-pro-suscripción-con-mercado-pago)).
 - [ ] `python manage.py check --deploy` sin advertencias nuevas.
 - [ ] Probar el webhook sin firma (`curl.exe` de [3.5](#35-webhooks-en-mercado-pago)):
       tiene que dar 401.

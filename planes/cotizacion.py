@@ -6,8 +6,10 @@ por defecto) que publica una API pública (``PLAN_DOLAR_API_URL``,
 dolarapi.com). Se guarda una fila por día y casa (``CotizacionDolar``); el
 comando ``actualizar_cotizacion_dolar`` la actualiza una vez por día.
 
-Si la API falla se usa la última guardada; si nunca se guardó ninguna, no
-se puede suscribir (``planes.services.iniciar_suscripcion`` lo avisa).
+Si la API falla se usa la última guardada, mientras no tenga más de
+``PLAN_COTIZACION_MAX_DIAS`` días (``cotizacion_para_cobrar``); sin una
+cotización reciente no se puede suscribir ni se ajustan montos
+(``planes.services``).
 
 Los logs llevan solo el código HTTP o la clase del error: nunca el body.
 """
@@ -31,8 +33,11 @@ VALOR_MINIMO = Decimal("1")
 VALOR_MAXIMO = Decimal("1000000")
 # Un salto mayor que este factor respecto de la última guardada (para arriba
 # o para abajo) se rechaza: protege de un dato con la coma corrida (x10,
-# x100). Una devaluación real grande (la de 2023 fue x2,2) pasa.
+# x100). Una devaluación real grande (la de 2023 fue x2,2) pasa. Si dos
+# corridas seguidas dan el mismo valor que salta (con esta tolerancia
+# relativa), se acepta: el salto es real (``_verificar_salto``).
 FACTOR_MAXIMO_DE_SALTO = Decimal("3")
+TOLERANCIA_SALTO_REPETIDO = Decimal("0.05")
 CENTAVOS = Decimal("0.01")
 UN_PESO = Decimal("1")
 
@@ -53,6 +58,25 @@ def cotizacion_vigente(casa=None):
         .order_by("-fecha")
         .first()
     )
+
+
+def cotizacion_vencida(cotizacion, hoy=None):
+    """Whether ``cotizacion`` is older than ``PLAN_COTIZACION_MAX_DIAS`` days."""
+    hoy = hoy or timezone.localdate()
+    return (hoy - cotizacion.fecha).days > settings.PLAN_COTIZACION_MAX_DIAS
+
+
+def cotizacion_para_cobrar(casa=None):
+    """The current quote if it is recent enough to charge with, else ``None``.
+
+    ``None`` when there is none or the last one is older than
+    ``PLAN_COTIZACION_MAX_DIAS`` (``cotizacion_vencida``): the API has been
+    failing for days and the price in pesos may be far off.
+    """
+    cotizacion = cotizacion_vigente(casa)
+    if cotizacion is None or cotizacion_vencida(cotizacion):
+        return None
+    return cotizacion
 
 
 def _valor_venta(cuerpo):
@@ -90,13 +114,32 @@ def _consultar_api(casa):
 
 
 def _verificar_salto(valor, anterior):
+    """Reject ``valor`` if it jumps more than ``FACTOR_MAXIMO_DE_SALTO`` times.
+
+    The rejected value is kept on ``anterior`` (``salto_rechazado``): if the
+    next run gets it again (within ``TOLERANCIA_SALTO_REPETIDO``) it is
+    accepted, since a data error rarely repeats and a real jump does. Any
+    accepted value clears the candidate (``obtener_cotizacion_del_dia``).
+    """
     if anterior is None:
         return
     previo = anterior.valor_venta
-    if valor > previo * FACTOR_MAXIMO_DE_SALTO or valor * FACTOR_MAXIMO_DE_SALTO < previo:
-        raise CotizacionInvalida(
-            f"salto demasiado grande respecto de la cotización del {anterior.fecha:%d/%m/%Y}"
+    if previo / FACTOR_MAXIMO_DE_SALTO <= valor <= previo * FACTOR_MAXIMO_DE_SALTO:
+        return
+    candidato = anterior.salto_rechazado
+    if candidato is not None and abs(valor - candidato) <= candidato * TOLERANCIA_SALTO_REPETIDO:
+        logger.warning(
+            "La cotización del dólar %s saltó más de %s veces respecto de la del %s y se "
+            "repitió en dos corridas seguidas: se acepta.",
+            anterior.casa, FACTOR_MAXIMO_DE_SALTO, f"{anterior.fecha:%d/%m/%Y}",
         )
+        return
+    anterior.salto_rechazado = valor
+    anterior.save(update_fields=["salto_rechazado"])
+    raise CotizacionInvalida(
+        f"salto demasiado grande respecto de la cotización del {anterior.fecha:%d/%m/%Y} "
+        "(si la próxima corrida da lo mismo, se acepta)"
+    )
 
 
 def obtener_cotizacion_del_dia(ahora=None):
@@ -124,8 +167,15 @@ def obtener_cotizacion_del_dia(ahora=None):
     cotizacion, _creada = CotizacionDolar.objects.update_or_create(
         fecha=hoy,
         casa=casa,
-        defaults={"valor_venta": valor, "fuente": FUENTE_DOLARAPI, "obtenida_en": ahora},
+        defaults={
+            "valor_venta": valor,
+            "fuente": FUENTE_DOLARAPI,
+            "obtenida_en": ahora,
+            "salto_rechazado": None,
+        },
     )
+    if anterior is not None and anterior.pk != cotizacion.pk and anterior.salto_rechazado:
+        CotizacionDolar.objects.filter(pk=anterior.pk).update(salto_rechazado=None)
     return cotizacion
 
 

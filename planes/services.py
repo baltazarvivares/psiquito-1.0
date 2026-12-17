@@ -24,7 +24,8 @@ from datetime import timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from django.db.models import F, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -33,7 +34,7 @@ from pagos.models import Pago
 from turnos.models import Paciente, Psicologo, Turno
 
 from . import mp
-from .cotizacion import cotizacion_vigente, precio_pro_ars
+from .cotizacion import cotizacion_para_cobrar, cotizacion_vigente, precio_pro_ars
 from .models import EventoSuscripcion, Suscripcion
 from .notificaciones import (
     AVISO_COBRO_RECHAZADO,
@@ -243,14 +244,17 @@ def cambiar_estado_suscripcion(suscripcion, estado_nuevo, origen, detalle="", ah
 
 MENSAJE_YA_ES_PRO = "Ya tenés el plan Pro."
 MENSAJE_SIN_COTIZACION = (
-    "Todavía no podemos calcular el precio del plan Pro en pesos. Probá de nuevo más tarde."
+    "No pudimos obtener la cotización del dólar para calcular el precio del plan Pro "
+    "en pesos. Probá de nuevo más tarde."
 )
 MENSAJE_PLANES_DESHABILITADOS = "La suscripción al plan Pro todavía no está disponible."
 MENSAJE_MP_NO_RESPONDE = "Mercado Pago no responde. Probá de nuevo en unos minutos."
 MENSAJE_MP_ERROR = (
     "No pudimos iniciar la suscripción con Mercado Pago. Probá de nuevo más tarde."
 )
-MENSAJE_REINTENTAR = "Se estaba procesando otro pedido de suscripción. Probá de nuevo."
+MENSAJE_EN_CURSO = (
+    "Ya hay una suscripción en curso. Probá de nuevo en unos segundos."
+)
 MENSAJE_SIN_SUSCRIPCION = "No tenés una suscripción al plan Pro para cancelar."
 MENSAJE_CANCELAR_MP_ERROR = (
     "No pudimos cancelar la suscripción en Mercado Pago. Probá de nuevo en unos minutos."
@@ -259,6 +263,9 @@ MENSAJE_CANCELAR_MP_ERROR = (
 # Un init_point pendiente se reutiliza si es más nuevo que esto y el monto
 # no cambió (otro clic en "Pasarme a Pro" no crea otro preapproval).
 VIGENCIA_INIT_POINT = timedelta(hours=24)
+# Una pendiente sin preapproval todavía (el POST a MP está en curso) más
+# nueva que esto bloquea otro pedido; más vieja, quedó colgada y se reemplaza.
+CREACION_EN_CURSO = timedelta(minutes=2)
 # ``ajustar_montos``: ajusta las que se cobran dentro de estos días...
 DIAS_AJUSTE_ANTES_DEL_COBRO = 3
 # ...y re-sincroniza las vigentes sin novedades desde hace esto.
@@ -319,16 +326,19 @@ def _monto_mp(valor):
     return monto.quantize(Decimal("0.01"))
 
 
-def _bloquear_psicologo(psicologo):
-    return Psicologo.objects.select_for_update().get(pk=psicologo.pk)
-
-
-def _vigente_bloqueada(psicologo):
-    return (
-        Suscripcion.objects.select_for_update()
-        .filter(psicologo_id=psicologo.pk, estado__in=Suscripcion.ESTADOS_VIGENTES)
-        .first()
-    )
+def _cotizacion_para_cobrar(que_no_se_hace):
+    """``cotizacion_para_cobrar()``, logging an error when there is none."""
+    cotizacion = cotizacion_para_cobrar()
+    if cotizacion is None:
+        ultima = cotizacion_vigente()
+        if ultima is None:
+            logger.error("No hay cotización del dólar guardada: %s.", que_no_se_hace)
+        else:
+            logger.error(
+                "La última cotización del dólar es del %s (más de %s días): %s.",
+                f"{ultima.fecha:%d/%m/%Y}", settings.PLAN_COTIZACION_MAX_DIAS, que_no_se_hace,
+            )
+    return cotizacion
 
 
 def _reutilizable(suscripcion, monto, ahora):
@@ -341,8 +351,45 @@ def _reutilizable(suscripcion, monto, ahora):
     )
 
 
+def _vigente_al_dia(psicologo):
+    """``(vigente, conocida_en_mp)``: the current subscription re-read from MP.
+
+    A pending or paused one with a preapproval is re-synced with GET first
+    (``sincronizar_suscripcion``): MP may have authorized or cancelled it
+    and the webhook not have arrived yet. ``conocida_en_mp`` is False when
+    MP does not know its preapproval (400/404): it must not be reused.
+    Raises ``SuscripcionNoIniciable`` if MP cannot be asked.
+    """
+    vigente = suscripcion_vigente_de(psicologo)
+    if (
+        vigente is None
+        or vigente.estado == Suscripcion.ESTADO_AUTORIZADA
+        or not vigente.mp_preapproval_id
+    ):
+        return vigente, True
+    try:
+        resultado = sincronizar_suscripcion(
+            vigente.mp_preapproval_id, origen=EventoSuscripcion.ORIGEN_SISTEMA
+        )
+    except mp.ErrorMPTransitorio:
+        raise SuscripcionNoIniciable(MENSAJE_MP_NO_RESPONDE) from None
+    except mp.ErrorMPPermanente:
+        logger.error(
+            "No se pudo consultar en Mercado Pago la suscripción %s antes de reemplazarla.",
+            vigente.pk,
+        )
+        raise SuscripcionNoIniciable(MENSAJE_MP_ERROR) from None
+    return suscripcion_vigente_de(psicologo), resultado != RESULTADO_DESCONOCIDA
+
+
 def _cancelar_reemplazada(suscripcion, ahora):
-    """Cancel (in MP and here) a pending/paused one about to be replaced."""
+    """Cancel (in MP and here) a pending/paused one about to be replaced.
+
+    The MP call runs outside any transaction (no row is locked while
+    waiting for MP); then a short one cancels it here if it is still
+    current. If MP cannot cancel it, nothing changes and nothing new is
+    created on top.
+    """
     if suscripcion.mp_preapproval_id:
         try:
             mp.cancelar_preapproval(suscripcion.mp_preapproval_id)
@@ -352,10 +399,13 @@ def _cancelar_reemplazada(suscripcion, ahora):
             if exc.status != 404:
                 # Puede seguir viva en MP: no se crea otra encima.
                 raise SuscripcionNoIniciable(MENSAJE_MP_ERROR) from None
-    cambiar_estado_suscripcion(
-        suscripcion, Suscripcion.ESTADO_CANCELADA, EventoSuscripcion.ORIGEN_SISTEMA,
-        detalle="Reemplazada por una suscripción nueva.", ahora=ahora,
-    )
+    with transaction.atomic():
+        suscripcion = Suscripcion.objects.select_for_update().get(pk=suscripcion.pk)
+        if suscripcion.estado in Suscripcion.ESTADOS_VIGENTES:
+            cambiar_estado_suscripcion(
+                suscripcion, Suscripcion.ESTADO_CANCELADA, EventoSuscripcion.ORIGEN_SISTEMA,
+                detalle="Reemplazada por una suscripción nueva.", ahora=ahora,
+            )
 
 
 def _datos_preapproval(suscripcion, psicologo):
@@ -377,82 +427,138 @@ def _datos_preapproval(suscripcion, psicologo):
     }
 
 
+def _crear_pendiente_local(psicologo, cotizacion, monto):
+    """Create the local "pendiente" subscription (short transaction).
+
+    The partial unique constraint ``suscripcion_vigente_unica`` is the
+    mutex: if another request already has a current one, the insert fails
+    and the professional is asked to retry in a few seconds.
+    """
+    try:
+        with transaction.atomic():
+            return Suscripcion.objects.create(
+                psicologo=psicologo,
+                estado=Suscripcion.ESTADO_PENDIENTE,
+                con_prueba_gratis=not uso_prueba_gratis(psicologo),
+                monto_ars=monto,
+                precio_usd=settings.PLAN_PRO_PRECIO_USD,
+                cotizacion_usada=cotizacion.valor_venta,
+            )
+    except IntegrityError:
+        raise SuscripcionNoIniciable(MENSAJE_EN_CURSO) from None
+
+
+def _descartar_pendiente(suscripcion, ahora):
+    """Drop the local pending subscription whose preapproval MP did not create.
+
+    Deleted if nothing points to it yet; otherwise (a webhook already linked
+    it, so it has events) cancelled here.
+    """
+    try:
+        with transaction.atomic():
+            borradas, _ = Suscripcion.objects.filter(
+                pk=suscripcion.pk, mp_preapproval_id__isnull=True,
+                estado=Suscripcion.ESTADO_PENDIENTE,
+            ).delete()
+    except ProtectedError:
+        borradas = 0
+    if borradas:
+        return
+    with transaction.atomic():
+        suscripcion = Suscripcion.objects.select_for_update().get(pk=suscripcion.pk)
+        if suscripcion.estado in Suscripcion.ESTADOS_VIGENTES:
+            cambiar_estado_suscripcion(
+                suscripcion, Suscripcion.ESTADO_CANCELADA, EventoSuscripcion.ORIGEN_SISTEMA,
+                detalle="Mercado Pago no pudo crear la suscripción.", ahora=ahora,
+            )
+
+
+def _guardar_preapproval(suscripcion, creada, ahora):
+    """Save the new preapproval's id and ``init_point`` (short transaction).
+
+    A webhook may have linked it already by ``external_reference``
+    (``_suscripcion_de_preapproval``): its status and id are kept.
+    """
+    with transaction.atomic():
+        suscripcion = Suscripcion.objects.select_for_update().get(pk=suscripcion.pk)
+        campos = {"mp_init_point": str(creada["init_point"])[:500]}
+        if not suscripcion.mp_preapproval_id:
+            campos["mp_preapproval_id"] = creada["id"]
+        if suscripcion.mp_fecha_ultima_actualizacion is None:
+            campos["mp_fecha_ultima_actualizacion"] = _fecha_mp(creada.get("last_modified"))
+        cambiar_estado_suscripcion(
+            suscripcion, suscripcion.estado, EventoSuscripcion.ORIGEN_USUARIO,
+            detalle="Suscripción creada en Mercado Pago.", ahora=ahora, **campos,
+        )
+    return suscripcion
+
+
 def iniciar_suscripcion(psicologo, ahora=None):
     """Start (or reuse) the psychologist's Pro subscription; return it.
 
     The caller redirects to its ``mp_init_point``. Raises
     ``SuscripcionNoIniciable`` (message for the professional) when: Pro is
     disabled (``MP_HABILITADO`` off), they already have an authorized one,
-    there is no dollar quote, or Mercado Pago fails.
+    there is no recent dollar quote (``cotizacion_para_cobrar``, logged as
+    an error), another request is creating one right now, or Mercado Pago
+    fails.
 
-    Under the psychologist's lock, in two transactions:
+    No lock is held while talking to MP. Steps:
 
-    1. A pending one with a reusable ``init_point`` (``_reutilizable``: less
-       than 24 h old and same amount) is returned as is. Any other pending
-       or paused one is cancelled in MP and here (event "reemplazada"); if
-       MP cannot cancel it, nothing new is created.
-    2. The local subscription is created ("pendiente", with the free trial
-       only if never used, ``uso_prueba_gratis``) and then the preapproval
-       in MP (``external_reference`` = ``suscripcion-<id>``, idempotency
-       key per subscription). If MP fails, the transaction rolls back (no
-       local subscription is left).
+    1. The current one is re-read from MP (``_vigente_al_dia``): if MP says
+       it is authorized, it is Pro here too ("Ya tenés el plan Pro", no new
+       trial). A pending one with a reusable ``init_point``
+       (``_reutilizable``: less than 24 h old, same amount, known by MP) is
+       returned as is. One whose preapproval is still being created
+       (``CREACION_EN_CURSO``) blocks. Any other pending or paused one is
+       cancelled in MP and here (``_cancelar_reemplazada``).
+    2. The local subscription is created "pendiente" in a short transaction
+       (free trial only if never used, ``uso_prueba_gratis``); the unique
+       constraint ``suscripcion_vigente_unica`` makes a simultaneous
+       request fail with ``MENSAJE_EN_CURSO``.
+    3. ``POST /preapproval`` outside any transaction
+       (``external_reference`` = ``suscripcion-<id>``, idempotency key per
+       subscription). If MP fails, the local one is discarded.
+    4. A short transaction saves the preapproval id and ``init_point``.
     """
     if not settings.MP_HABILITADO:
         raise SuscripcionNoIniciable(MENSAJE_PLANES_DESHABILITADOS)
     ahora = ahora or timezone.now()
-    cotizacion = cotizacion_vigente()
+    cotizacion = _cotizacion_para_cobrar("no se puede iniciar una suscripción Pro")
     if cotizacion is None:
         raise SuscripcionNoIniciable(MENSAJE_SIN_COTIZACION)
     monto = precio_pro_ars(cotizacion)
 
-    with transaction.atomic():
-        _bloquear_psicologo(psicologo)
-        vigente = _vigente_bloqueada(psicologo)
-        if vigente is not None:
-            if vigente.estado == Suscripcion.ESTADO_AUTORIZADA:
-                raise SuscripcionNoIniciable(MENSAJE_YA_ES_PRO)
-            if _reutilizable(vigente, monto, ahora):
-                return vigente
-            _cancelar_reemplazada(vigente, ahora)
+    vigente, conocida_en_mp = _vigente_al_dia(psicologo)
+    if vigente is not None:
+        if vigente.estado == Suscripcion.ESTADO_AUTORIZADA:
+            raise SuscripcionNoIniciable(MENSAJE_YA_ES_PRO)
+        if conocida_en_mp and _reutilizable(vigente, monto, ahora):
+            return vigente
+        if (
+            vigente.estado == Suscripcion.ESTADO_PENDIENTE
+            and not vigente.mp_preapproval_id
+            and vigente.creada_en > ahora - CREACION_EN_CURSO
+        ):
+            raise SuscripcionNoIniciable(MENSAJE_EN_CURSO)
+        _cancelar_reemplazada(vigente, ahora)
 
-    with transaction.atomic():
-        psicologo = _bloquear_psicologo(psicologo)
-        vigente = _vigente_bloqueada(psicologo)
-        if vigente is not None:
-            # Otro pedido simultáneo ganó entre las dos transacciones.
-            if vigente.estado == Suscripcion.ESTADO_AUTORIZADA:
-                raise SuscripcionNoIniciable(MENSAJE_YA_ES_PRO)
-            if _reutilizable(vigente, monto, ahora):
-                return vigente
-            raise SuscripcionNoIniciable(MENSAJE_REINTENTAR)
-        suscripcion = Suscripcion.objects.create(
-            psicologo=psicologo,
-            estado=Suscripcion.ESTADO_PENDIENTE,
-            con_prueba_gratis=not uso_prueba_gratis(psicologo),
-            monto_ars=monto,
-            precio_usd=settings.PLAN_PRO_PRECIO_USD,
-            cotizacion_usada=cotizacion.valor_venta,
+    suscripcion = _crear_pendiente_local(psicologo, cotizacion, monto)
+    try:
+        creada = mp.crear_preapproval(
+            _datos_preapproval(suscripcion, psicologo),
+            clave_idempotencia=f"psiquito-{referencia_externa(suscripcion)}",
         )
-        try:
-            creada = mp.crear_preapproval(
-                _datos_preapproval(suscripcion, psicologo),
-                clave_idempotencia=f"psiquito-{referencia_externa(suscripcion)}",
-            )
-        except mp.ErrorMPTransitorio:
-            raise SuscripcionNoIniciable(MENSAJE_MP_NO_RESPONDE) from None
-        except mp.ErrorMPPermanente:
-            logger.error(
-                "Mercado Pago rechazó crear la suscripción del profesional %s.", psicologo.pk
-            )
-            raise SuscripcionNoIniciable(MENSAJE_MP_ERROR) from None
-        cambiar_estado_suscripcion(
-            suscripcion, Suscripcion.ESTADO_PENDIENTE, EventoSuscripcion.ORIGEN_USUARIO,
-            detalle="Suscripción creada en Mercado Pago.", ahora=ahora,
-            mp_preapproval_id=creada["id"],
-            mp_init_point=str(creada["init_point"])[:500],
-            mp_fecha_ultima_actualizacion=_fecha_mp(creada.get("last_modified")),
+    except mp.ErrorMPTransitorio:
+        _descartar_pendiente(suscripcion, ahora)
+        raise SuscripcionNoIniciable(MENSAJE_MP_NO_RESPONDE) from None
+    except mp.ErrorMPPermanente:
+        logger.error(
+            "Mercado Pago rechazó crear la suscripción del profesional %s.", psicologo.pk
         )
-    return suscripcion
+        _descartar_pendiente(suscripcion, ahora)
+        raise SuscripcionNoIniciable(MENSAJE_MP_ERROR) from None
+    return _guardar_preapproval(suscripcion, creada, ahora)
 
 
 def _suscripcion_de_preapproval(preapproval_id, datos):
@@ -575,18 +681,28 @@ COBRO_DESDE_MP = {
     "authorized": Suscripcion.COBRO_APROBADO,
     "rejected": Suscripcion.COBRO_RECHAZADO,
     "cancelled": Suscripcion.COBRO_RECHAZADO,
-    "refunded": Suscripcion.COBRO_RECHAZADO,
-    "charged_back": Suscripcion.COBRO_RECHAZADO,
+    "pending": Suscripcion.COBRO_PENDIENTE,
+    "in_process": Suscripcion.COBRO_PENDIENTE,
+    "in_mediation": Suscripcion.COBRO_PENDIENTE,
+    # Cobrado y después devuelto o desconocido por el titular: no es un
+    # rechazo (no se avisa "no pudimos cobrar").
+    "refunded": Suscripcion.COBRO_DEVUELTO,
+    "charged_back": Suscripcion.COBRO_DEVUELTO,
 }
 
 
 def _estado_cobro(datos):
+    """``COBRO_*`` of an ``authorized_payment``, or ``None`` if there is nothing to record.
+
+    ``None``: no payment yet (``scheduled``, or MP did not say how it went)
+    or an unknown payment status; the previous charge's result is kept.
+    """
     pago = datos.get("payment") or {}
     estado = COBRO_DESDE_MP.get(pago.get("status"))
     if estado is None and datos.get("status") == "recycling":
         # MP está reintentando después de un rechazo.
         estado = Suscripcion.COBRO_RECHAZADO
-    return estado or Suscripcion.COBRO_PENDIENTE
+    return estado
 
 
 def registrar_cobro(authorized_payment_id):
@@ -595,11 +711,16 @@ def registrar_cobro(authorized_payment_id):
     Re-reads ``GET /authorized_payments/{id}`` with Psiquito's token and
     saves ``ultimo_cobro_estado`` / ``ultimo_cobro_en`` / ``detalle``
     (status and ``status_detail``: never card data) on the subscription of
-    its ``preapproval_id``. A rejected charge logs an event and emails the
-    professional ("MP retries; check your payment method") once per
-    charge. It never changes the plan: that is the preapproval's status
-    (``sincronizar_suscripcion``). Returns ``RESULTADO_*`` like
-    ``sincronizar_suscripcion``.
+    its ``preapproval_id``. A charge without a payment yet (``scheduled``)
+    or with an unknown status does not overwrite the previous result.
+
+    A rejected charge logs an event and, only if the subscription is still
+    authorized, emails the professional ("MP retries; check your payment
+    method") once per ``authorized_payment`` (``cobro_rechazo_avisado_id``:
+    MP's retries of the same charge do not email again). Refunds and
+    chargebacks are "devuelto", never "rechazado". It never changes the
+    plan: that is the preapproval's status (``sincronizar_suscripcion``).
+    Returns ``RESULTADO_*`` like ``sincronizar_suscripcion``.
     """
     try:
         datos = mp.obtener_authorized_payment(authorized_payment_id)
@@ -609,6 +730,7 @@ def registrar_cobro(authorized_payment_id):
             return RESULTADO_DESCONOCIDA
         raise
     preapproval_id = datos.get("preapproval_id")
+    cobro_id = str(authorized_payment_id)
     with transaction.atomic():
         suscripcion = (
             Suscripcion.objects.select_for_update()
@@ -623,38 +745,52 @@ def registrar_cobro(authorized_payment_id):
                 authorized_payment_id,
             )
             return RESULTADO_DESCONOCIDA
+        estado = _estado_cobro(datos)
+        if estado is None:
+            pago_status = (datos.get("payment") or {}).get("status")
+            if pago_status:
+                logger.warning(
+                    "Estado de cobro de Mercado Pago desconocido (%r) en la suscripción %s.",
+                    str(pago_status)[:30], suscripcion.pk,
+                )
+            return RESULTADO_SIN_CAMBIOS
         fecha = _fecha_mp(datos.get("last_modified")) or _fecha_mp(datos.get("date_created"))
         if fecha is not None and suscripcion.ultimo_cobro_en and fecha < suscripcion.ultimo_cobro_en:
             logger.info("Notificación vieja del cobro %s: ignorada.", authorized_payment_id)
             return RESULTADO_VIEJA
-        estado = _estado_cobro(datos)
         pago = datos.get("payment") or {}
         detalle = str(pago.get("status_detail") or datos.get("status") or "")[:100]
+        avisar = (
+            estado == Suscripcion.COBRO_RECHAZADO
+            and suscripcion.estado == Suscripcion.ESTADO_AUTORIZADA
+            and suscripcion.cobro_rechazo_avisado_id != cobro_id
+        )
         sin_cambios = (
             suscripcion.ultimo_cobro_estado == estado
             and suscripcion.detalle == detalle
             and (fecha is None or suscripcion.ultimo_cobro_en == fecha)
+            and not avisar
         )
         if sin_cambios:
             return RESULTADO_SIN_CAMBIOS
-        evento = ""
-        if estado == Suscripcion.COBRO_RECHAZADO:
-            evento = f"Cobro {authorized_payment_id} rechazado ({detalle or 'sin detalle'})."
-        elif estado == Suscripcion.COBRO_APROBADO:
-            evento = f"Cobro {authorized_payment_id} aprobado."
-        rechazo_nuevo = estado == Suscripcion.COBRO_RECHAZADO and not (
-            suscripcion.ultimo_cobro_estado == Suscripcion.COBRO_RECHAZADO
-            and suscripcion.ultimo_cobro_en == fecha
-        )
+        evento = {
+            Suscripcion.COBRO_RECHAZADO: f"Cobro {cobro_id} rechazado ({detalle or 'sin detalle'}).",
+            Suscripcion.COBRO_APROBADO: f"Cobro {cobro_id} aprobado.",
+            Suscripcion.COBRO_DEVUELTO: (
+                f"Cobro {cobro_id} devuelto o con contracargo ({detalle or 'sin detalle'})."
+            ),
+        }.get(estado, "")
         # ``detalle`` (el campo) se asigna directo: el parámetro ``detalle`` de
         # ``cambiar_estado_suscripcion`` es el del evento.
         suscripcion.ultimo_cobro_estado = estado
         suscripcion.ultimo_cobro_en = fecha or timezone.now()
         suscripcion.detalle = detalle
+        if avisar:
+            suscripcion.cobro_rechazo_avisado_id = cobro_id[:64]
         cambiar_estado_suscripcion(
             suscripcion, suscripcion.estado, EventoSuscripcion.ORIGEN_WEBHOOK, detalle=evento
         )
-        if rechazo_nuevo:
+        if avisar:
             avisar_suscripcion(suscripcion, AVISO_COBRO_RECHAZADO, detalle=detalle)
     return RESULTADO_ACTUALIZADA
 
@@ -708,7 +844,13 @@ class ResumenAjuste:
     sin_cambio: list = field(default_factory=list)
     sincronizadas: list = field(default_factory=list)
     errores: list = field(default_factory=list)
+    # Su preapproval no existe en MP (400/404 al re-sincronizar): revisar.
+    no_encontradas: list = field(default_factory=list)
     sin_cotizacion: bool = False
+
+    @property
+    def con_problemas(self):
+        return bool(self.errores or self.no_encontradas or self.sin_cotizacion)
 
 
 def _ajustar_una(suscripcion_id, cotizacion, limite):
@@ -744,39 +886,88 @@ def _ajustar_una(suscripcion_id, cotizacion, limite):
         return cambio
 
 
+def _q_por_ajustar(limite):
+    """Authorized ones charged by ``limite`` and not yet adjusted for that charge."""
+    return (
+        Q(estado=Suscripcion.ESTADO_AUTORIZADA, proximo_cobro__isnull=False)
+        & Q(proximo_cobro__lte=limite)
+        & ~Q(ajustada_para=F("proximo_cobro"))
+    )
+
+
 def ajustar_montos(ahora=None):
     """Daily job (``ajustar_suscripciones``); returns a ``ResumenAjuste``.
 
-    1. Every authorized subscription whose next charge is within
+    1. Re-sync first (``GET /preapproval``): every subscription about to be
+       adjusted (so the adjustment uses MP's current status and next
+       charge date) and, as a safety net for lost webhooks, every
+       pending/authorized/paused one without news for ``SIN_NOVEDADES``.
+       If MP does not know the preapproval (400/404) it goes to
+       ``no_encontradas`` (logged as an error); other failures to
+       ``errores``. Neither is adjusted this run.
+    2. Then every authorized subscription whose next charge is within
        ``DIAS_AJUSTE_ANTES_DEL_COBRO`` days and not yet adjusted for that
        charge (``ajustada_para``): the ARS price with the current quote; if
        it differs from ``monto_ars`` it is changed in MP (PUT
        ``auto_recurring.transaction_amount``); ``ajustada_para`` is saved
-       either way (event origin "ajuste" when it changed). Without a quote
-       nothing is adjusted (``sin_cotizacion``).
-    2. Safety net: every pending/authorized/paused subscription without news
-       for ``SIN_NOVEDADES`` is re-synced with ``GET /preapproval``.
+       either way (event origin "ajuste" when it changed). Without a
+       recent quote (``cotizacion_para_cobrar``) nothing is adjusted
+       (``sin_cotizacion``, logged as an error).
 
-    An error in one never stops the others (it is listed in ``errores``).
+    An error in one never stops the others.
     """
     ahora = ahora or timezone.now()
     resumen = ResumenAjuste()
     limite = ahora + timedelta(days=DIAS_AJUSTE_ANTES_DEL_COBRO)
-    cotizacion = cotizacion_vigente()
-    a_ajustar = list(
+    por_ajustar = _q_por_ajustar(limite)
+
+    a_sincronizar = (
         Suscripcion.objects.filter(
-            estado=Suscripcion.ESTADO_AUTORIZADA,
-            proximo_cobro__isnull=False,
-            proximo_cobro__lte=limite,
-            mp_preapproval_id__isnull=False,
+            estado__in=Suscripcion.ESTADOS_VIGENTES, mp_preapproval_id__isnull=False
         )
-        .exclude(ajustada_para=F("proximo_cobro"))
+        .filter(Q(actualizada_en__lte=ahora - SIN_NOVEDADES) | por_ajustar)
+        .order_by("pk")
+        .values_list("pk", "mp_preapproval_id")
+    )
+    con_problemas = set()
+    for suscripcion_id, preapproval_id in list(a_sincronizar):
+        try:
+            resultado = sincronizar_suscripcion(
+                preapproval_id, origen=EventoSuscripcion.ORIGEN_SISTEMA
+            )
+        except Exception as exc:  # noqa: BLE001 - una no frena a las demás
+            logger.warning(
+                "No se pudo sincronizar la suscripción %s (%s).",
+                suscripcion_id, type(exc).__name__,
+            )
+            resumen.errores.append(suscripcion_id)
+            con_problemas.add(suscripcion_id)
+            continue
+        if resultado == RESULTADO_DESCONOCIDA:
+            logger.error(
+                "Mercado Pago no encuentra el preapproval de la suscripción %s: revisala "
+                "(no se ajustó su monto).",
+                suscripcion_id,
+            )
+            resumen.no_encontradas.append(suscripcion_id)
+            con_problemas.add(suscripcion_id)
+            continue
+        resumen.sincronizadas.append(suscripcion_id)
+
+    a_ajustar = list(
+        Suscripcion.objects.filter(por_ajustar, mp_preapproval_id__isnull=False)
+        .exclude(pk__in=con_problemas)
+        .order_by("pk")
         .values_list("pk", flat=True)
     )
-    if a_ajustar and cotizacion is None:
-        resumen.sin_cotizacion = True
-        logger.error("Sin cotización del dólar: no se ajustó el monto de ninguna suscripción.")
-        a_ajustar = []
+    cotizacion = None
+    if a_ajustar:
+        cotizacion = _cotizacion_para_cobrar(
+            "no se ajustó el monto de ninguna suscripción"
+        )
+        if cotizacion is None:
+            resumen.sin_cotizacion = True
+            a_ajustar = []
     for suscripcion_id in a_ajustar:
         try:
             cambio = _ajustar_una(suscripcion_id, cotizacion, limite)
@@ -791,21 +982,106 @@ def ajustar_montos(ahora=None):
             resumen.ajustadas.append(suscripcion_id)
         elif cambio is False:
             resumen.sin_cambio.append(suscripcion_id)
-
-    a_sincronizar = Suscripcion.objects.filter(
-        estado__in=Suscripcion.ESTADOS_VIGENTES,
-        mp_preapproval_id__isnull=False,
-        actualizada_en__lte=ahora - SIN_NOVEDADES,
-    ).values_list("pk", "mp_preapproval_id")
-    for suscripcion_id, preapproval_id in list(a_sincronizar):
-        try:
-            sincronizar_suscripcion(preapproval_id, origen=EventoSuscripcion.ORIGEN_SISTEMA)
-        except Exception as exc:  # noqa: BLE001 - una no frena a las demás
-            logger.warning(
-                "No se pudo sincronizar la suscripción %s (%s).",
-                suscripcion_id, type(exc).__name__,
-            )
-            resumen.errores.append(suscripcion_id)
-            continue
-        resumen.sincronizadas.append(suscripcion_id)
     return resumen
+
+
+# --- Pantalla de planes y avisos del panel ---
+
+# El aviso de Pacientes aparece cuando al plan Gratis le quedan estos
+# lugares o menos.
+AVISO_PACIENTES_RESTANTES = 2
+
+
+def resumen_plan(psicologo, ahora=None):
+    """Everything the plans screen shows about the psychologist (a dict).
+
+    ``suscripcion`` is the current one or, if none, the latest (possibly
+    cancelled) for history. ``cotizacion`` is ``None`` when there is no
+    recent one (``cotizacion_para_cobrar``): no price in pesos is shown and
+    Pro cannot be started.
+    """
+    ahora = ahora or timezone.now()
+    suscripcion = suscripcion_vigente_de(psicologo) or (
+        Suscripcion.objects.filter(psicologo_id=psicologo.pk).first()
+    )
+    es_pro = suscripcion is not None and suscripcion.estado == Suscripcion.ESTADO_AUTORIZADA
+    cotizacion = cotizacion_para_cobrar()
+    # Prueba gratis en curso: autorizada con prueba y sin ningún cobro todavía
+    # (el primero es en ``proximo_cobro``).
+    en_prueba = bool(
+        es_pro
+        and suscripcion.con_prueba_gratis
+        and not suscripcion.ultimo_cobro_estado
+        and suscripcion.proximo_cobro
+        and suscripcion.proximo_cobro > ahora
+    )
+    maximo = settings.PLAN_GRATIS_MAX_PACIENTES
+    return {
+        "plan": PLAN_PRO if es_pro else PLAN_GRATIS,
+        "es_pro": es_pro,
+        "pacientes": cantidad_pacientes(psicologo),
+        "max_pacientes": None if es_pro else maximo,
+        "max_pacientes_gratis": maximo,
+        "comision": comision_porcentaje_de(psicologo),
+        "comision_gratis": Decimal(settings.PLAN_GRATIS_COMISION_PORCENTAJE),
+        "comision_pro": Decimal(settings.PLAN_PRO_COMISION_PORCENTAJE),
+        "suscripcion": suscripcion,
+        "vigente": suscripcion is not None
+        and suscripcion.estado in Suscripcion.ESTADOS_VIGENTES,
+        "en_prueba": en_prueba,
+        "cobro_rechazado": es_pro
+        and suscripcion.ultimo_cobro_estado == Suscripcion.COBRO_RECHAZADO,
+        "cotizacion": cotizacion,
+        "precio_pro_usd": settings.PLAN_PRO_PRECIO_USD,
+        "precio_pro_ars": precio_pro_ars(cotizacion) if cotizacion else None,
+        "prueba_disponible": not uso_prueba_gratis(psicologo),
+        "mp_habilitado": settings.MP_HABILITADO,
+    }
+
+
+def sincronizar_al_volver(psicologo):
+    """Soft re-sync of a pending subscription when coming back from MP.
+
+    Never raises (the page must load anyway): any error is logged and the
+    webhook or the daily job will catch up. Returns the current
+    subscription (or ``None``).
+    """
+    vigente = suscripcion_vigente_de(psicologo)
+    if (
+        vigente is None
+        or vigente.estado != Suscripcion.ESTADO_PENDIENTE
+        or not vigente.mp_preapproval_id
+        or not settings.MP_HABILITADO
+    ):
+        return vigente
+    try:
+        sincronizar_suscripcion(vigente.mp_preapproval_id, origen=EventoSuscripcion.ORIGEN_SISTEMA)
+    except Exception as exc:  # noqa: BLE001 - la pantalla carga igual
+        logger.warning(
+            "No se pudo sincronizar la suscripción %s al volver de Mercado Pago (%s).",
+            vigente.pk, type(exc).__name__,
+        )
+    return suscripcion_vigente_de(psicologo)
+
+
+def aviso_limite_pacientes(psicologo):
+    """``{"cantidad", "maximo", "lleno"}`` when the Free plan is near or at its limit.
+
+    ``None`` with Pro or with more than ``AVISO_PACIENTES_RESTANTES`` places left.
+    """
+    maximo = max_pacientes_de(psicologo)
+    if maximo is None:
+        return None
+    cantidad = cantidad_pacientes(psicologo)
+    if cantidad < maximo - AVISO_PACIENTES_RESTANTES:
+        return None
+    return {"cantidad": cantidad, "maximo": maximo, "lleno": cantidad >= maximo}
+
+
+def cobro_pro_rechazado(psicologo):
+    """Whether the authorized subscription's last monthly charge was rejected."""
+    return Suscripcion.objects.filter(
+        psicologo_id=psicologo.pk,
+        estado=Suscripcion.ESTADO_AUTORIZADA,
+        ultimo_cobro_estado=Suscripcion.COBRO_RECHAZADO,
+    ).exists()

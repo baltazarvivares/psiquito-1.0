@@ -28,17 +28,10 @@ ASUNTOS = {
 
 
 def url_pantalla_planes():
-    """Absolute URL of the plans screen (``planes:planes``).
+    """Absolute URL of the plans screen (``planes:planes``): back_url and emails."""
+    from django.urls import reverse
 
-    Until that screen exists, the professional's agenda.
-    """
-    from django.urls import NoReverseMatch, reverse
-
-    try:
-        path = reverse("planes:planes")
-    except NoReverseMatch:
-        path = reverse("turnos:agenda")
-    return f"{settings.SITE_URL.rstrip('/')}{path}"
+    return f"{settings.SITE_URL.rstrip('/')}{reverse('planes:planes')}"
 
 
 def _enviar(aviso, contexto, destinatario):

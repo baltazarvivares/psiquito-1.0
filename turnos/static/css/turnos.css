@@ -3500,3 +3500,77 @@ form fieldset.field legend {
   font-weight: 600;
   color: var(--texto-secundario);
 }
+
+/* ---------- Planes (Gratis / Pro) ---------- */
+
+.planes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: var(--esp-4);
+  margin-bottom: var(--esp-5);
+}
+
+.plan-tarjeta {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0;
+}
+
+/* El plan actual: borde más grueso + la etiqueta "Tu plan" (no solo color). */
+.plan-tarjeta--actual {
+  border-color: var(--primario);
+  box-shadow: inset 0 0 0 1px var(--primario);
+}
+
+.plan-tarjeta__precio {
+  margin: 0;
+  font-size: var(--texto-xl);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.plan-tarjeta__periodo {
+  font-size: var(--texto-base);
+  font-weight: 500;
+  color: var(--texto-secundario);
+}
+
+.plan-tarjeta__pesos {
+  margin: var(--esp-1) 0 0;
+  font-size: var(--texto-md);
+  font-weight: 600;
+}
+
+.plan-tarjeta__lista {
+  list-style: none;
+  margin: var(--esp-4) 0;
+  padding: 0;
+}
+
+.plan-tarjeta__lista li {
+  position: relative;
+  padding-left: 1.6em;
+  margin-bottom: var(--esp-2);
+}
+
+/* Decorativo: el texto alternativo vacío evita que se lea "marca de verificación". */
+.plan-tarjeta__lista li::before {
+  content: "✓";
+  content: "✓" / "";
+  position: absolute;
+  left: 0;
+  color: var(--primario);
+  font-weight: 700;
+}
+
+.plan-tarjeta .form-actions {
+  margin-top: auto;
+}
+
+/* Deshabilitado: borde punteado y texto secundario (no solo opacidad). */
+.plan-tarjeta .btn:disabled {
+  background: var(--superficie-suave);
+  color: var(--texto-secundario);
+  border: 1px dashed var(--borde-campo);
+  cursor: not-allowed;
+}

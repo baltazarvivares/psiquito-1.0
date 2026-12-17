@@ -1,11 +1,15 @@
 """Adjust the Pro subscriptions' amount before each charge and re-sync them (daily).
 
-Para cada suscripción autorizada cuyo próximo cobro es en 3 días o menos y
-que todavía no se ajustó para ese cobro, recalcula el precio en pesos con
-la cotización vigente y, si cambió, lo modifica en Mercado Pago. Además
-vuelve a consultar en MP las suscripciones vigentes sin novedades en 24 h
-(red de seguridad por si se perdió un webhook). Ver
-``planes.services.ajustar_montos``.
+Primero vuelve a consultar en MP las suscripciones que hay que ajustar y
+las vigentes sin novedades en 24 h (red de seguridad por si se perdió un
+webhook). Después, para cada suscripción autorizada cuyo próximo cobro es
+en 3 días o menos y que todavía no se ajustó para ese cobro, recalcula el
+precio en pesos con la cotización vigente (de hace como mucho
+``PLAN_COTIZACION_MAX_DIAS`` días) y, si cambió, lo modifica en Mercado
+Pago. Ver ``planes.services.ajustar_montos``.
+
+Termina con error (código distinto de 0) si alguna falló, si MP no
+encuentra alguna suscripción o si no hay una cotización reciente.
 
 Correrlo una vez por día, después de ``actualizar_cotizacion_dolar``.
 Imprime contadores e ids de suscripción: nunca tokens ni datos de MP.
@@ -46,14 +50,20 @@ class Command(BaseCommand):
         )
         if resumen.sin_cotizacion:
             self.stderr.write(
-                "No hay cotización del dólar guardada: no se ajustó ningún monto "
-                "(corré actualizar_cotizacion_dolar)."
+                "No hay una cotización del dólar reciente (de los últimos "
+                f"{settings.PLAN_COTIZACION_MAX_DIAS} días): no se ajustó ningún monto "
+                "(revisá actualizar_cotizacion_dolar)."
+            )
+        if resumen.no_encontradas:
+            self.stderr.write(
+                f"Mercado Pago no las encuentra (revisalas): {len(resumen.no_encontradas)} "
+                f"({_ids(resumen.no_encontradas)})."
             )
         if resumen.errores:
             self.stderr.write(
                 f"Con error (se reintenta en la próxima corrida): {len(resumen.errores)} "
                 f"({_ids(resumen.errores)})."
             )
-        if resumen.errores or resumen.sin_cotizacion:
+        if resumen.con_problemas:
             raise CommandError("Hubo errores: revisá el detalle arriba.")
         self.stdout.write(self.style.SUCCESS("Listo."))

@@ -1,0 +1,10 @@
+{% if aviso %}
+  <div class="alert {% if aviso.lleno %}alert--error{% else %}alert--info{% endif %}" role="status">
+    <span class="alert__icono" aria-hidden="true">{% if aviso.lleno %}⚠{% else %}ℹ{% endif %}</span>
+    <span>
+      <strong>Tenés {{ aviso.cantidad }} de {{ aviso.maximo }} pacientes del plan Gratis.</strong>
+      {% if aviso.lleno %}No podés agregar pacientes nuevos: pasate a Pro para tener pacientes ilimitados, o quitá de tu lista a quienes ya no atendés.{% else %}Cuando llegues a {{ aviso.maximo }} no vas a poder agregar pacientes nuevos. Con Pro tenés pacientes ilimitados.{% endif %}
+      <a href="{% url 'planes:planes' %}">Ver el plan Pro</a>
+    </span>
+  </div>
+{% endif %}

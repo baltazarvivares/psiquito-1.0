@@ -2583,10 +2583,11 @@ class PanelPagosFiltrosTests(_PanelPagosMixin, TestCase):
 
     def test_paginas_del_profesional_con_contador_tienen_tope_de_consultas(self):
         # Detalle del pago (7 hoy, con la cuenta de MP que lo cobró) e inicio de
-        # la agenda (13 hoy, con la nav, el aviso de pagos y la configuración de
-        # cobro + cuenta de MP del "Cobro" del alta rápida, en una consulta): el
-        # contador es una sola consulta en ambas.
-        for url, tope in ((self._url_detalle(), 7), (reverse("turnos:agenda"), 13)):
+        # la agenda (14 hoy, con la nav, el aviso de pagos, el aviso de cobro
+        # rechazado del plan Pro y la configuración de cobro + cuenta de MP del
+        # "Cobro" del alta rápida, en una consulta): el contador es una sola
+        # consulta en ambas.
+        for url, tope in ((self._url_detalle(), 7), (reverse("turnos:agenda"), 14)):
             with self.subTest(url=url):
                 with CaptureQueriesContext(connection) as capturadas:
                     respuesta = self.client.get(url)

@@ -18,6 +18,7 @@
       <li><a href="{% url 'turnos:perfil' %}" class="section-tabs__item{% if seccion == 'perfil' %} section-tabs__item--active{% endif %}"{% if seccion == 'perfil' %} aria-current="page"{% endif %}>Mi perfil</a></li>
       <li><a href="{% url 'turnos:analisis' %}" class="section-tabs__item{% if seccion == 'analisis' %} section-tabs__item--active{% endif %}"{% if seccion == 'analisis' %} aria-current="page"{% endif %}>Análisis</a></li>
       <li><a href="{% url 'pagos:configuracion_cobro' %}" class="section-tabs__item{% if seccion == 'cobro' %} section-tabs__item--active{% endif %}"{% if seccion == 'cobro' %} aria-current="page"{% endif %}>Cobro online</a></li>
+      <li><a href="{% url 'planes:planes' %}" class="section-tabs__item{% if seccion == 'plan' %} section-tabs__item--active{% endif %}"{% if seccion == 'plan' %} aria-current="page"{% endif %}>Plan</a></li>
     </ul>
   </div>
 </nav>
