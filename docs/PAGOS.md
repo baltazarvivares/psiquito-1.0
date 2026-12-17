@@ -146,7 +146,70 @@ terminando de preparar el pago. Probá de nuevo en unos segundos."; al
 reintentar, la preferencia ya creada se reutiliza (misma clave de
 idempotencia).
 
-### Estados del turno
+### Tope de pacientes del plan Gratis
+
+Con el plan Gratis el profesional puede tener hasta
+`PLAN_GRATIS_MAX_PACIENTES` (15) pacientes. Lo que cuenta
+(`planes.services.pacientes_que_cuentan`) es:
+
+- su **cartera** (`Psicologo.pacientes`), más
+- cada paciente **fuera de la cartera** con una **reserva online pagada
+  pendiente** con ese profesional: turno `pendiente_pago` con la retención
+  vigente, o vencida pero con un pago "en proceso" o "aprobado" (la misma
+  regla que retiene el horario).
+
+Esas reservas cuentan porque el paciente entra a la cartera cuando se
+aprueba el pago, y eso **nunca se bloquea** (`confirmar_turno_pagado`: la
+plata ya entró). Si no se contaran, varias reservas pagadas simultáneas
+podrían pasar el tope. El paciente que está reservando no se cuenta a sí
+mismo (una segunda reserva suya no ocupa otro lugar), y quien ya está en la
+cartera nunca cuenta como nuevo. El chequeo se hace bajo el lock del
+profesional en todos los caminos que agregan pacientes: turno manual y
+serie, reserva con sesión iniciada (`guardar_turno_con_paciente`), reserva
+pública (`reservar_turno_publico`) y su confirmación por mail
+(`estado_verificacion` / `confirmar_retencion`). Al vencer una reserva
+pagada sin pago en curso, su lugar se libera.
+
+### Plan Pro: suscripción con Mercado Pago
+
+App `planes` (`planes/mp.py`, `planes/services.py`, `planes/cotizacion.py`).
+
+- **Se cobra en la cuenta de MP de Psiquito**, no en la del profesional:
+  todas las llamadas usan `MP_PSIQUITO_ACCESS_TOKEN` o, si falta, un token
+  de `client_credentials` de la aplicación. Solo disponible con
+  `MP_HABILITADO`.
+- **Precio**: `PLAN_PRO_PRECIO_USD` x la cotización de venta vigente
+  (`CotizacionDolar`, una por día), **redondeado hacia arriba a pesos
+  enteros** (`ROUND_CEILING`: nunca se cobra menos que el precio en
+  dólares y el monto no tiene centavos; p. ej. 10 x 1234,56 = 12345,60 ->
+  $ 12346). Sin ninguna cotización guardada no se puede suscribir.
+- **Alta** (`iniciar_suscripcion`, bajo el lock del profesional): se crea la
+  `Suscripcion` "pendiente" y el preapproval **sin plan** (`POST /preapproval`,
+  `status: pending`, `reason` "Psíquito Pro", `external_reference`
+  `suscripcion-<id>`, `payer_email` del profesional, `back_url` a la
+  pantalla de planes, `auto_recurring` mensual en ARS y
+  `free_trial` de 1 mes **solo si nunca tuvo una suscripción autorizada**).
+  El profesional autoriza en el `init_point`. Un nuevo clic reutiliza la
+  pendiente si tiene menos de 24 h y el mismo monto; si no, la cancela (en
+  MP y acá) y crea otra. Si MP falla, no queda nada creado.
+- **Estado** (webhook `subscription_preapproval` y la red de seguridad de
+  `ajustar_suscripciones`): siempre se relee `GET /preapproval/{id}`;
+  `authorized` = Pro (también durante la prueba gratis), `paused` /
+  `cancelled` = vuelve a Gratis **sin quitar pacientes**. Una notificación
+  con `last_modified` anterior a la última aplicada se ignora. Mails al
+  profesional: Pro activado, Pro terminado.
+- **Cobros mensuales** (webhook `subscription_authorized_payment`):
+  `GET /authorized_payments/{id}`; se guarda el resultado del último cobro
+  (estado y `status_detail`, nunca datos de la tarjeta). Un rechazo manda
+  un mail ("MP lo reintenta; revisá tu medio de pago") pero **no** pasa a
+  Gratis: eso lo decide el estado del preapproval cuando MP lo pausa o
+  cancela.
+- **Monto mensual**: `ajustar_suscripciones` lo actualiza antes de cada
+  cobro (`PUT /preapproval/{id}` con `auto_recurring.transaction_amount`).
+- **Webhook**: mismas reglas de firma; data.id inválido -> 400; procesado,
+  viejo o desconocido -> 200; error transitorio de MP -> 503; otro error de
+  MP (p. ej. token de Psiquito rechazado) -> 500, para que MP reintente.
+
 
 | Estado | Significado |
 |---|---|
@@ -461,7 +524,11 @@ una clave: solo el nombre de la variable.
 | `MP_TOKENS_CLAVE` | `nueva,vieja` | Obligatoria con `produccion` | Una o más claves Fernet separadas por coma; cada una tiene que ser válida (el error dice la posición, nunca el valor). |
 | `PLAN_GRATIS_COMISION_PORCENTAJE` | `3` / `7.5` | No (default `3`; vacío = default) | Comisión del plan Gratis. Número entre 0 y 50, hasta 2 decimales. |
 | `PLAN_PRO_COMISION_PORCENTAJE` | `0` | No (default `0`; vacío = default) | Comisión del plan Pro. Número entre 0 y 50, hasta 2 decimales. |
-| `PLAN_GRATIS_MAX_PACIENTES` | `15` | No (default `15`) | Entero, 1 o más. Máximo de pacientes en la cartera con el plan Gratis. |
+| `PLAN_GRATIS_MAX_PACIENTES` | `15` | No (default `15`) | Entero, 1 o más. Máximo de pacientes con el plan Gratis (cartera + reservas pagadas pendientes, ver [Tope de pacientes](#tope-de-pacientes-del-plan-gratis)). |
+| `PLAN_PRO_PRECIO_USD` | `10` | No (default `10`) | Mayor que 0 y hasta 1000, hasta 2 decimales. Precio mensual del plan Pro en dólares. |
+| `PLAN_PRO_DOLAR_CASA` | `oficial` | No (default `oficial`) | Solo letras (`oficial`, `blue`, ...). Cotización de dolarapi.com que se usa. |
+| `PLAN_DOLAR_API_URL` | `https://dolarapi.com/v1/dolares/{casa}` | No (ese default) | https y con `{casa}` una vez. |
+| `MP_PSIQUITO_ACCESS_TOKEN` | (access token de la cuenta de Psiquito) | No | Sin espacios. Cobra las suscripciones Pro. Vacío: se pide uno con `client_credentials` (`MP_CLIENT_ID`/`MP_CLIENT_SECRET`) y se guarda en memoria hasta 10 minutos antes de vencer. |
 | `MP_STATEMENT_DESCRIPTOR` | `PSIQUITO` | No (default `PSIQUITO`) | No vacío, hasta 22 caracteres. Es lo que ve el paciente en el resumen de la tarjeta. |
 | `MP_WEBHOOK_TOLERANCIA_SEGUNDOS` | `300` | No (default `300`) | Entero, 1 o más. Antigüedad máxima (hacia atrás o adelante) del `ts` de la firma. |
 | `PAGO_RETENCION_MINUTOS_DEFAULT` | `20` | No (default `20`) | Entero entre 15 y 60. Default de los minutos de retención para las configuraciones de cobro **nuevas** (las ya guardadas conservan su valor). |
@@ -807,7 +874,11 @@ paso 5), en modo de prueba:
 
 1. **Webhooks** → **Configurar notificaciones**.
 2. URL: `https://<tu-túnel>/pagos/webhook/`.
-3. Eventos: **Pagos** y **Vinculación de aplicaciones** (`mp-connect`).
+3. Eventos: **Pagos**, **Vinculación de aplicaciones** (`mp-connect`) y,
+   para el plan Pro, **Planes y suscripciones** (`subscription_preapproval`
+   y `subscription_authorized_payment`). Las de suscripciones se consultan
+   siempre con el token de la cuenta de Psiquito, nunca con el de un
+   profesional.
 4. Guardá y copiá la **clave secreta** a `MP_WEBHOOK_SECRET`. Reiniciá el
    `runserver`.
 
@@ -971,6 +1042,8 @@ documento:
 | `renovar_tokens_mp` | Una vez por día (p. ej. 4:00) | Renueva los tokens de las cuentas que vencen en menos de 30 días. Las que reciben `invalid_grant` quedan "Requiere volver a vincular" (con mail). Imprime contadores e ids de cuenta, nunca tokens. `--dry-run` solo lista. |
 | `reconciliar_pagos` | Cada 10 minutos, **antes** de `limpiar_retenciones` | Rescate de notificaciones perdidas (abajo). |
 | `limpiar_retenciones` | Cada 10 minutos, después de `reconciliar_pagos` | Libera las reservas vencidas y borra los datos de las retenciones (privacidad). |
+| `actualizar_cotizacion_dolar` | Una vez por día (p. ej. 3:00) | Guarda la cotización de venta del dólar del día (`PLAN_PRO_DOLAR_CASA`) para el precio en pesos del plan Pro. Si la API falla (o devuelve un valor fuera de rango o con un salto de más de 3 veces respecto del último), se sigue usando la última guardada y el comando termina con error. |
+| `ajustar_suscripciones` | Una vez por día, después de `actualizar_cotizacion_dolar` | Para cada suscripción Pro autorizada que se cobra en 3 días o menos y no se ajustó para ese cobro, recalcula el monto en pesos y, si cambió, lo modifica en MP. Además re-consulta en MP las suscripciones vigentes sin novedades en 24 h (por si se perdió un webhook). Imprime contadores e ids; termina con error si alguna falló o no hay cotización. |
 
 Manual (no se programa): `recifrar_tokens_mp`, solo al rotar
 `MP_TOKENS_CLAVE` ([2.3](#23-variables-de-entorno)). `--dry-run` informa

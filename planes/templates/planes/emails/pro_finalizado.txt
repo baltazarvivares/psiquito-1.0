@@ -1,0 +1,11 @@
+{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
+
+Tu suscripción al plan Pro de Psiquito quedó {{ estado }}, así que tu cuenta volvió al plan Gratis.
+
+No perdiste nada: conservás todos tus pacientes y tus turnos. Con el plan Gratis, Psiquito cobra una comisión del {{ comision_gratis }}% sobre los cobros online y podés tener hasta {{ max_pacientes }} pacientes: si ya tenés esa cantidad o más, no vas a poder agregar pacientes nuevos (sí quitar los que ya no atendés).
+
+Podés volver al plan Pro cuando quieras desde:
+{{ url_planes }}
+
+Psiquito
+{% endautoescape %}

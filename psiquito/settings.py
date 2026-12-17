@@ -29,6 +29,12 @@ from pagos.config import (
     validar_site_url_sin_debug,
     validar_statement_descriptor,
 )
+from planes.config import (
+    validar_casa_dolar,
+    validar_precio_usd,
+    validar_token_opcional,
+    validar_url_cotizacion,
+)
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -320,6 +326,25 @@ PLAN_GRATIS_MAX_PACIENTES = validar_entero(
     os.getenv("PLAN_GRATIS_MAX_PACIENTES", "15").strip() or "15",
     minimo=1,
 )
+# Precio del plan Pro en dólares (se cobra en pesos con la cotización del
+# día de PLAN_PRO_DOLAR_CASA, que se consulta en PLAN_DOLAR_API_URL).
+PLAN_PRO_PRECIO_USD = validar_precio_usd(
+    "PLAN_PRO_PRECIO_USD", os.getenv("PLAN_PRO_PRECIO_USD", "10"), default="10"
+)
+PLAN_PRO_DOLAR_CASA = validar_casa_dolar(
+    "PLAN_PRO_DOLAR_CASA", os.getenv("PLAN_PRO_DOLAR_CASA", "oficial"), default="oficial"
+)
+PLAN_DOLAR_API_URL = validar_url_cotizacion(
+    "PLAN_DOLAR_API_URL",
+    os.getenv("PLAN_DOLAR_API_URL", ""),
+    default="https://dolarapi.com/v1/dolares/{casa}",
+)
+# Access token de la cuenta de MP de Psiquito (cobra las suscripciones Pro).
+# Opcional: sin él se pide uno con client_credentials (MP_CLIENT_ID /
+# MP_CLIENT_SECRET, la cuenta dueña de la aplicación). Ver planes/mp.py.
+MP_PSIQUITO_ACCESS_TOKEN = validar_token_opcional(
+    "MP_PSIQUITO_ACCESS_TOKEN", os.getenv("MP_PSIQUITO_ACCESS_TOKEN", "")
+)
 if not EJECUTANDO_TESTS:
     # Mercado Pago redirige y notifica a SITE_URL, y los mails llevan links a
     # SITE_URL: sin DEBUG (producción) y con MP en producción, https.
@@ -418,6 +443,11 @@ LOGGING = {
             "propagate": False,
         },
         "pagos": {
+            "handlers": ["consola_pagos"],
+            "level": "WARNING" if EJECUTANDO_TESTS else "INFO",
+            "propagate": False,
+        },
+        "planes": {
             "handlers": ["consola_pagos"],
             "level": "WARNING" if EJECUTANDO_TESTS else "INFO",
             "propagate": False,

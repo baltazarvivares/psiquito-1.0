@@ -570,3 +570,1052 @@ class QuitarPacienteTests(_PlanesMixin, TestCase):
         self.assertFalse(services.puede_agregar_paciente(self.psicologo))
         turnos_services.quitar_paciente(self.psicologo, self.paciente)
         self.assertTrue(services.puede_agregar_paciente(self.psicologo))
+
+
+# --- S2: cupo con reservas pagadas pendientes -------------------------------
+
+import json  # noqa: E402
+import time as time_mod  # noqa: E402
+from datetime import datetime  # noqa: E402
+from io import StringIO  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import requests  # noqa: E402
+from django.core.exceptions import ImproperlyConfigured  # noqa: E402
+from django.core.management import call_command  # noqa: E402
+from django.core.management.base import CommandError  # noqa: E402
+from django.test import SimpleTestCase  # noqa: E402
+
+from pagos import firma  # noqa: E402
+from pagos.mp import ErrorMPPermanente, ErrorMPTransitorio  # noqa: E402
+from turnos.models import Persona  # noqa: E402
+from turnos.tests import _ReservaConPagoMixin  # noqa: E402
+
+from . import config as planes_config  # noqa: E402
+from . import cotizacion as cotizacion_mod  # noqa: E402
+from . import mp as planes_mp  # noqa: E402
+from .models import CotizacionDolar  # noqa: E402
+
+
+@override_settings(MP_HABILITADO=True, **PLANES)
+class CupoConReservasPagadasTests(_PlanesMixin, _ReservaConPagoMixin, TestCase):
+    """The psychologist charges online bookings (5000 deposit, linked MP account)."""
+
+    def setUp(self):
+        _ReservaConPagoMixin.setUp(self)
+        self._numero = 0
+        self.martes = self.lunes + timedelta(days=1)
+
+    def _reserva_online(self, paciente, fecha=None, hora="09:00"):
+        return turnos_services.guardar_turno_con_paciente(
+            self.psicologo,
+            {
+                "fecha": fecha or self.lunes,
+                "hora": hora,
+                "modalidad": Turno.MODALIDAD_VIRTUAL,
+                "estado": Turno.ESTADO_PENDIENTE,
+                "precio": self.psicologo.precio_turno,
+            },
+            paciente=paciente,
+            validar_horario=True,
+            reserva_online=True,
+        )
+
+    def test_reserva_confirmar_con_cobro_y_cartera_llena_da_error_sin_pago(self):
+        self._llenar_cartera()
+        self.client.force_login(self.paciente_ajeno)
+        self._elegir()
+        response = self.client.post(self._url("reserva_confirmar"))
+        self.assertRedirects(response, self._url("agenda_publica"))
+        mensajes = [str(m) for m in get_messages(response.wsgi_request)]
+        self.assertEqual(mensajes, [MENSAJE_SIN_CUPO_PACIENTE])
+        self.assertFalse(Turno.objects.filter(psicologo=self.psicologo).exists())
+        self.assertFalse(Pago.objects.exists())
+
+    def test_confirmar_retencion_con_cobro_y_cartera_llena_es_sin_cupo(self):
+        self._llenar_cartera(14)
+        respuesta = self._pedir_reserva()
+        self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
+        self.assertIsNotNone(RE_LINK_VERIFICAR.search(mail.outbox[-1].body))
+        self._paciente_nuevo()
+        response = self._confirmar_desde_el_mail()
+        self.assertEqual(response.context["resultado"], turnos_services.VERIFICACION_SIN_CUPO)
+        self.assertFalse(Pago.objects.exists())
+        self.assertFalse(Paciente.objects.filter(email="nueva.paciente@example.com").exists())
+
+    def test_confirmar_retencion_sin_cupo_por_una_reserva_pagada_pendiente(self):
+        self._llenar_cartera(14)
+        self._pedir_reserva()
+        # Otro paciente nuevo reserva con pago: ocupa el último lugar.
+        otro = self._paciente_nuevo(en_cartera=False)
+        turno_otro = self._reserva_online(otro, hora="10:00")
+        self.assertEqual(turno_otro.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        response = self._confirmar_desde_el_mail()
+        self.assertEqual(response.context["resultado"], turnos_services.VERIFICACION_SIN_CUPO)
+        self.assertEqual(Pago.objects.count(), 1)
+        self.assertEqual(Pago.objects.get().turno_id, turno_otro.pk)
+
+    def test_reservas_pagadas_pendientes_ocupan_el_cupo(self):
+        self._llenar_cartera(13)
+        a = self._paciente_nuevo(en_cartera=False)
+        b = self._paciente_nuevo(en_cartera=False)
+        c = self._paciente_nuevo(en_cartera=False)
+        d = self._paciente_nuevo(en_cartera=False)
+        turno_a = self._reserva_online(a, hora="09:00")
+        turno_b = self._reserva_online(b, hora="10:00")
+        self.assertEqual(Pago.objects.count(), 2)
+        self.assertEqual(services.pacientes_que_cuentan(self.psicologo).count(), 15)
+        self.assertEqual(self.psicologo.pacientes.count(), 13)
+        # La siguiente (paciente nuevo) se rechaza, sin turno ni pago.
+        with self.assertRaises(LimitePacientesAlcanzado) as ctx:
+            self._reserva_online(c, fecha=self.martes)
+        self.assertEqual(str(ctx.exception), MENSAJE_SIN_CUPO_PACIENTE)
+        self.assertEqual(Pago.objects.count(), 2)
+        # Quien ya tiene una reserva pagada pendiente no cuenta dos veces.
+        turno_a2 = self._reserva_online(a, fecha=self.martes, hora="10:00")
+        self.assertEqual(turno_a2.estado, Turno.ESTADO_PENDIENTE_PAGO)
+        # Vencidas sin pago en curso dejan de contar...
+        Turno.objects.filter(pk__in=[turno_a.pk, turno_a2.pk]).update(
+            retenido_hasta=timezone.now() - timedelta(minutes=1)
+        )
+        # ...pero una vencida con el pago en proceso sigue contando.
+        Turno.objects.filter(pk=turno_b.pk).update(
+            retenido_hasta=timezone.now() - timedelta(minutes=1)
+        )
+        Pago.objects.filter(turno=turno_b).update(estado=Pago.ESTADO_EN_PROCESO)
+        self._reserva_online(c, fecha=self.martes)
+        with self.assertRaises(LimitePacientesAlcanzado):
+            self._reserva_online(d, fecha=self.martes, hora="10:00")
+
+    def test_turno_manual_tambien_respeta_las_reservas_pagadas(self):
+        self._llenar_cartera(14)
+        self._reserva_online(self._paciente_nuevo(en_cartera=False))
+        with self.assertRaises(LimitePacientesAlcanzado):
+            turnos_services.guardar_turno_con_paciente(
+                self.psicologo, self._datos_turno(hora="10:00"),
+                datos_paciente=self._datos_paciente_nuevo(),
+            )
+
+    def test_paciente_de_cartera_quitado_con_cobro_para_confirmar(self):
+        turnos_services.quitar_paciente(self.psicologo, self.paciente)
+        with self.assertRaises(turnos_services.PacienteFueraDeCartera):
+            turnos_services.guardar_turno_con_paciente(
+                self.psicologo,
+                self._datos_turno(cobro_para_confirmar=True),
+                paciente=self.paciente,
+                paciente_de_cartera=True,
+            )
+        self.assertFalse(Turno.objects.filter(psicologo=self.psicologo).exists())
+
+    def test_paciente_quitado_que_reserva_con_cartera_llena_cuenta_como_nuevo(self):
+        turnos_services.quitar_paciente(self.psicologo, self.paciente)
+        self._llenar_cartera()
+        with self.assertRaises(LimitePacientesAlcanzado):
+            self._reserva_online(self.paciente)
+        self.assertFalse(Pago.objects.exists())
+
+
+@override_settings(**PLANES)
+class CupoYQuitarExtraTests(_PlanesMixin, TestCase):
+    def test_reserva_anonima_de_paciente_de_la_cartera_con_cartera_llena_manda_link(self):
+        self._llenar_cartera()
+        self._pedir_reserva(email=self.paciente.email)
+        cuerpo = mail.outbox[-1].body
+        self.assertIsNotNone(RE_LINK_VERIFICAR.search(cuerpo))
+        self.assertNotIn("no está tomando pacientes nuevos", cuerpo)
+
+    def test_quitar_con_retencion_por_verificar_vigente_bloqueado(self):
+        Turno.objects.create(
+            psicologo=self.psicologo, paciente=self.paciente, fecha=self.lunes,
+            hora=time(9), duracion_minutos=60, modalidad=Turno.MODALIDAD_VIRTUAL,
+            estado=Turno.ESTADO_POR_VERIFICAR, precio=Decimal("10000"),
+            retenido_hasta=timezone.now() + timedelta(minutes=20),
+            reserva_email=self.paciente.email,
+        )
+        with self.assertRaises(turnos_services.PacienteConTurnosFuturos):
+            turnos_services.quitar_paciente(self.psicologo, self.paciente)
+        self.assertTrue(self.psicologo.pacientes.filter(pk=self.paciente.pk).exists())
+
+    def test_turno_de_hoy_ya_pasado_no_bloquea(self):
+        hoy = timezone.localdate()
+        self._turno(hoy, time(9))
+        ahora = timezone.make_aware(datetime.combine(hoy, time(10, 30)))
+        self.assertFalse(
+            turnos_services.tiene_turnos_futuros_o_serie(self.psicologo, self.paciente, ahora)
+        )
+        turnos_services.quitar_paciente(self.psicologo, self.paciente, ahora=ahora)
+        self.assertFalse(self.psicologo.pacientes.filter(pk=self.paciente.pk).exists())
+        # El mismo turno, mirado antes de su hora, sí bloquea.
+        self.psicologo.pacientes.add(self.paciente)
+        antes = timezone.make_aware(datetime.combine(hoy, time(8, 30)))
+        with self.assertRaises(turnos_services.PacienteConTurnosFuturos):
+            turnos_services.quitar_paciente(self.psicologo, self.paciente, ahora=antes)
+
+    def test_no_psicologo_403_en_quitar(self):
+        persona = Persona.objects.create_user(
+            username="solo_persona", email="solo.persona@example.com",
+            password="ClaveSegura123!", dni="51009999",
+        )
+        self.client.force_login(persona)
+        url = reverse("turnos:quitar_paciente", args=[self.paciente.pk])
+        self.assertEqual(self.client.post(url).status_code, 403)
+        self.assertTrue(self.psicologo.pacientes.filter(pk=self.paciente.pk).exists())
+
+    def test_doble_post_de_quitar_muestra_ya_quitado(self):
+        self._turno(timezone.localdate() - timedelta(days=7), time(9))
+        self.client.force_login(self.psicologo)
+        url = reverse("turnos:quitar_paciente", args=[self.paciente.pk])
+        self.client.post(url, follow=True)  # la pantalla muestra "Quitaste a ..."
+        response = self.client.post(url)
+        self.assertRedirects(response, reverse("turnos:pacientes"))
+        mensajes = [str(m) for m in get_messages(response.wsgi_request)]
+        self.assertEqual(mensajes, [turnos_services.MENSAJE_QUITAR_PACIENTE_YA_QUITADO])
+
+    def test_doble_post_sin_turnos_es_404(self):
+        self.client.force_login(self.psicologo)
+        url = reverse("turnos:quitar_paciente", args=[self.paciente.pk])
+        self.client.post(url)
+        self.assertEqual(self.client.post(url).status_code, 404)
+
+
+# --- S2: cotización del dólar ------------------------------------------------
+
+COTIZACION = {
+    "PLAN_PRO_PRECIO_USD": Decimal("10.00"),
+    "PLAN_PRO_DOLAR_CASA": "oficial",
+    "PLAN_DOLAR_API_URL": "https://dolarapi.example/v1/dolares/{casa}",
+}
+
+
+class _Respuesta:
+    """Minimal ``requests.Response`` stand-in."""
+
+    def __init__(self, status=200, cuerpo=None):
+        self.status_code = status
+        self._cuerpo = cuerpo
+
+    def json(self):
+        if self._cuerpo is None:
+            raise ValueError("sin json")
+        return self._cuerpo
+
+
+def _cotizacion(valor, dias_atras=0, casa="oficial"):
+    return CotizacionDolar.objects.create(
+        fecha=timezone.localdate() - timedelta(days=dias_atras), casa=casa,
+        valor_venta=Decimal(valor), fuente="test",
+    )
+
+
+@override_settings(**COTIZACION)
+class CotizacionTests(TestCase):
+    def setUp(self):
+        parche = mock.patch("planes.cotizacion.requests.get")
+        self.get = parche.start()
+        self.addCleanup(parche.stop)
+
+    def test_ok_guarda_la_del_dia_y_actualiza(self):
+        self.get.return_value = _Respuesta(200, {"compra": 1400, "venta": 1450.5, "casa": "oficial"})
+        cotizacion = cotizacion_mod.obtener_cotizacion_del_dia()
+        self.assertEqual(cotizacion.fecha, timezone.localdate())
+        self.assertEqual(cotizacion.valor_venta, Decimal("1450.50"))
+        self.assertEqual(cotizacion.fuente, "dolarapi")
+        self.assertEqual(self.get.call_args.args[0], "https://dolarapi.example/v1/dolares/oficial")
+        self.assertLessEqual(self.get.call_args.kwargs["timeout"], 10)
+        # Segunda corrida del mismo día: actualiza la misma fila.
+        self.get.return_value = _Respuesta(200, {"venta": "1460"})
+        cotizacion_mod.obtener_cotizacion_del_dia()
+        self.assertEqual(CotizacionDolar.objects.count(), 1)
+        self.assertEqual(cotizacion_mod.cotizacion_vigente().valor_venta, Decimal("1460.00"))
+
+    def test_falla_usa_la_ultima_y_no_loguea_el_body(self):
+        ayer = _cotizacion("1400", dias_atras=1)
+        casos = (
+            requests.ConnectionError("detalle-del-error-de-red"),
+            _Respuesta(500, {"message": "CUERPO-SECRETO"}),
+            _Respuesta(200, None),
+        )
+        for caso in casos:
+            with self.subTest(caso=caso):
+                if isinstance(caso, Exception):
+                    self.get.side_effect = caso
+                else:
+                    self.get.side_effect = None
+                    self.get.return_value = caso
+                with self.assertLogs("planes", "WARNING") as logs:
+                    self.assertEqual(cotizacion_mod.obtener_cotizacion_del_dia(), ayer)
+                texto = "\n".join(logs.output)
+                self.assertNotIn("CUERPO-SECRETO", texto)
+                self.assertNotIn("detalle-del-error-de-red", texto)
+        self.assertEqual(CotizacionDolar.objects.count(), 1)
+
+    def test_valor_invalido_no_se_guarda(self):
+        for cuerpo in (
+            {"venta": "abc"}, {"venta": -5}, {"venta": 0}, {"venta": None}, {"venta": True},
+            {"venta": 5_000_000}, {"venta": "NaN"}, {"compra": 1400}, ["venta", 1400],
+        ):
+            with self.subTest(cuerpo=cuerpo):
+                self.get.return_value = _Respuesta(200, cuerpo)
+                with self.assertLogs("planes", "WARNING"):
+                    self.assertIsNone(cotizacion_mod.obtener_cotizacion_del_dia())
+        self.assertFalse(CotizacionDolar.objects.exists())
+
+    def test_salto_demasiado_grande_se_rechaza(self):
+        ayer = _cotizacion("1450", dias_atras=1)
+        self.get.return_value = _Respuesta(200, {"venta": 14500})  # coma corrida
+        with self.assertLogs("planes", "WARNING"):
+            self.assertEqual(cotizacion_mod.obtener_cotizacion_del_dia(), ayer)
+        self.get.return_value = _Respuesta(200, {"venta": 3000})  # devaluación grande: pasa
+        self.assertEqual(cotizacion_mod.obtener_cotizacion_del_dia().valor_venta, Decimal("3000"))
+
+    def test_vigente_es_la_ultima_de_la_casa(self):
+        self.assertIsNone(cotizacion_mod.cotizacion_vigente())
+        _cotizacion("1400", dias_atras=3)
+        ultima = _cotizacion("1420", dias_atras=1)
+        _cotizacion("1900", casa="blue")
+        self.assertEqual(cotizacion_mod.cotizacion_vigente(), ultima)
+
+    def test_precio_redondeado_hacia_arriba_a_pesos(self):
+        casos = (
+            (Decimal("1500"), Decimal("15000")),
+            (Decimal("1234.56"), Decimal("12346")),
+            (Decimal("1234.50"), Decimal("12345")),
+            (Decimal("1234.501"), Decimal("12346")),
+        )
+        for venta, esperado in casos:
+            with self.subTest(venta=venta):
+                self.assertEqual(cotizacion_mod.precio_pro_ars(venta), esperado)
+        self.assertEqual(
+            cotizacion_mod.precio_pro_ars(Decimal("1000.01"), precio_usd=Decimal("9.99")),
+            Decimal("9991"),
+        )
+        self.assertEqual(cotizacion_mod.precio_pro_ars(_cotizacion("1500")), Decimal("15000"))
+
+    def test_comando_ok_y_con_error(self):
+        self.get.return_value = _Respuesta(200, {"venta": 1500})
+        salida = StringIO()
+        call_command("actualizar_cotizacion_dolar", stdout=salida)
+        self.assertIn("15000", salida.getvalue())
+        CotizacionDolar.objects.update(fecha=timezone.localdate() - timedelta(days=1))
+        self.get.return_value = _Respuesta(503, None)
+        with self.assertLogs("planes", "WARNING"), self.assertRaises(CommandError):
+            call_command("actualizar_cotizacion_dolar", stdout=StringIO())
+        CotizacionDolar.objects.all().delete()
+        with self.assertLogs("planes", "WARNING"), self.assertRaises(CommandError):
+            call_command("actualizar_cotizacion_dolar", stdout=StringIO())
+
+
+class ConfigPlanesTests(SimpleTestCase):
+    def test_precio_usd(self):
+        self.assertEqual(planes_config.validar_precio_usd("X", ""), Decimal("10.00"))
+        self.assertEqual(planes_config.validar_precio_usd("X", "9.99"), Decimal("9.99"))
+        for valor in ("0", "-1", "abc", "1.234", "inf", "5000"):
+            with self.subTest(valor=valor), self.assertRaises(ImproperlyConfigured) as ctx:
+                planes_config.validar_precio_usd("PLAN_PRO_PRECIO_USD", valor)
+            self.assertIn("PLAN_PRO_PRECIO_USD", str(ctx.exception))
+
+    def test_casa_y_url(self):
+        self.assertEqual(planes_config.validar_casa_dolar("X", " Blue "), "blue")
+        self.assertEqual(planes_config.validar_casa_dolar("X", ""), "oficial")
+        with self.assertRaises(ImproperlyConfigured):
+            planes_config.validar_casa_dolar("X", "../oficial")
+        url = "https://dolarapi.com/v1/dolares/{casa}"
+        self.assertEqual(planes_config.validar_url_cotizacion("X", "", url), url)
+        for valor in ("http://dolarapi.com/{casa}", "https://dolarapi.com/oficial",
+                      "https://dolarapi.com/{casa}/{otra}"):
+            with self.subTest(valor=valor), self.assertRaises(ImproperlyConfigured):
+                planes_config.validar_url_cotizacion("X", valor, url)
+
+    def test_token_opcional(self):
+        self.assertEqual(planes_config.validar_token_opcional("X", ""), "")
+        self.assertEqual(planes_config.validar_token_opcional("X", " APP_USR-1 "), "APP_USR-1")
+        with self.assertRaises(ImproperlyConfigured) as ctx:
+            planes_config.validar_token_opcional("X", "APP USR")
+        self.assertNotIn("APP USR", str(ctx.exception))
+
+    def test_settings_validados(self):
+        self.assertIsInstance(settings.PLAN_PRO_PRECIO_USD, Decimal)
+        self.assertIsInstance(settings.PLAN_PRO_DOLAR_CASA, str)
+        self.assertIn("{casa}", settings.PLAN_DOLAR_API_URL)
+
+
+# --- S2: cliente de Mercado Pago de las suscripciones -----------------------
+
+TOKEN_PSIQUITO = "APP_USR-1111111111111111-111111-tokendepsiquito000000000-111111111"
+TOKEN_CC = "APP_USR-2222222222222222-222222-tokenclientcredentials00-222222222"
+PRE_ID = "2c938084726fca480172750000000000"
+MP_PLANES = {
+    "MP_HABILITADO": True,
+    "MP_PSIQUITO_ACCESS_TOKEN": TOKEN_PSIQUITO,
+    "SITE_URL": "https://psiquito.example.com",
+}
+
+
+def _cuerpo_preapproval(**extra):
+    return {
+        "id": PRE_ID, "status": "authorized", "external_reference": "suscripcion-1",
+        "init_point": "https://www.mercadopago.com.ar/subscriptions/checkout?preapproval_id=x",
+        "payer_email": "no-se-devuelve@example.com",
+        "auto_recurring": {"transaction_amount": 15000, "currency_id": "ARS"},
+        "next_payment_date": "2027-01-17T10:00:00.000-03:00",
+        "last_modified": "2026-12-17T10:00:00.000-03:00",
+        **extra,
+    }
+
+
+@override_settings(**MP_PLANES)
+class MPPlanesTests(SimpleTestCase):
+    def setUp(self):
+        planes_mp.olvidar_token()
+        self.addCleanup(planes_mp.olvidar_token)
+        parche = mock.patch("planes.mp.requests.request")
+        self.request = parche.start()
+        self.addCleanup(parche.stop)
+
+    def test_usa_el_token_de_psiquito_y_reduce_la_respuesta(self):
+        self.request.return_value = _Respuesta(200, _cuerpo_preapproval())
+        datos = planes_mp.obtener_preapproval(PRE_ID)
+        metodo, url = self.request.call_args.args
+        self.assertEqual((metodo, url), ("GET", f"https://api.mercadopago.com/preapproval/{PRE_ID}"))
+        self.assertEqual(
+            self.request.call_args.kwargs["headers"]["Authorization"], f"Bearer {TOKEN_PSIQUITO}"
+        )
+        self.assertLessEqual(self.request.call_args.kwargs["timeout"], 10)
+        self.assertEqual(datos["status"], "authorized")
+        self.assertEqual(datos["transaction_amount"], 15000)
+        self.assertNotIn("payer_email", datos)
+
+    def test_crear_modificar_cancelar(self):
+        self.request.return_value = _Respuesta(201, _cuerpo_preapproval(status="pending"))
+        creada = planes_mp.crear_preapproval({"reason": "x"}, clave_idempotencia="clave-1")
+        self.assertEqual(creada["id"], PRE_ID)
+        self.assertEqual(self.request.call_args.args[0], "POST")
+        self.assertEqual(self.request.call_args.kwargs["headers"]["X-Idempotency-Key"], "clave-1")
+        self.request.return_value = _Respuesta(200, _cuerpo_preapproval())
+        planes_mp.modificar_monto(PRE_ID, Decimal("16000"))
+        self.assertEqual(self.request.call_args.args[0], "PUT")
+        self.assertEqual(
+            self.request.call_args.kwargs["json"],
+            {"auto_recurring": {"transaction_amount": 16000.0, "currency_id": "ARS"}},
+        )
+        planes_mp.cancelar_preapproval(PRE_ID)
+        self.assertEqual(self.request.call_args.kwargs["json"], {"status": "cancelled"})
+
+    def test_crear_sin_init_point_es_transitorio(self):
+        self.request.return_value = _Respuesta(201, _cuerpo_preapproval(init_point=None))
+        with self.assertRaises(ErrorMPTransitorio):
+            planes_mp.crear_preapproval({}, clave_idempotencia="c")
+
+    def test_authorized_payment_reducido(self):
+        self.request.return_value = _Respuesta(200, {
+            "id": 7001, "preapproval_id": PRE_ID, "status": "recycling",
+            "payment": {"id": 9, "status": "rejected", "status_detail": "cc_rejected_other_reason",
+                        "card": {"last_four_digits": "1234"}},
+        })
+        datos = planes_mp.obtener_authorized_payment("7001")
+        self.assertEqual(self.request.call_args.args[1],
+                         "https://api.mercadopago.com/authorized_payments/7001")
+        self.assertEqual(datos["payment"], {
+            "id": 9, "status": "rejected", "status_detail": "cc_rejected_other_reason",
+        })
+        self.assertNotIn("1234", json.dumps(datos))
+
+    def test_errores_traducidos_y_sin_token_en_logs(self):
+        casos = (
+            (_Respuesta(500, {"message": f"fallo {TOKEN_PSIQUITO}"}), ErrorMPTransitorio),
+            (_Respuesta(429, None), ErrorMPTransitorio),
+            (_Respuesta(404, {"message": "not found"}), ErrorMPPermanente),
+            (requests.Timeout("lento"), ErrorMPTransitorio),
+        )
+        for respuesta, clase in casos:
+            with self.subTest(respuesta=respuesta):
+                if isinstance(respuesta, Exception):
+                    self.request.side_effect = respuesta
+                else:
+                    self.request.side_effect = None
+                    self.request.return_value = respuesta
+                with self.assertLogs("planes", "WARNING") as logs, self.assertRaises(clase) as ctx:
+                    planes_mp.obtener_preapproval(PRE_ID)
+                self.assertNotIn(TOKEN_PSIQUITO, "\n".join(logs.output) + str(ctx.exception))
+                self.assertIsNone(ctx.exception.__cause__)
+
+    def test_otro_id_es_permanente(self):
+        self.request.return_value = _Respuesta(200, _cuerpo_preapproval(id="otro"))
+        with self.assertLogs("planes", "ERROR"), self.assertRaises(ErrorMPPermanente):
+            planes_mp.obtener_preapproval(PRE_ID)
+
+    @override_settings(MP_HABILITADO=False)
+    def test_deshabilitado_no_llama(self):
+        with self.assertRaises(ErrorMPPermanente):
+            planes_mp.obtener_preapproval(PRE_ID)
+        self.request.assert_not_called()
+
+    @override_settings(
+        MP_PSIQUITO_ACCESS_TOKEN="", MP_CLIENT_ID="123456", MP_CLIENT_SECRET="secreto-de-cliente"
+    )
+    def test_token_por_client_credentials_cacheado(self):
+        llamadas = {"oauth": 0, "api": []}
+
+        def responder(metodo, url, **kwargs):
+            if url == planes_mp.URL_OAUTH:
+                llamadas["oauth"] += 1
+                self.assertEqual(kwargs["json"]["grant_type"], "client_credentials")
+                self.assertNotIn("headers", kwargs)
+                return _Respuesta(200, {"access_token": TOKEN_CC, "expires_in": 21600})
+            llamadas["api"].append(kwargs["headers"]["Authorization"])
+            return _Respuesta(200, _cuerpo_preapproval())
+
+        self.request.side_effect = responder
+        planes_mp.obtener_preapproval(PRE_ID)
+        planes_mp.obtener_preapproval(PRE_ID)
+        self.assertEqual(llamadas["oauth"], 1)
+        self.assertEqual(llamadas["api"], [f"Bearer {TOKEN_CC}"] * 2)
+        # Cerca del vencimiento se pide otro.
+        ahora = time_mod.monotonic()
+        with mock.patch("planes.mp.time.monotonic", return_value=ahora + 21600):
+            planes_mp.obtener_preapproval(PRE_ID)
+        self.assertEqual(llamadas["oauth"], 2)
+
+    @override_settings(
+        MP_PSIQUITO_ACCESS_TOKEN="", MP_CLIENT_ID="123456", MP_CLIENT_SECRET="secreto-de-cliente"
+    )
+    def test_401_con_token_cacheado_pide_otro_una_vez(self):
+        respuestas = iter([
+            _Respuesta(200, {"access_token": TOKEN_CC, "expires_in": 21600}),
+            _Respuesta(401, {"message": "invalid token"}),
+            _Respuesta(200, {"access_token": TOKEN_CC, "expires_in": 21600}),
+            _Respuesta(200, _cuerpo_preapproval()),
+        ])
+        self.request.side_effect = lambda *a, **k: next(respuestas)
+        self.assertEqual(planes_mp.obtener_preapproval(PRE_ID)["id"], PRE_ID)
+        self.assertEqual(self.request.call_count, 4)
+
+    @override_settings(MP_PSIQUITO_ACCESS_TOKEN="", MP_CLIENT_ID="", MP_CLIENT_SECRET="")
+    def test_sin_credenciales_es_permanente(self):
+        with self.assertRaises(ErrorMPPermanente):
+            planes_mp.obtener_preapproval(PRE_ID)
+        self.request.assert_not_called()
+
+
+# --- S2: servicios de la suscripción -----------------------------------------
+
+
+def _fecha_iso(fecha):
+    return fecha.isoformat(timespec="milliseconds")
+
+
+class _SuscripcionMixin(_PlanesMixin):
+    def setUp(self):
+        ajuste = override_settings(**PLANES, **COTIZACION, **MP_PLANES)
+        ajuste.enable()
+        self.addCleanup(ajuste.disable)
+        super().setUp()
+        self.ahora = timezone.now().replace(microsecond=0)
+        self.mocks = {}
+        for nombre in (
+            "crear_preapproval", "obtener_preapproval", "modificar_monto",
+            "cancelar_preapproval", "obtener_authorized_payment",
+        ):
+            parche = mock.patch(f"planes.mp.{nombre}")
+            self.mocks[nombre] = parche.start()
+            self.addCleanup(parche.stop)
+        self.mocks["crear_preapproval"].return_value = {
+            "id": PRE_ID, "init_point": "https://mp.example/checkout/1", "status": "pending",
+            "last_modified": _fecha_iso(self.ahora),
+        }
+
+    def _datos_mp(self, status="authorized", segundos=0, suscripcion=None, **extra):
+        datos = {
+            "id": PRE_ID, "status": status,
+            "external_reference": f"suscripcion-{suscripcion.pk}" if suscripcion else "",
+            "init_point": "https://mp.example/checkout/1",
+            "next_payment_date": _fecha_iso(self.ahora + timedelta(days=30)),
+            "last_modified": _fecha_iso(self.ahora + timedelta(seconds=segundos)),
+            "date_created": _fecha_iso(self.ahora),
+            "transaction_amount": 15000.0, "currency_id": "ARS",
+        }
+        datos.update(extra)
+        return datos
+
+    def _sincronizar(self, datos):
+        self.mocks["obtener_preapproval"].return_value = datos
+        with self.captureOnCommitCallbacks(execute=True):
+            return services.sincronizar_suscripcion(PRE_ID)
+
+
+class IniciarSuscripcionTests(_SuscripcionMixin, TestCase):
+    def test_sin_cotizacion_no_se_puede(self):
+        with self.assertRaises(services.SuscripcionNoIniciable) as ctx:
+            services.iniciar_suscripcion(self.psicologo)
+        self.assertEqual(str(ctx.exception), services.MENSAJE_SIN_COTIZACION)
+        self.mocks["crear_preapproval"].assert_not_called()
+        self.assertFalse(Suscripcion.objects.exists())
+
+    def test_primera_vez_con_prueba_gratis(self):
+        _cotizacion("1234.56")
+        suscripcion = services.iniciar_suscripcion(self.psicologo)
+        datos, = self.mocks["crear_preapproval"].call_args.args
+        self.assertEqual(datos["status"], "pending")
+        self.assertEqual(datos["reason"], "Psíquito Pro")
+        self.assertEqual(datos["payer_email"], self.psicologo.email)
+        self.assertEqual(datos["external_reference"], f"suscripcion-{suscripcion.pk}")
+        self.assertTrue(datos["back_url"].startswith("https://psiquito.example.com/"))
+        self.assertEqual(datos["auto_recurring"], {
+            "frequency": 1, "frequency_type": "months", "transaction_amount": 12346.0,
+            "currency_id": "ARS", "free_trial": {"frequency": 1, "frequency_type": "months"},
+        })
+        self.assertIn(
+            str(suscripcion.pk),
+            self.mocks["crear_preapproval"].call_args.kwargs["clave_idempotencia"],
+        )
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_PENDIENTE)
+        self.assertEqual(suscripcion.mp_preapproval_id, PRE_ID)
+        self.assertEqual(suscripcion.mp_init_point, "https://mp.example/checkout/1")
+        self.assertTrue(suscripcion.con_prueba_gratis)
+        self.assertEqual(suscripcion.monto_ars, Decimal("12346"))
+        self.assertEqual(suscripcion.cotizacion_usada, Decimal("1234.56"))
+        self.assertEqual(suscripcion.precio_usd, Decimal("10.00"))
+        self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
+
+    def test_sin_prueba_si_ya_la_uso(self):
+        _cotizacion("1500")
+        self._suscripcion(
+            Suscripcion.ESTADO_CANCELADA, autorizada_en=timezone.now() - timedelta(days=90),
+        )
+        suscripcion = services.iniciar_suscripcion(self.psicologo)
+        datos, = self.mocks["crear_preapproval"].call_args.args
+        self.assertNotIn("free_trial", datos["auto_recurring"])
+        self.assertFalse(suscripcion.con_prueba_gratis)
+
+    def test_reutiliza_la_pendiente_reciente(self):
+        _cotizacion("1500")
+        primera = services.iniciar_suscripcion(self.psicologo)
+        segunda = services.iniciar_suscripcion(self.psicologo)
+        self.assertEqual(primera.pk, segunda.pk)
+        self.assertEqual(self.mocks["crear_preapproval"].call_count, 1)
+        self.mocks["cancelar_preapproval"].assert_not_called()
+
+    def test_pendiente_vieja_o_con_otro_monto_se_cancela_y_se_crea_otra(self):
+        cotizacion = _cotizacion("1500")
+        casos = (
+            ("vieja", lambda s: Suscripcion.objects.filter(pk=s.pk).update(
+                creada_en=timezone.now() - timedelta(hours=25)
+            )),
+            ("otro monto", lambda s: CotizacionDolar.objects.filter(pk=cotizacion.pk).update(
+                valor_venta=Decimal("1600")
+            )),
+        )
+        for numero, (nombre, preparar) in enumerate(casos):
+            with self.subTest(caso=nombre):
+                self.mocks["crear_preapproval"].return_value = {
+                    "id": f"pre-vieja-{numero}", "init_point": "https://mp.example/checkout/v",
+                }
+                vieja = services.iniciar_suscripcion(self.psicologo)
+                preparar(vieja)
+                self.mocks["crear_preapproval"].return_value = {
+                    "id": f"pre-nueva-{numero}", "init_point": "https://mp.example/checkout/n",
+                }
+                nueva = services.iniciar_suscripcion(self.psicologo)
+                self.assertNotEqual(vieja.pk, nueva.pk)
+                self.mocks["cancelar_preapproval"].assert_called_with(f"pre-vieja-{numero}")
+                vieja.refresh_from_db()
+                self.assertEqual(vieja.estado, Suscripcion.ESTADO_CANCELADA)
+                self.assertTrue(vieja.eventos.filter(detalle__icontains="reemplazada").exists())
+                nueva.refresh_from_db()
+                self.assertEqual(nueva.estado, Suscripcion.ESTADO_PENDIENTE)
+                self.assertEqual(nueva.mp_preapproval_id, f"pre-nueva-{numero}")
+                # Deja todo listo para el siguiente caso.
+                Suscripcion.objects.filter(pk=nueva.pk).update(estado=Suscripcion.ESTADO_CANCELADA)
+
+    def test_si_no_se_puede_cancelar_la_vieja_no_crea_otra(self):
+        _cotizacion("1500")
+        vieja = services.iniciar_suscripcion(self.psicologo)
+        Suscripcion.objects.filter(pk=vieja.pk).update(
+            creada_en=timezone.now() - timedelta(hours=25)
+        )
+        self.mocks["cancelar_preapproval"].side_effect = ErrorMPTransitorio("x")
+        with self.assertRaises(services.SuscripcionNoIniciable):
+            services.iniciar_suscripcion(self.psicologo)
+        vieja.refresh_from_db()
+        self.assertEqual(vieja.estado, Suscripcion.ESTADO_PENDIENTE)
+        self.assertEqual(Suscripcion.objects.count(), 1)
+        self.assertEqual(self.mocks["crear_preapproval"].call_count, 1)
+
+    def test_ya_pro(self):
+        _cotizacion("1500")
+        self._suscripcion()
+        with self.assertRaises(services.SuscripcionNoIniciable) as ctx:
+            services.iniciar_suscripcion(self.psicologo)
+        self.assertEqual(str(ctx.exception), services.MENSAJE_YA_ES_PRO)
+        self.mocks["crear_preapproval"].assert_not_called()
+
+    def test_mp_falla_no_deja_suscripcion(self):
+        _cotizacion("1500")
+        for error, mensaje in (
+            (ErrorMPTransitorio("x"), services.MENSAJE_MP_NO_RESPONDE),
+            (ErrorMPPermanente("x", status=400), services.MENSAJE_MP_ERROR),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.mocks["crear_preapproval"].side_effect = error
+                with self.assertRaises(services.SuscripcionNoIniciable) as ctx:
+                    if isinstance(error, ErrorMPPermanente):
+                        with self.assertLogs("planes", "ERROR"):
+                            services.iniciar_suscripcion(self.psicologo)
+                    else:
+                        services.iniciar_suscripcion(self.psicologo)
+                self.assertEqual(str(ctx.exception), mensaje)
+                self.assertFalse(Suscripcion.objects.exists())
+                self.assertFalse(EventoSuscripcion.objects.exists())
+
+    @override_settings(MP_HABILITADO=False)
+    def test_deshabilitado(self):
+        _cotizacion("1500")
+        with self.assertRaises(services.SuscripcionNoIniciable):
+            services.iniciar_suscripcion(self.psicologo)
+        self.mocks["crear_preapproval"].assert_not_called()
+
+
+class SincronizarSuscripcionTests(_SuscripcionMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.suscripcion = self._suscripcion(
+            Suscripcion.ESTADO_PENDIENTE, mp_preapproval_id=PRE_ID, con_prueba_gratis=True,
+        )
+
+    def test_authorized_activa_pro_y_manda_mail(self):
+        resultado = self._sincronizar(self._datos_mp(transaction_amount=15500))
+        self.assertEqual(resultado, services.RESULTADO_ACTUALIZADA)
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.estado, Suscripcion.ESTADO_AUTORIZADA)
+        self.assertIsNotNone(self.suscripcion.autorizada_en)
+        self.assertEqual(self.suscripcion.proximo_cobro, self.ahora + timedelta(days=30))
+        self.assertEqual(self.suscripcion.monto_ars, Decimal("15500.00"))
+        self.assertEqual(plan_de(self.psicologo), PLAN_PRO)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, [self.psicologo.email])
+        self.assertIn("plan Pro", mail.outbox[0].subject)
+        self.assertIn("prueba", mail.outbox[0].body)
+        self.assertTrue(
+            self.suscripcion.eventos.filter(
+                estado_anterior="pendiente", estado_nuevo="autorizada", origen="webhook"
+            ).exists()
+        )
+        # La misma notificación otra vez: sin cambios y sin otro mail.
+        self.assertEqual(self._sincronizar(self._datos_mp()), services.RESULTADO_SIN_CAMBIOS)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_paused_y_cancelled_vuelven_a_gratis_sin_quitar_pacientes(self):
+        self._llenar_cartera(20)
+        for status, estado in (("paused", "pausada"), ("cancelled", "cancelada")):
+            with self.subTest(status=status):
+                Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
+                    estado=Suscripcion.ESTADO_AUTORIZADA, mp_fecha_ultima_actualizacion=None,
+                )
+                mail.outbox.clear()
+                self._sincronizar(self._datos_mp(status))
+                self.suscripcion.refresh_from_db()
+                self.assertEqual(self.suscripcion.estado, estado)
+                self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
+                self.assertEqual(self.psicologo.pacientes.count(), 20)
+                self.assertEqual(len(mail.outbox), 1)
+                self.assertIn("plan Gratis", mail.outbox[0].subject)
+                self.assertIn("conservás todos tus pacientes", mail.outbox[0].body)
+
+    def test_notificacion_vieja_ignorada(self):
+        self._sincronizar(self._datos_mp("authorized", segundos=60))
+        resultado = self._sincronizar(self._datos_mp("paused", segundos=0))
+        self.assertEqual(resultado, services.RESULTADO_VIEJA)
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.estado, Suscripcion.ESTADO_AUTORIZADA)
+
+    def test_por_external_reference_si_no_tenia_id(self):
+        Suscripcion.objects.filter(pk=self.suscripcion.pk).update(mp_preapproval_id=None)
+        self._sincronizar(self._datos_mp(suscripcion=self.suscripcion))
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.mp_preapproval_id, PRE_ID)
+        self.assertEqual(self.suscripcion.estado, Suscripcion.ESTADO_AUTORIZADA)
+
+    def test_desconocida_o_404_se_ignora(self):
+        Suscripcion.objects.filter(pk=self.suscripcion.pk).update(mp_preapproval_id="otra")
+        with self.assertLogs("planes", "WARNING"):
+            self.assertEqual(self._sincronizar(self._datos_mp()), services.RESULTADO_DESCONOCIDA)
+        self.mocks["obtener_preapproval"].side_effect = ErrorMPPermanente("x", status=404)
+        with self.assertLogs("planes", "WARNING"):
+            self.assertEqual(
+                services.sincronizar_suscripcion(PRE_ID), services.RESULTADO_DESCONOCIDA
+            )
+
+    def test_estado_desconocido_no_cambia_el_nuestro(self):
+        with self.assertLogs("planes", "WARNING"):
+            self._sincronizar(self._datos_mp("raro"))
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.estado, Suscripcion.ESTADO_PENDIENTE)
+
+    def test_cancelada_no_revive(self):
+        Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
+            estado=Suscripcion.ESTADO_CANCELADA
+        )
+        with self.assertLogs("planes", "ERROR"):
+            self._sincronizar(self._datos_mp("authorized"))
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.estado, Suscripcion.ESTADO_CANCELADA)
+        self.mocks["cancelar_preapproval"].assert_called_once_with(PRE_ID)
+
+    def test_cancelar_suscripcion(self):
+        Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
+            estado=Suscripcion.ESTADO_AUTORIZADA
+        )
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("cancelled")
+        with self.captureOnCommitCallbacks(execute=True):
+            services.cancelar_suscripcion(self.psicologo)
+        self.mocks["cancelar_preapproval"].assert_called_once_with(PRE_ID)
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.estado, Suscripcion.ESTADO_CANCELADA)
+        self.assertTrue(self.suscripcion.eventos.filter(origen="usuario").exists())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
+
+    def test_cancelar_sin_suscripcion_o_con_error_de_mp(self):
+        self.mocks["cancelar_preapproval"].side_effect = ErrorMPTransitorio("x")
+        with self.assertRaises(services.SuscripcionNoCancelable):
+            services.cancelar_suscripcion(self.psicologo)
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.estado, Suscripcion.ESTADO_PENDIENTE)
+        with self.assertRaises(services.SuscripcionNoCancelable):
+            services.cancelar_suscripcion(self.otro_psicologo)
+
+
+class RegistrarCobroTests(_SuscripcionMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.suscripcion = self._suscripcion(mp_preapproval_id=PRE_ID)
+
+    def _cobro(self, status_pago="rejected", detalle="cc_rejected_insufficient_amount",
+               segundos=0, cobro_id=7001):
+        return {
+            "id": cobro_id, "preapproval_id": PRE_ID,
+            "status": "recycling" if status_pago == "rejected" else "processed",
+            "last_modified": _fecha_iso(self.ahora + timedelta(seconds=segundos)),
+            "date_created": _fecha_iso(self.ahora),
+            "transaction_amount": 15000,
+            "payment": {"id": 99, "status": status_pago, "status_detail": detalle},
+        }
+
+    def _registrar(self, datos, cobro_id="7001"):
+        self.mocks["obtener_authorized_payment"].return_value = datos
+        with self.captureOnCommitCallbacks(execute=True):
+            return services.registrar_cobro(cobro_id)
+
+    def test_rechazado_avisa_una_vez_y_sigue_pro(self):
+        self.assertEqual(self._registrar(self._cobro()), services.RESULTADO_ACTUALIZADA)
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.ultimo_cobro_estado, Suscripcion.COBRO_RECHAZADO)
+        self.assertEqual(self.suscripcion.detalle, "cc_rejected_insufficient_amount")
+        self.assertEqual(self.suscripcion.ultimo_cobro_en, self.ahora)
+        self.assertEqual(plan_de(self.psicologo), PLAN_PRO)
+        self.assertTrue(self.suscripcion.eventos.filter(detalle__icontains="rechazado").exists())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("No pudimos cobrar", mail.outbox[0].subject)
+        self.assertIn("medio de pago", mail.outbox[0].body)
+        # Notificación repetida: sin otro mail.
+        self.assertEqual(self._registrar(self._cobro()), services.RESULTADO_SIN_CAMBIOS)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_aprobado_no_manda_mail(self):
+        self._registrar(self._cobro("approved", "accredited", segundos=10))
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.ultimo_cobro_estado, Suscripcion.COBRO_APROBADO)
+        self.assertEqual(mail.outbox, [])
+
+    def test_viejo_ignorado(self):
+        self._registrar(self._cobro("approved", "accredited", segundos=60))
+        self.assertEqual(self._registrar(self._cobro(segundos=0)), services.RESULTADO_VIEJA)
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.ultimo_cobro_estado, Suscripcion.COBRO_APROBADO)
+        self.assertEqual(mail.outbox, [])
+
+    def test_de_otra_suscripcion_o_desconocido(self):
+        datos = self._cobro()
+        datos["preapproval_id"] = "otro"
+        with self.assertLogs("planes", "WARNING"):
+            self.assertEqual(self._registrar(datos), services.RESULTADO_DESCONOCIDA)
+        self.mocks["obtener_authorized_payment"].side_effect = ErrorMPPermanente("x", status=404)
+        with self.assertLogs("planes", "WARNING"):
+            self.assertEqual(services.registrar_cobro("7001"), services.RESULTADO_DESCONOCIDA)
+        self.assertEqual(mail.outbox, [])
+
+
+class AjustarMontosTests(_SuscripcionMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp()
+
+    def _autorizada(self, psicologo=None, dias=2, **extra):
+        return self._suscripcion(
+            psicologo=psicologo,
+            mp_preapproval_id=extra.pop("mp_preapproval_id", PRE_ID),
+            proximo_cobro=self.ahora + timedelta(days=dias),
+            **extra,
+        )
+
+    def test_cambia_el_monto(self):
+        _cotizacion("1600")
+        suscripcion = self._autorizada()
+        resumen = services.ajustar_montos(self.ahora)
+        self.assertEqual(resumen.ajustadas, [suscripcion.pk])
+        self.mocks["modificar_monto"].assert_called_once_with(PRE_ID, Decimal("16000"))
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.monto_ars, Decimal("16000"))
+        self.assertEqual(suscripcion.cotizacion_usada, Decimal("1600"))
+        self.assertEqual(suscripcion.ajustada_para, suscripcion.proximo_cobro)
+        self.assertTrue(suscripcion.eventos.filter(origen="ajuste").exists())
+        # Ya ajustada para ese cobro: no se repite.
+        self.mocks["modificar_monto"].reset_mock()
+        resumen = services.ajustar_montos(self.ahora)
+        self.assertEqual((resumen.ajustadas, resumen.sin_cambio), ([], []))
+        self.mocks["modificar_monto"].assert_not_called()
+
+    def test_no_cambia_si_el_precio_es_el_mismo(self):
+        _cotizacion("1500")
+        suscripcion = self._autorizada()
+        resumen = services.ajustar_montos(self.ahora)
+        self.assertEqual(resumen.sin_cambio, [suscripcion.pk])
+        self.mocks["modificar_monto"].assert_not_called()
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.ajustada_para, suscripcion.proximo_cobro)
+        self.assertFalse(suscripcion.eventos.exists())
+
+    def test_lejos_del_cobro_o_no_autorizada_no_se_toca(self):
+        _cotizacion("1600")
+        self._autorizada(dias=10)
+        self._autorizada(psicologo=self.otro_psicologo, mp_preapproval_id="otra", dias=1,
+                         estado=Suscripcion.ESTADO_PAUSADA)
+        resumen = services.ajustar_montos(self.ahora)
+        self.assertEqual(resumen.ajustadas, [])
+        self.mocks["modificar_monto"].assert_not_called()
+
+    def test_error_en_una_no_frena_las_demas(self):
+        _cotizacion("1600")
+        primera = self._autorizada(mp_preapproval_id="pre-a")
+        segunda = self._autorizada(psicologo=self.otro_psicologo, mp_preapproval_id="pre-b")
+
+        def modificar(preapproval_id, monto):
+            if preapproval_id == "pre-a":
+                raise ErrorMPTransitorio("x")
+            return {}
+
+        self.mocks["modificar_monto"].side_effect = modificar
+        with self.assertLogs("planes", "WARNING"):
+            resumen = services.ajustar_montos(self.ahora)
+        self.assertEqual(resumen.errores, [primera.pk])
+        self.assertEqual(resumen.ajustadas, [segunda.pk])
+        primera.refresh_from_db()
+        self.assertIsNone(primera.ajustada_para)
+        self.assertEqual(primera.monto_ars, Decimal("15000.00"))
+
+    def test_sin_cotizacion_no_ajusta(self):
+        self._autorizada()
+        with self.assertLogs("planes", "ERROR"):
+            resumen = services.ajustar_montos(self.ahora)
+        self.assertTrue(resumen.sin_cotizacion)
+        self.mocks["modificar_monto"].assert_not_called()
+
+    def test_red_de_seguridad_resincroniza_las_sin_novedades(self):
+        suscripcion = self._suscripcion(Suscripcion.ESTADO_PENDIENTE, mp_preapproval_id=PRE_ID)
+        Suscripcion.objects.filter(pk=suscripcion.pk).update(
+            actualizada_en=self.ahora - timedelta(hours=25)
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            resumen = services.ajustar_montos(self.ahora)
+        self.assertEqual(resumen.sincronizadas, [suscripcion.pk])
+        suscripcion.refresh_from_db()
+        self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_AUTORIZADA)
+        self.assertTrue(suscripcion.eventos.filter(origen="sistema").exists())
+
+    def test_comando(self):
+        _cotizacion("1600")
+        self._autorizada()
+        salida = StringIO()
+        call_command("ajustar_suscripciones", stdout=salida)
+        self.assertIn("Monto ajustado: 1", salida.getvalue())
+        self.mocks["modificar_monto"].side_effect = ErrorMPTransitorio("x")
+        Suscripcion.objects.update(ajustada_para=None, monto_ars=Decimal("15000"))
+        with self.assertLogs("planes", "WARNING"), self.assertRaises(CommandError):
+            call_command("ajustar_suscripciones", stdout=StringIO(), stderr=StringIO())
+
+
+# --- S2: webhook de suscripciones ---------------------------------------------
+
+SECRET_WEBHOOK = "secreto-webhook-de-prueba"
+
+
+@override_settings(MP_WEBHOOK_SECRET=SECRET_WEBHOOK, MP_WEBHOOK_TOLERANCIA_SEGUNDOS=300)
+class WebhookSuscripcionesTests(_SuscripcionMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.suscripcion = self._suscripcion(
+            Suscripcion.ESTADO_PENDIENTE, mp_preapproval_id=PRE_ID,
+        )
+        self.cliente = self.client_class(enforce_csrf_checks=True)
+
+    def _notificar(self, data_id=PRE_ID, tipo="subscription_preapproval", secret=SECRET_WEBHOOK):
+        ts = int(time_mod.time())
+        v1 = firma.calcular_firma(secret, data_id, "req-1", ts)
+        query = f"?data.id={data_id}&type={tipo}&vendedor=555000111"
+        cuerpo = json.dumps({"type": tipo, "data": {"id": data_id}, "user_id": 555000111})
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.cliente.post(
+                reverse("pagos:webhook") + query, cuerpo, content_type="application/json",
+                HTTP_X_REQUEST_ID="req-1", HTTP_X_SIGNATURE=f"ts={ts},v1={v1}",
+            )
+
+    def test_preapproval_sincroniza_con_el_token_de_psiquito(self):
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp()
+        with mock.patch("pagos.cuentas.token_de") as token_de:
+            respuesta = self._notificar()
+        self.assertEqual(respuesta.status_code, 200)
+        token_de.assert_not_called()
+        self.mocks["obtener_preapproval"].assert_called_once_with(PRE_ID)
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.estado, Suscripcion.ESTADO_AUTORIZADA)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_authorized_payment_registra_el_cobro(self):
+        self.mocks["obtener_authorized_payment"].return_value = {
+            "id": 7001, "preapproval_id": PRE_ID, "status": "recycling",
+            "last_modified": _fecha_iso(self.ahora), "date_created": _fecha_iso(self.ahora),
+            "payment": {"id": 1, "status": "rejected", "status_detail": "cc_rejected_other_reason"},
+        }
+        respuesta = self._notificar("7001", "subscription_authorized_payment")
+        self.assertEqual(respuesta.status_code, 200)
+        self.mocks["obtener_authorized_payment"].assert_called_once_with("7001")
+        self.suscripcion.refresh_from_db()
+        self.assertEqual(self.suscripcion.ultimo_cobro_estado, Suscripcion.COBRO_RECHAZADO)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_firma_invalida_401_sin_consultar(self):
+        with self.assertLogs("pagos", "WARNING"):
+            respuesta = self._notificar(secret="otro-secret")
+        self.assertEqual(respuesta.status_code, 401)
+        self.mocks["obtener_preapproval"].assert_not_called()
+
+    def test_data_id_invalido_400(self):
+        with self.assertLogs("pagos", "WARNING"):
+            self.assertEqual(
+                self._notificar("abc", "subscription_authorized_payment").status_code, 400
+            )
+        with self.assertLogs("pagos", "WARNING"):
+            self.assertEqual(self._notificar("a.b").status_code, 400)
+        self.mocks["obtener_preapproval"].assert_not_called()
+        self.mocks["obtener_authorized_payment"].assert_not_called()
+
+    def test_errores_de_mp(self):
+        self.mocks["obtener_preapproval"].side_effect = ErrorMPTransitorio("x")
+        self.assertEqual(self._notificar().status_code, 503)
+        self.mocks["obtener_preapproval"].side_effect = ErrorMPPermanente("x", status=401)
+        with self.assertLogs("pagos", "ERROR"):
+            self.assertEqual(self._notificar().status_code, 500)
+        self.mocks["obtener_preapproval"].side_effect = ErrorMPPermanente("x", status=404)
+        with self.assertLogs("planes", "WARNING"):
+            self.assertEqual(self._notificar().status_code, 200)

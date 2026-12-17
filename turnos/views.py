@@ -1048,7 +1048,9 @@ def asignar_obra_social_paciente_vista(request, id_paciente):
 def quitar_paciente_vista(request, id_paciente):
     """Remove one of the psychologist's patients from their roster.
 
-    Only a patient of the authenticated psychologist's roster (else 404).
+    Only one of the authenticated psychologist's patients (roster or real
+    appointments, as in the patients page; else 404): one already removed
+    (e.g. a double POST) gets ``MENSAJE_QUITAR_PACIENTE_YA_QUITADO``.
     Blocked, with a message, while they have upcoming appointments or an
     active series (``services.quitar_paciente``).
     """
@@ -1056,7 +1058,7 @@ def quitar_paciente_vista(request, id_paciente):
     if denegado:
         return denegado
 
-    paciente = get_object_or_404(psicologo.pacientes.all(), pk=id_paciente)
+    paciente = get_object_or_404(pacientes_del_psicologo(psicologo), pk=id_paciente)
     try:
         quitar_paciente(psicologo, paciente)
     except (PacienteConTurnosFuturos, PacienteFueraDeCartera) as exc:
