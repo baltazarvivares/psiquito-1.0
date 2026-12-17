@@ -78,6 +78,11 @@ urlpatterns = [
         name="asignar_obra_social_paciente",
     ),
     path(
+        "turnos/pacientes/<int:id_paciente>/quitar/",
+        views.quitar_paciente_vista,
+        name="quitar_paciente",
+    ),
+    path(
         "turnos/obras-sociales/<int:id_obra_social>/renombrar/",
         views.renombrar_obra_social_vista,
         name="renombrar_obra_social",

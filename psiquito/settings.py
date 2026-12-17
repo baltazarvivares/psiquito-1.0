@@ -90,6 +90,7 @@ INSTALLED_APPS = [
     'turnos',
     'usuarios',
     'pagos',
+    'planes',
 ]
 
 MIDDLEWARE = [
@@ -268,13 +269,9 @@ MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET", "").strip()
 # panel de MP. MP_TOKENS_CLAVE: una o varias claves Fernet separadas por coma
 # para cifrar los tokens de cada profesional; la primera cifra y todas
 # descifran (para rotarla, agregá la nueva adelante).
-# MP_COMISION_PORCENTAJE: comisión de Psiquito, de 0 (default) a 50.
 MP_CLIENT_ID = os.getenv("MP_CLIENT_ID", "").strip()
 MP_CLIENT_SECRET = os.getenv("MP_CLIENT_SECRET", "").strip()
 MP_TOKENS_CLAVES = validar_claves_tokens(os.getenv("MP_TOKENS_CLAVE", ""))
-MP_COMISION_PORCENTAJE = validar_comision_porcentaje(
-    os.getenv("MP_COMISION_PORCENTAJE", "0")
-)
 # Cobros habilitados = marketplace completo (client id + client secret +
 # webhook secret + clave de tokens). En "prueba" con la configuración a
 # medias quedan apagados y avisa al arrancar (warning con los NOMBRES de las
@@ -303,6 +300,25 @@ PAGO_RETENCION_MINUTOS_DEFAULT = validar_entero(
     os.getenv("PAGO_RETENCION_MINUTOS_DEFAULT", "20"),
     minimo=RETENCION_MINUTOS_MIN,
     maximo=RETENCION_MINUTOS_MAX,
+)
+# Planes (app planes). La comisión de Psiquito (marketplace_fee) depende del
+# plan del profesional al crear cada cobro: Gratis 3% y Pro 0% por defecto
+# (de 0 a 50, hasta 2 decimales; vacío = el default). El plan Gratis admite
+# hasta PLAN_GRATIS_MAX_PACIENTES pacientes en la cartera.
+PLAN_GRATIS_COMISION_PORCENTAJE = validar_comision_porcentaje(
+    "PLAN_GRATIS_COMISION_PORCENTAJE",
+    os.getenv("PLAN_GRATIS_COMISION_PORCENTAJE", "3"),
+    default="3",
+)
+PLAN_PRO_COMISION_PORCENTAJE = validar_comision_porcentaje(
+    "PLAN_PRO_COMISION_PORCENTAJE",
+    os.getenv("PLAN_PRO_COMISION_PORCENTAJE", "0"),
+    default="0",
+)
+PLAN_GRATIS_MAX_PACIENTES = validar_entero(
+    "PLAN_GRATIS_MAX_PACIENTES",
+    os.getenv("PLAN_GRATIS_MAX_PACIENTES", "15").strip() or "15",
+    minimo=1,
 )
 if not EJECUTANDO_TESTS:
     # Mercado Pago redirige y notifica a SITE_URL, y los mails llevan links a

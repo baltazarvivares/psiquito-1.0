@@ -57,6 +57,11 @@ from pagos.services import (
     descartar_preferencias_del_turno,
     elegir_pago_principal,
 )
+from planes.services import (
+    MENSAJE_SIN_CUPO_PACIENTE,
+    exigir_cupo_paciente,
+    puede_agregar_paciente,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -816,6 +821,11 @@ def guardar_turno_con_paciente(
     saved "pendiente_pago" with its "pendiente" ``Pago``, and the patient
     joins the roster only when the payment is approved.
 
+    A patient not yet in the roster (a new account, or a logged-in patient
+    booking online) needs room in the plan (``planes.services``): otherwise
+    ``LimitePacientesAlcanzado``, with the message for the professional, or
+    for the patient (``MENSAJE_SIN_CUPO_PACIENTE``) when ``reserva_online``.
+
     ``datos_turno["cobro_para_confirmar"]`` ("Cobrar para confirmar", staff
     only; absent = unchanged when editing, off when creating) is checked
     again under the lock (``CobroParaConfirmarNoDisponible``): only with the
@@ -906,14 +916,23 @@ def guardar_turno_con_paciente(
             )
 
             if (
-                cobro is None
-                and not paciente_de_instancia
+                not paciente_de_instancia
                 and not psicologo.pacientes.filter(pk=paciente.pk).exists()
             ):
                 if paciente_de_cartera:
                     # Removed from the roster after the form was validated.
                     raise PacienteFueraDeCartera(MENSAJE_PACIENTE_YA_NO_EN_CARTERA)
-                psicologo.pacientes.add(paciente)
+                # A new patient: the plan's limit, under the lock. Checked
+                # also for an online booking that must be paid (it joins the
+                # roster when the payment is approved, and that is never
+                # blocked: see ``confirmar_turno_pagado``).
+                exigir_cupo_paciente(
+                    psicologo,
+                    paciente,
+                    mensaje=MENSAJE_SIN_CUPO_PACIENTE if reserva_online else None,
+                )
+                if cobro is None:
+                    psicologo.pacientes.add(paciente)
 
             if estado != Turno.ESTADO_CANCELADO and hay_conflicto_horario(
                 psicologo,
@@ -1553,8 +1572,13 @@ def desmarcar_reconfirmacion_enviada(turno, momento):
 # - Email de un paciente activo: la retención es suya; sus datos no se tocan.
 # - Cualquier otra cuenta (profesional, inactiva, sin perfil...): se retiene
 #   igual y su dueño recibe un mail neutro, sin link para confirmar.
+# - Email nuevo o de un paciente que no está en la cartera, con la cartera
+#   llena para el plan del profesional (``planes.services``): se retiene
+#   igual y se manda un mail sin link que dice que el profesional no está
+#   tomando pacientes nuevos. NO se rechaza en pantalla: eso revelaría si
+#   el email es de un paciente de ese profesional.
 #
-# Las tres ramas son indistinguibles para quien reserva: mismos límites,
+# Las cuatro ramas son indistinguibles para quien reserva: mismos límites,
 # misma pantalla y un mail en cada una (enviado tras el commit, así la
 # latencia del SMTP tampoco las diferencia).
 
@@ -1597,10 +1621,11 @@ MENSAJE_HORARIO_NO_DISPONIBLE = (
 )
 
 # Tipo de email de una retención (decide qué mail se manda; la respuesta
-# de la reserva es la misma para los tres).
+# de la reserva es la misma para los cuatro).
 RETENCION_EMAIL_NUEVO = "email_nuevo"
 RETENCION_PACIENTE = "paciente"
 RETENCION_EMAIL_NO_UTILIZABLE = "no_utilizable"
+RETENCION_SIN_CUPO = "sin_cupo"
 
 # Estados de una verificación por link (la vista elige el mensaje).
 VERIFICACION_PENDIENTE = "pendiente"
@@ -1611,6 +1636,8 @@ VERIFICACION_VENCIDA = "vencida"
 VERIFICACION_NO_DISPONIBLE = "no_disponible"
 VERIFICACION_EMAIL_NO_UTILIZABLE = "email_no_utilizable"
 VERIFICACION_PROFESIONAL_INACTIVO = "profesional_inactivo"
+# La cartera del profesional se llenó entre la reserva y la confirmación.
+VERIFICACION_SIN_CUPO = "sin_cupo"
 # Email verificado, pero el profesional cobra la reserva online: el turno
 # queda "pendiente_pago" hasta que se apruebe el pago. "_cuenta_nueva": además
 # se creó la cuenta ahora (sin contraseña): se le manda solo el link para
@@ -1917,6 +1944,9 @@ def reservar_turno_publico(psicologo, datos_turno, datos_paciente, ip=None):
     be free (``TurnoNoDisponible``) and the email is resolved (see the
     section comment). No account is created nor modified, and nobody joins
     the roster here: that happens when confirming (``confirmar_retencion``).
+    A new email or a patient outside the roster when the plan has no room
+    for them (``planes.services.puede_agregar_paciente``) is held the same
+    way, as ``RETENCION_SIN_CUPO``: never rejected on screen.
 
     Returns ``(retencion, tipo)``; ``tipo`` (``RETENCION_*``) only picks the
     email to send and must never change the response.
@@ -1941,6 +1971,12 @@ def reservar_turno_publico(psicologo, datos_turno, datos_paciente, ip=None):
             # Only decides which email is sent: an account created after
             # this point is resolved again when confirming.
             tipo, paciente = clasificar_email_reserva(email)
+            if tipo != RETENCION_EMAIL_NO_UTILIZABLE and not puede_agregar_paciente(
+                psicologo, paciente
+            ):
+                # Full roster for a new patient: held anyway (same response)
+                # and its email says so; checked again when confirming.
+                tipo = RETENCION_SIN_CUPO
             turno = Turno(
                 psicologo=psicologo,
                 paciente=paciente,
@@ -2035,6 +2071,10 @@ MENSAJES_VERIFICACION = {
     VERIFICACION_PROFESIONAL_INACTIVO: (
         "El profesional no está tomando reservas online en este momento, así que "
         "la reserva no se pudo confirmar."
+    ),
+    VERIFICACION_SIN_CUPO: (
+        f"{MENSAJE_SIN_CUPO_PACIENTE} La reserva no se pudo confirmar y el "
+        "horario se liberó."
     ),
     VERIFICACION_PENDIENTE_PAGO: (
         "Verificamos tu email. Para que el turno quede reservado falta el pago."
@@ -2418,7 +2458,27 @@ def estado_verificacion(turno, ahora=None):
         # The account was deactivated or its email changed since the hold:
         # the GET page already shows the generic message (no button).
         return VERIFICACION_EMAIL_NO_UTILIZABLE
+    if not _hay_cupo_para_retencion(turno):
+        return VERIFICACION_SIN_CUPO
     return VERIFICACION_PENDIENTE
+
+
+def _hay_cupo_para_retencion(turno):
+    """Whether the hold's patient could join the roster now (plan's limit).
+
+    The hold's patient, or (email without account at booking time) the
+    patient account that email resolves to now, if any (``None`` = a new
+    account). An email that is no longer usable is left to
+    ``_paciente_al_confirmar``. Under the psychologist's lock when called
+    from ``confirmar_retencion``.
+    """
+    if turno.paciente_id is not None:
+        candidato = turno.paciente
+    else:
+        tipo, candidato = clasificar_email_reserva(turno.reserva_email)
+        if tipo == RETENCION_EMAIL_NO_UTILIZABLE:
+            return True
+    return puede_agregar_paciente(turno.psicologo, candidato)
 
 
 def _paciente_al_confirmar(turno):
@@ -2471,12 +2531,14 @@ def confirmar_retencion(turno, fecha_hora):
 
     Under the psychologist's and the row's locks, re-checks the signed
     date/time, the psychologist, the expiration and the availability. A
-    hold that cannot be confirmed is deleted (frees the slot right away).
-    A hold without patient gets it now (``_paciente_al_confirmar``); one
-    with patient must still match its email (``_paciente_sigue_siendo_del_email``,
-    checked by ``estado_verificacion``), otherwise it is deleted with the
-    generic not-usable message. On
-    success the patient joins the roster and the typed booking data is
+    hold that cannot be confirmed is deleted (frees the slot right away),
+    also when the psychologist's plan no longer has room for a new patient
+    (``VERIFICACION_SIN_CUPO``, from ``estado_verificacion``: checked before
+    any account is created). A hold without patient gets it now
+    (``_paciente_al_confirmar``); one with patient must still match its
+    email (``_paciente_sigue_siendo_del_email``, checked by
+    ``estado_verificacion``), otherwise it is deleted with the generic
+    not-usable message. On success the patient joins the roster and the typed booking data is
     cleared. Idempotent: a second POST returns ``VERIFICACION_YA_CONFIRMADA``.
 
     If the psychologist charges online bookings (``cobro_online``), the
@@ -2647,6 +2709,9 @@ def confirmar_turno_pagado(turno, pago=None, ahora=None):
             )
         ):
             return PAGO_TURNO_NO_DISPONIBLE, turno
+        # Never blocked by the plan's patient limit: the money already came
+        # in (the limit was checked when the booking started and when the
+        # email was verified). It may leave a Free roster above the limit.
         psicologo.pacientes.add(turno.paciente)
         turno.estado = Turno.ESTADO_CONFIRMADO
         turno.save(update_fields=["estado"])
@@ -2961,8 +3026,10 @@ def crear_serie(
     free is skipped and reported in ``ResultadoSerie.cambiaron``. Past dates
     are never generated. If no date is left, nothing is created and
     ``TurnoNoDisponible`` is raised. Dates that cannot be planned
-    (``planificar_serie``'s ``ValueError``) raise ``SerieInvalida``. No
-    email is sent here (see ``notificaciones.avisar_serie_agendada``).
+    (``planificar_serie``'s ``ValueError``) raise ``SerieInvalida``. A
+    patient not yet in the roster needs room in the plan
+    (``LimitePacientesAlcanzado``). No email is sent here (see
+    ``notificaciones.avisar_serie_agendada``).
     """
     if paciente is None and datos_paciente is None:
         raise ValueError("Se requiere un paciente o sus datos.")
@@ -2992,10 +3059,13 @@ def crear_serie(
         paciente_nuevo = paciente is None
         if paciente_nuevo:
             paciente = _crear_paciente_nuevo(psicologo, datos_paciente)
+            # The plan's limit (the new account is rolled back with it).
+            exigir_cupo_paciente(psicologo, paciente)
             psicologo.pacientes.add(paciente)
         elif not psicologo.pacientes.filter(pk=paciente.pk).exists():
             if paciente_de_cartera:
                 raise PacienteFueraDeCartera(MENSAJE_PACIENTE_YA_NO_EN_CARTERA)
+            exigir_cupo_paciente(psicologo, paciente)
             psicologo.pacientes.add(paciente)
 
         duracion = psicologo.duracion_turno_minutos
@@ -3588,6 +3658,62 @@ def pacientes_del_psicologo(psicologo):
     return Paciente.objects.filter(Exists(en_cartera) | Exists(con_turnos))
 
 
+class PacienteConTurnosFuturos(Exception):
+    """The patient cannot leave the roster: upcoming appointments or an active series."""
+
+
+MENSAJE_QUITAR_PACIENTE_YA_QUITADO = "Ese paciente ya no estaba en tu lista de pacientes."
+
+
+def mensaje_quitar_con_turnos(paciente):
+    return (
+        f"No se puede quitar a {paciente} de tus pacientes porque tiene turnos "
+        "próximos o una serie activa con vos. Cancelalos primero y volvé a intentarlo."
+    )
+
+
+def tiene_turnos_futuros_o_serie(psicologo, paciente, ahora=None):
+    """Whether the patient has an upcoming non-cancelled appointment or an active series.
+
+    Upcoming = starts now or later. Counts every status that takes its slot
+    (``q_ocupa_horario``: pending, confirmed, current holds and payment
+    holds, "pendiente_pago" included); an active series counts even without
+    upcoming sessions generated yet (as ``series_activas``).
+    """
+    ahora = ahora or timezone.now()
+    local = timezone.localtime(ahora)
+    hoy, hora_actual = local.date(), local.time().replace(tzinfo=None)
+    turnos = (
+        Turno.objects.filter(psicologo_id=psicologo.pk, paciente_id=paciente.pk)
+        .filter(q_ocupa_horario(ahora))
+        .filter(Q(fecha__gt=hoy) | Q(fecha=hoy, hora__gte=hora_actual))
+    )
+    series = Serie.objects.filter(
+        psicologo_id=psicologo.pk, paciente_id=paciente.pk, activa=True
+    ).filter(Q(fecha_fin__isnull=True) | Q(fecha_fin__gte=hoy))
+    return turnos.exists() or series.exists()
+
+
+def quitar_paciente(psicologo, paciente, ahora=None):
+    """Remove ``paciente`` from the psychologist's roster (``pacientes.remove``).
+
+    Under the psychologist's lock (the one every booking path takes before
+    adding to the roster). Raises ``PacienteFueraDeCartera`` if they were
+    not in it, and ``PacienteConTurnosFuturos`` if they have upcoming
+    appointments or an active series with the psychologist. Nothing else is
+    touched: past appointments, the ``FichaPaciente`` and the account stay
+    (with past appointments they keep showing in the patients page, see
+    ``pacientes_del_psicologo``, but no longer count for the plan's limit).
+    """
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=psicologo.pk)
+        if not psicologo.pacientes.filter(pk=paciente.pk).exists():
+            raise PacienteFueraDeCartera(MENSAJE_QUITAR_PACIENTE_YA_QUITADO)
+        if tiene_turnos_futuros_o_serie(psicologo, paciente, ahora):
+            raise PacienteConTurnosFuturos(mensaje_quitar_con_turnos(paciente))
+        psicologo.pacientes.remove(paciente)
+
+
 def validar_nombre_obra_social(psicologo, nombre, excluir_pk=None):
     """Return the normalized name or raise ``ObraSocialInvalida``."""
     nombre = normalizar_nombre_obra_social(nombre)
@@ -3726,15 +3852,20 @@ def listar_pacientes_psicologo(psicologo, obra_social="", busqueda=""):
 
     ``obra_social``: ``""`` (all), ``FILTRO_SIN_OBRA_SOCIAL`` or the id of
     one of the psychologist's health insurances (anything else is ignored).
-    Each patient gets ``obra_social_id_ficha`` / ``obra_social_nombre``
-    (annotated: no extra query per patient).
+    Each patient gets ``obra_social_id_ficha`` / ``obra_social_nombre`` and
+    ``en_cartera`` (annotated: no extra query per patient).
     """
     ficha = FichaPaciente.objects.filter(
+        psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
+    )
+    en_cartera = Psicologo.pacientes.through.objects.filter(
         psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
     )
     pacientes = pacientes_del_psicologo(psicologo).annotate(
         obra_social_id_ficha=Subquery(ficha.values("obra_social_id")[:1]),
         obra_social_nombre=Subquery(ficha.values("obra_social__nombre")[:1]),
+        # False: quitado de la cartera, se lista por sus turnos pasados.
+        en_cartera=Exists(en_cartera),
     )
 
     obra_social_filtrada = None

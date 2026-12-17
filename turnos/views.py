@@ -19,6 +19,7 @@ from pagos.forms import AceptarPoliticaForm
 from pagos.models import Pago
 from pagos.services import url_pagar
 from pagos.views import iniciar_pago_y_redirigir, politica_de_cancelacion
+from planes.services import LimitePacientesAlcanzado
 
 from . import analisis
 from . import calendario as cal
@@ -68,6 +69,7 @@ from .services import (
     VERIFICACION_EMAIL_NO_UTILIZABLE,
     VERIFICACION_PENDIENTE,
     VERIFICACION_PENDIENTE_PAGO_CUENTA_NUEVA,
+    VERIFICACION_SIN_CUPO,
     VERIFICACION_VENCIDA,
     VERIFICACIONES_PENDIENTE_PAGO,
     VERIFICACIONES_EXITOSAS,
@@ -83,6 +85,7 @@ from .services import (
     CuentaExistente,
     ObraSocialInvalida,
     ObraSocialNoDisponible,
+    PacienteConTurnosFuturos,
     PacienteEmailAmbiguo,
     PacienteFueraDeCartera,
     PerfilEnConflicto,
@@ -132,6 +135,7 @@ from .services import (
     preparar_pago_para_confirmar,
     previsualizar_serie,
     puede_completar_perfil,
+    quitar_paciente,
     renombrar_obra_social,
     reprogramar_turno_paciente,
     reservar_turno_publico,
@@ -316,6 +320,7 @@ def crear_turno(request):
         except (
             CobroParaConfirmarNoDisponible,
             CuentaExistente,
+            LimitePacientesAlcanzado,
             PacienteEmailAmbiguo,
             PacienteFueraDeCartera,
             TurnoEnElPasado,
@@ -426,6 +431,7 @@ def _alta_serie(request, psicologo, form, next_url):
             )
     except (
         CuentaExistente,
+        LimitePacientesAlcanzado,
         PacienteEmailAmbiguo,
         PacienteFueraDeCartera,
         SerieDemasiadoLarga,
@@ -1039,6 +1045,32 @@ def asignar_obra_social_paciente_vista(request, id_paciente):
 
 @login_required
 @require_POST
+def quitar_paciente_vista(request, id_paciente):
+    """Remove one of the psychologist's patients from their roster.
+
+    Only a patient of the authenticated psychologist's roster (else 404).
+    Blocked, with a message, while they have upcoming appointments or an
+    active series (``services.quitar_paciente``).
+    """
+    psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
+    if denegado:
+        return denegado
+
+    paciente = get_object_or_404(psicologo.pacientes.all(), pk=id_paciente)
+    try:
+        quitar_paciente(psicologo, paciente)
+    except (PacienteConTurnosFuturos, PacienteFueraDeCartera) as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(
+            request,
+            f"Quitaste a {paciente} de tus pacientes. Sus turnos anteriores no se borraron.",
+        )
+    return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+
+
+@login_required
+@require_POST
 def renombrar_obra_social_vista(request, id_obra_social):
     """Rename one of the psychologist's own health insurances."""
     psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
@@ -1499,7 +1531,12 @@ def reserva_confirmar(request, slug):
                 validar_horario=True,
                 reserva_online=True,
             )
-        except (PacienteEmailAmbiguo, TurnoEnElPasado, TurnoNoDisponible) as exc:
+        except (
+            LimitePacientesAlcanzado,
+            PacienteEmailAmbiguo,
+            TurnoEnElPasado,
+            TurnoNoDisponible,
+        ) as exc:
             messages.error(request, str(exc))
             return redirect("turnos:agenda_publica", slug=psicologo.slug)
 
@@ -1591,7 +1628,10 @@ def verificar_reserva(request, id_turno, token):
             "url_pagar": url_pagar(turno_final, con_token=True) if pendiente_pago else "",
             "exito": resultado in VERIFICACIONES_EXITOSAS,
             "mensaje": MENSAJES_VERIFICACION.get(resultado, ""),
-            "url_agenda": _url_agenda_por_id(psicologo_id),
+            # Sin cupo: elegir otro horario no cambia nada.
+            "url_agenda": (
+                "" if resultado == VERIFICACION_SIN_CUPO else _url_agenda_por_id(psicologo_id)
+            ),
             "minutos": int(RETENCION_VERIFICACION.total_seconds() // 60),
         },
     )

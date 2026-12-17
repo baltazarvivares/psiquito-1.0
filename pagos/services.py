@@ -20,6 +20,7 @@ from django.db import OperationalError, transaction
 from django.urls import reverse
 from django.utils import timezone
 
+from planes.services import comision_porcentaje_de
 from turnos.models import Psicologo, Turno
 
 from . import cuentas, mp
@@ -86,18 +87,21 @@ def transicion_permitida(estado_anterior, estado_nuevo):
     )
 
 
-def calcular_comision(monto):
-    """Psiquito's fee for ``monto``: ``MP_COMISION_PORCENTAJE`` percent, half-up to cents."""
-    porcentaje = Decimal(settings.MP_COMISION_PORCENTAJE)
-    return (Decimal(monto) * porcentaje / 100).quantize(CENTAVOS, rounding=ROUND_HALF_UP)
+def calcular_comision(monto, porcentaje):
+    """Psiquito's fee for ``monto``: ``porcentaje`` percent, half-up to cents."""
+    return (Decimal(monto) * Decimal(porcentaje) / 100).quantize(
+        CENTAVOS, rounding=ROUND_HALF_UP
+    )
 
 
 def crear_pago(turno, monto, moneda):
     """Create the "pendiente" payment of ``turno`` (validated with ``full_clean``).
 
     The psychologist is always the appointment's one; amount, currency and
-    Psiquito's fee (``calcular_comision``, sent as ``marketplace_fee``) are
-    fixed now (later changes to the configuration do not affect it).
+    Psiquito's fee (``calcular_comision`` with the percentage of the
+    psychologist's plan right now, ``planes.services.comision_porcentaje_de``;
+    sent as ``marketplace_fee``) are fixed now: later changes to the
+    configuration or the plan do not affect it.
     """
     pago = Pago(
         turno=turno,
@@ -105,7 +109,7 @@ def crear_pago(turno, monto, moneda):
         monto=monto,
         moneda=moneda,
         estado=Pago.ESTADO_PENDIENTE,
-        comision=calcular_comision(monto),
+        comision=calcular_comision(monto, comision_porcentaje_de(turno.psicologo)),
     )
     pago.full_clean()
     pago.save()

@@ -22,7 +22,7 @@ STATEMENT_DESCRIPTOR_MAX = 22
 RETENCION_MINUTOS_MIN = 15
 RETENCION_MINUTOS_MAX = 60
 
-# Comisión de Psiquito (marketplace_fee), en porcentaje del monto cobrado.
+# Comisión de Psiquito (marketplace_fee) de cada plan, en porcentaje del monto cobrado.
 COMISION_PORCENTAJE_MAX = Decimal("50")
 
 
@@ -157,29 +157,30 @@ def validar_claves_tokens(valor):
     return claves
 
 
-def validar_comision_porcentaje(valor):
-    """Parse MP_COMISION_PORCENTAJE as a Decimal in [0, 50], max 2 decimals.
+def validar_comision_porcentaje(nombre, valor, default="0"):
+    """Parse the fee percentage ``nombre`` as a Decimal in [0, 50], max 2 decimals.
 
-    An empty value means no commission (``Decimal("0")``).
+    For the plans' fees (``PLAN_GRATIS_COMISION_PORCENTAJE``,
+    ``PLAN_PRO_COMISION_PORCENTAJE``). An empty value means ``default``.
     """
-    texto = (valor or "").strip() or "0"
+    texto = (valor or "").strip() or default
     try:
         porcentaje = Decimal(texto)
     except InvalidOperation:
         raise ImproperlyConfigured(
-            "MP_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5)."
+            f"{nombre} debe ser un número (por ejemplo 5 o 7.5)."
         ) from None
     if not porcentaje.is_finite():
         raise ImproperlyConfigured(
-            "MP_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5)."
+            f"{nombre} debe ser un número (por ejemplo 5 o 7.5)."
         )
     if not Decimal("0") <= porcentaje <= COMISION_PORCENTAJE_MAX:
         raise ImproperlyConfigured(
-            f"MP_COMISION_PORCENTAJE debe estar entre 0 y {COMISION_PORCENTAJE_MAX}."
+            f"{nombre} debe estar entre 0 y {COMISION_PORCENTAJE_MAX}."
         )
     if porcentaje.as_tuple().exponent < -2 and porcentaje != porcentaje.quantize(Decimal("0.01")):
         raise ImproperlyConfigured(
-            "MP_COMISION_PORCENTAJE puede tener hasta 2 decimales."
+            f"{nombre} puede tener hasta 2 decimales."
         )
     return porcentaje.quantize(Decimal("0.01"))
 

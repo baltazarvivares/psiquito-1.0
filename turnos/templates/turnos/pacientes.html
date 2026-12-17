@@ -98,6 +98,16 @@
                   </div>
                 </div>
               </form>
+
+              {% if paciente.en_cartera %}
+                <form method="post" action="{% url 'turnos:quitar_paciente' paciente.pk %}" class="paciente-item__quitar">
+                  {% csrf_token %}
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                  <button type="submit" class="btn btn-secondary" data-confirm="¿Quitar a {{ paciente }} de tus pacientes? Sus turnos anteriores y su cuenta no se borran. Si tiene turnos próximos, primero hay que cancelarlos.">Quitar de mis pacientes<span class="visually-hidden">: {{ paciente }}</span></button>
+                </form>
+              {% else %}
+                <p class="paciente-item__fuera">Ya no está en tu lista de pacientes: aparece acá por sus turnos anteriores.</p>
+              {% endif %}
             </div>
           </li>
         {% endfor %}

@@ -48,13 +48,17 @@ Contenido:
 - **Checkout Pro con Preferences**: por cada reserva que hay que cobrar se
   crea una *preferencia* y se manda al paciente al `init_point` (el checkout
   de MP). Psiquito nunca ve datos de tarjeta.
-- **Comisión de Psiquito** (`MP_COMISION_PORCENTAJE`): 0% por defecto, de 0
-  a 50 (hasta 2 decimales). Se calcula sobre el monto del pago (redondeo a
-  centavos) y se manda como `marketplace_fee` **solo si es mayor que 0**. MP
-  primero descuenta su propia comisión al profesional y después transfiere
-  la de Psiquito a la cuenta dueña de la aplicación. Queda **guardada en
-  cada pago** (`Pago.comision`) al crearlo: cambiar la variable después no
-  afecta a las reservas ya creadas.
+- **Comisión de Psiquito**: depende del **plan del profesional** en el
+  momento de crear el pago (app `planes`): plan Gratis
+  `PLAN_GRATIS_COMISION_PORCENTAJE` (3% por defecto) y plan Pro
+  `PLAN_PRO_COMISION_PORCENTAJE` (0% por defecto); cada una de 0 a 50 (hasta
+  2 decimales). Se calcula sobre el monto del pago (redondeo a centavos) y
+  se manda como `marketplace_fee` **solo si es mayor que 0**. MP primero
+  descuenta su propia comisión al profesional y después transfiere la de
+  Psiquito a la cuenta dueña de la aplicación. Queda **guardada en cada
+  pago** (`Pago.comision`) al crearlo: cambiar las variables o el plan
+  después no afecta a las reservas ya creadas. Los pagos adicionales
+  (`crear_pago_adicional`) nunca llevan comisión.
 - **Solo las reservas online de pacientes** (desde la agenda pública) se
   cobran. Los turnos que carga el profesional nunca piden pago.
 - Qué se cobra lo decide cada profesional en **Cobro online**
@@ -455,7 +459,9 @@ una clave: solo el nombre de la variable.
 | `MP_CLIENT_SECRET` | (Client Secret de la aplicación) | Obligatoria con `produccion` | — |
 | `MP_WEBHOOK_SECRET` | (clave secreta de webhooks) | Obligatoria con `produccion` | — |
 | `MP_TOKENS_CLAVE` | `nueva,vieja` | Obligatoria con `produccion` | Una o más claves Fernet separadas por coma; cada una tiene que ser válida (el error dice la posición, nunca el valor). |
-| `MP_COMISION_PORCENTAJE` | `0` / `7.5` | No (default `0`) | Número entre 0 y 50, hasta 2 decimales. |
+| `PLAN_GRATIS_COMISION_PORCENTAJE` | `3` / `7.5` | No (default `3`; vacío = default) | Comisión del plan Gratis. Número entre 0 y 50, hasta 2 decimales. |
+| `PLAN_PRO_COMISION_PORCENTAJE` | `0` | No (default `0`; vacío = default) | Comisión del plan Pro. Número entre 0 y 50, hasta 2 decimales. |
+| `PLAN_GRATIS_MAX_PACIENTES` | `15` | No (default `15`) | Entero, 1 o más. Máximo de pacientes en la cartera con el plan Gratis. |
 | `MP_STATEMENT_DESCRIPTOR` | `PSIQUITO` | No (default `PSIQUITO`) | No vacío, hasta 22 caracteres. Es lo que ve el paciente en el resumen de la tarjeta. |
 | `MP_WEBHOOK_TOLERANCIA_SEGUNDOS` | `300` | No (default `300`) | Entero, 1 o más. Antigüedad máxima (hacia atrás o adelante) del `ts` de la firma. |
 | `PAGO_RETENCION_MINUTOS_DEFAULT` | `20` | No (default `20`) | Entero entre 15 y 60. Default de los minutos de retención para las configuraciones de cobro **nuevas** (las ya guardadas conservan su valor). |
@@ -694,7 +700,7 @@ Pasos:
    MP_CLIENT_SECRET=...
    MP_WEBHOOK_SECRET=...     # ver 3.5
    MP_TOKENS_CLAVE=...       # generada (ver 2.3)
-   MP_COMISION_PORCENTAJE=0  # o p. ej. 5 para probar marketplace_fee
+   PLAN_GRATIS_COMISION_PORCENTAJE=3  # comisión (marketplace_fee) del plan Gratis
    ```
 
    Con `MP_ENTORNO=prueba` el canje del código manda `test_token=true`.
@@ -1210,7 +1216,8 @@ Devoluciones desde el panel:
       `MP_WEBHOOK_SECRET` y `MP_TOKENS_CLAVE` (el arranque las exige todas y
       exige `SITE_URL` https). `MP_TOKENS_CLAVE` **nueva** (no la de prueba)
       y guardada en un gestor de secretos.
-- [ ] `MP_COMISION_PORCENTAJE` con la comisión acordada (0 si no se cobra).
+- [ ] `PLAN_GRATIS_COMISION_PORCENTAJE` / `PLAN_PRO_COMISION_PORCENTAJE` con
+      las comisiones acordadas (por defecto 3 y 0).
 - [ ] `DEBUG=false`, `SITE_URL=https://<dominio>` y el dominio en
       `ALLOWED_HOSTS`. Detrás de un proxy que termina TLS,
       `SECURE_PROXY_SSL_HEADER_HTTP_X_FORWARDED_PROTO=true` solo si el proxy
@@ -1248,7 +1255,8 @@ aparecen en la consola o en pantalla.
 | `MP_ENTORNO debe ser "prueba" o "produccion".` | Valor mal escrito (sin tilde: `produccion`). |
 | `Con MP_ENTORNO="produccion" hay que definir: MP_CLIENT_ID, ...` | Falta alguna de las cuatro (el mensaje lista cuáles). |
 | `MP_TOKENS_CLAVE: la clave número N no es una clave Fernet válida...` | Clave mal copiada o inventada: generala como dice [2.3](#23-variables-de-entorno). |
-| `MP_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5).` / `... debe estar entre 0 y 50.` / `... puede tener hasta 2 decimales.` | Comisión inválida. |
+| `PLAN_GRATIS_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5).` / `... debe estar entre 0 y 50.` / `... puede tener hasta 2 decimales.` (o lo mismo con `PLAN_PRO_COMISION_PORCENTAJE`) | Comisión inválida. |
+| `PLAN_GRATIS_MAX_PACIENTES debe ser 1 o más.` (o `un número entero`) | Límite de pacientes inválido. |
 | `Con MP_ENTORNO="produccion", SITE_URL tiene que empezar con https://.` / `Con DEBUG desactivado, SITE_URL tiene que empezar con https://.` | `SITE_URL` http. |
 | `MP_STATEMENT_DESCRIPTOR puede tener hasta 22 caracteres.` / `... no puede estar vacío.` | Texto del resumen inválido. |
 | `PAGO_RETENCION_MINUTOS_DEFAULT debe ser 15 o más.` (o `60 o menos`, o `un número entero`) | Fuera de rango. |

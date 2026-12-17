@@ -2974,6 +2974,20 @@ form fieldset.field legend {
   gap: var(--esp-3);
 }
 
+.paciente-item__quitar {
+  margin: 0;
+}
+
+.paciente-item__quitar .btn {
+  width: 100%;
+}
+
+.paciente-item__fuera {
+  margin: 0;
+  color: var(--texto-secundario);
+  font-size: var(--texto-xs);
+}
+
 @media (max-width: 720px) {
   .paciente-item {
     grid-template-columns: minmax(0, 1fr);

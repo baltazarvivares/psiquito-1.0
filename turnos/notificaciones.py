@@ -35,6 +35,7 @@ from .services import (
     ACCION_CANCELAR,
     ACCION_CONFIRMAR,
     RETENCION_EMAIL_NO_UTILIZABLE,
+    RETENCION_SIN_CUPO,
     RETENCION_VERIFICACION,
     datos_pago_para_confirmar,
     estado_cobro_turno,
@@ -236,7 +237,9 @@ def avisar_verificacion_reserva(turno, tipo):
     - new email or a patient's email: "Confirmá tu reserva" with the signed
       link (30 minutes);
     - an account that cannot book as a patient: a neutral notice to its
-      owner, without a link (the hold just expires).
+      owner, without a link (the hold just expires);
+    - a new patient when the professional's roster is full for their plan:
+      "not taking new patients", without a link (the hold just expires).
 
     Only to the email: the professional is notified once it is confirmed.
     """
@@ -252,6 +255,15 @@ def avisar_verificacion_reserva(turno, tipo):
         _programar(
             f"Intento de reserva con {turno.psicologo} usando tu email",
             "reserva_email_no_utilizable",
+            contexto,
+            turno.reserva_email,
+            turno.pk,
+        )
+        return
+    if tipo == RETENCION_SIN_CUPO:
+        _programar(
+            f"Tu reserva con {turno.psicologo} no se pudo hacer",
+            "reserva_sin_cupo",
             contexto,
             turno.reserva_email,
             turno.pk,
