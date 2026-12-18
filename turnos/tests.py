@@ -2467,7 +2467,7 @@ class ReservaPublicaDatosMinimosYMailsTests(_AgendaPublicaMixin, TestCase):
         self._reservar()
         self.client.force_login(self.psicologo)
         response = self.client.get(reverse("turnos:agenda"))
-        self.assertContains(response, "DNI —")
+        self.assertContains(response, "<dt>DNI</dt><dd>—</dd>")
 
     @override_settings(SITE_URL="https://psiquito.example")
     def test_reserva_envia_mail_al_profesional_y_al_paciente(self):
@@ -7901,7 +7901,7 @@ class ObrasSocialesProfesionalTests(_PsicologoYPacienteMixin, TestCase):
 
         self.client.force_login(self.psicologo)
         response = self.client.get(reverse("turnos:agenda"))
-        self.assertContains(response, 'badge--obra-social" title="Obra social">OSDE</span>')
+        self.assertContains(response, '<td class="tabla-turnos__obra-social">OSDE</td>')
         self.assertNotContains(response, "Galeno")
 
     def test_la_lista_no_hace_una_consulta_por_turno(self):
