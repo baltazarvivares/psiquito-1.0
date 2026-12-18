@@ -6,6 +6,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -14,8 +16,6 @@
     </div>
     <a href="{% url 'turnos:crear_turno' %}?next={{ request.get_full_path|urlencode }}" class="btn btn-primary">Agendar turno</a>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   <section class="card" aria-labelledby="titulo-series">
     <div class="card__header">

@@ -6,6 +6,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -13,8 +15,6 @@
       <p class="page-subtitle">Buscá a tus pacientes, mirá sus turnos y organizalos por obra social. Las obras sociales son solo tuyas: tus pacientes y otros profesionales no las ven.</p>
     </div>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   <section class="card" aria-labelledby="titulo-buscar">
     <div class="card__header">

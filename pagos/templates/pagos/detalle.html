@@ -7,6 +7,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -15,8 +17,6 @@
     </div>
     <a href="{% url 'pagos:panel' %}" class="btn btn-secondary">← Volver a Pagos</a>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   {% if ofrecer_cancelar_turno %}
     <div class="alert alert--info" role="status">

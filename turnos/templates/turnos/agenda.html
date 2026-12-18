@@ -7,6 +7,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   {% with pagina_actual=request.get_full_path %}
   <div class="inicio-header">
@@ -22,9 +24,6 @@
       </div>
     </div>
   </div>
-
-  {# Accounts without profile are redirected to turnos:completar_perfil. #}
-  {% include "turnos/_nav_psicologo.html" %}
 
   {% if matricula_provisoria %}
     <div class="alert alert--error" role="alert">
