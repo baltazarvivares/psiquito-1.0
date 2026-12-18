@@ -1,16 +1,21 @@
 # Panel del administrador
 
-Pantalla interna (`/panel-admin/`) para el único administrador del sitio:
-ver las cuentas de profesionales con su plan y darles beneficios o fijarles
-la comisión. El código está en `administracion/` (vistas, formularios,
-plantillas) y `planes/admin_acciones.py` (las acciones); el estado del plan
-sale de `planes/services.py` (`estado_admin`).
+## Qué es
+
+Pantalla interna (`/panel-admin/`) para el **único administrador** del
+sitio: ver las cuentas de profesionales con su plan y su actividad, darles
+beneficios (prueba extendida, Pro sin cargo) y fijarles una comisión
+personalizada. No muestra datos de pacientes.
+
+Código: `administracion/` (vistas finas, formularios, plantillas, comando),
+`planes/admin_acciones.py` (las acciones) y `planes/services.py`
+(`estado_admin`, el estado del plan que ve el panel).
 
 ## Cómo habilitarlo
 
 El administrador es la cuenta **activa**, con **`is_staff`**, cuyo email es
-`ADMIN_EMAIL` (sin distinguir mayúsculas). Hacen falta las tres cosas:
-el registro no verifica emails, así que el email solo no alcanza.
+`ADMIN_EMAIL` (sin distinguir mayúsculas). Hacen falta las tres cosas: el
+registro no verifica emails, así que el email solo no alcanza.
 
 1. En el `.env`: `ADMIN_EMAIL=email.de.la.cuenta@ejemplo.com`. Vacío =
    panel deshabilitado. Nadie puede registrarse con ese email (el registro
@@ -19,90 +24,165 @@ el registro no verifica emails, así que el email solo no alcanza.
    `python manage.py createsuperuser`).
 3. `python manage.py habilitar_admin_panel`: le pone `is_staff=True` a esa
    cuenta (no toca `is_superuser` ni la contraseña; se puede correr de
-   nuevo sin problema). Falla con un mensaje claro si el setting está vacío
-   o no hay cuenta con ese email.
+   nuevo). Falla con un mensaje claro si el setting está vacío o no hay
+   cuenta con ese email.
 
-El panel tiene su propio login, `/panel-admin/entrar/` (comparte la sesión
-de Django con el resto del sitio): solo deja entrar al administrador; con
-cualquier otra cuenta, aunque la contraseña sea correcta, da el mismo error
-genérico y no inicia sesión. Después va a la lista (o al `next`, solo si es
-una ruta del panel). `/panel-admin/salir/` cierra la sesión (solo POST) y
-vuelve al login del panel.
+## Acceso
 
-Cualquier otra persona logueada recibe 404 en todo `/panel-admin/`,
-incluidos `entrar/` y `salir/` (no se revela que existe); sin sesión, va a
-`/panel-admin/entrar/`. Con `ADMIN_EMAIL` vacío, todo `/panel-admin/`
-(también `entrar/`) da 404, incluso sin sesión. `salir/` ignora `next`.
+- **Entrar**: `/panel-admin/entrar/`, login propio del panel que comparte la
+  sesión con el resto del sitio. Solo deja entrar al administrador: con
+  cualquier otra cuenta, aunque la contraseña sea correcta, da el mismo
+  error genérico y no inicia sesión. Sin sesión, cualquier URL del panel
+  lleva acá.
+- **`next`**: después de entrar va a la lista, o al `next` solo si es una
+  ruta del panel (ni otro sitio, ni otra parte de la app, ni `entrar/` o
+  `salir/`, ni rutas con `..` que se salgan del panel).
+- **Salir**: `/panel-admin/salir/`, **solo POST** (botón "Salir" de la
+  barra); cierra la sesión y vuelve a `entrar/`. Ignora `next`.
+- **404 para cualquier otro usuario logueado** en todo `/panel-admin/`,
+  incluidos `entrar/` y `salir/`: no se revela que el panel existe.
+- **404 para todos con `ADMIN_EMAIL` vacío**, incluso sin sesión.
+- La app normal no tiene ningún link al panel. En el panel el logo lleva a
+  la lista y no aparece la navegación del profesional.
 
-En el panel el logo lleva a la lista, no se muestra la navegación del
-profesional y el botón de la barra es "Salir". La app normal no tiene
-ningún link al panel. La ficha recibe `?volver=` (solo la ruta de la lista
-con `q`, `estado` y `pagina`; cualquier otra cosa se ignora) para que
-"Volver a la lista" y las acciones conserven los filtros.
+## Estados del plan
 
-## Qué muestra
+Siempre con ícono y texto (el color acompaña, no reemplaza). Si aplican
+varios, gana el primero de la tabla.
 
-- **Lista** (`/panel-admin/`): profesionales, los más nuevos primero, con
-  búsqueda por nombre o email, filtro por estado y 50 por página. Para cada
-  uno: estado del plan con un ícono (Gratis ○, Prueba ◷, Pro ★ = suscripción
-  paga, Pro manual ✦ = Pro sin cargo dado por el admin, Vencido/pausado ⏸ =
-  suscripción pausada o beneficio vencido, Cancelado ✕ = lo último que
-  terminó fue una suscripción cancelada), hasta cuándo, si el último cobro de la
-  suscripción fue rechazado, comisión efectiva (y si es personalizada),
-  fecha de alta y cantidad de turnos y de pacientes.
-- **Ficha** (`/panel-admin/<id>/`, desde el nombre en la lista): lo mismo
-  más las fechas de la prueba extendida y del Pro manual, el estado de la
-  suscripción de Mercado Pago y su próximo cobro, los formularios de las
-  acciones, el historial de suscripciones, los últimos 50 eventos del plan
-  (cambios de estado de sus suscripciones) y el historial de acciones (las
-  últimas 50, con fecha, detalle y email del administrador que la hizo).
+| Ícono | Estado | Cuándo aplica |
+| --- | --- | --- |
+| ★ | Pro | Suscripción de Mercado Pago autorizada y fuera de su período de prueba (paga). |
+| ✦ | Pro manual | Pro sin cargo dado desde el panel, vigente. |
+| ◷ | Prueba | Suscripción en su prueba gratis o prueba extendida vigente (muestra el fin más tardío). |
+| ⏸ | Vencido/pausado | Fue Pro y ya no: suscripción pausada, o lo último que terminó fue un beneficio (prueba extendida o Pro manual). |
+| ✕ | Cancelado | Fue Pro y lo último que terminó fue una suscripción cancelada. |
+| ○ | Gratis | Nunca fue Pro. |
 
-**No muestra datos de pacientes**: de los pacientes y turnos solo se
-calculan cantidades.
+Aparte, la marca **⚠ Cobro rechazado** si es Pro por suscripción y el último
+cobro fue rechazado.
+
+## Lista
+
+`/panel-admin/`: profesionales, los más nuevos primero.
+
+- **Búsqueda** por nombre, apellido o email (cada palabra tiene que
+  aparecer).
+- **Filtro** por estado del plan (los de la tabla de arriba).
+- **Paginación** de 50 por página; los filtros se conservan al paginar.
+- **Columnas**: nombre (link a la ficha), email, plan/estado (con "hasta"
+  o desde cuándo venció), alta, turnos, pacientes y comisión vigente (y si
+  es personalizada).
+
+En el celular las tablas pasan a tarjetas.
+
+## Ficha
+
+`/panel-admin/<id>/`: estado del plan, hasta cuándo, fechas de la prueba
+extendida y del Pro manual, comisión vigente, estado de la suscripción de
+Mercado Pago y su próximo cobro, alta y cantidades. Abajo, los historiales:
+
+- **Suscripciones** de Mercado Pago (todas, las más nuevas primero).
+- **Eventos del plan**: cambios de estado de sus suscripciones (los últimos
+  50).
+- **Acciones del administrador** sobre la cuenta (las últimas 50, con
+  fecha, detalle y quién la hizo).
+
+"Volver a la lista" y las acciones conservan los filtros de la lista
+(`?volver=`, que solo acepta la ruta de la lista con `q`, `estado` y
+`pagina`).
 
 ## Acciones
 
-Todas piden marcar una casilla de confirmación. Cada una corre en una transacción con lock del profesional y de su
-`AjustePlan`, y deja un registro `AccionAdmin` (quién, cuándo, qué; el
-detalle no lleva datos personales). Valen **desde ese momento**.
+| Acción | Límites | Qué hace |
+| --- | --- | --- |
+| Extender la prueba gratis | 1–180 días o 1–6 meses | Suma desde lo más tardío entre ahora, la prueba extendida actual y el fin de la prueba de Mercado Pago en curso. |
+| Dar Pro manual | 1–24 meses | Suma meses calendario desde ahora o desde el fin del Pro manual vigente (el 31/01 + 1 mes es el último día de febrero). |
+| Quitar el Pro manual | Solo si está vigente | Lo termina ahora. |
+| Quitar la prueba extendida | Solo si está vigente | La termina ahora. |
+| Fijar una comisión | 0–50 %, hasta 2 decimales (acepta coma) | Reemplaza la comisión del plan para los cobros nuevos. |
+| Quitar la comisión personalizada | Solo si tiene una | Vuelve a la comisión del plan. |
 
-| Acción | Qué hace |
-| --- | --- |
-| Extender la prueba gratis (1 a 180 días o 1 a 6 meses) | `prueba_extendida_hasta` = lo más tardío entre ahora, la prueba extendida actual y el fin de la prueba de Mercado Pago en curso, más N días o N meses calendario. |
-| Dar Pro manual (1 a 24 meses) | `pro_regalado_hasta` = lo más tardío entre ahora y el Pro manual actual, más N meses calendario (el 31/01 + 1 mes es el último día de febrero). Al vencer vuelve a su plan: conserva sus pacientes, pero en Gratis no suma nuevos mientras tenga el máximo o más. |
-| Quitar el Pro manual | Pone `pro_regalado_hasta` en "ahora" (queda como beneficio vencido). Solo si está vigente. |
-| Quitar la prueba extendida | Pone `prueba_extendida_hasta` en "ahora". Solo si está vigente. |
-| Fijar una comisión (0 a 50, hasta 2 decimales, acepta coma) | Pisa la comisión del plan para los cobros que se creen desde ahora. |
-| Quitar la comisión personalizada | Vuelve a la comisión del plan. |
+- **Todas piden confirmación** (una casilla que nombra la cuenta) y valen
+  desde ese momento.
+- Cada una corre en una transacción con lock del profesional y de su
+  `AjustePlan`, y queda registrada en **`AccionAdmin`**.
+- Si el formulario es inválido, la ficha vuelve (status 400) con lo
+  tipeado y el error junto al campo; no se hace nada. Si la acción ya no
+  aplica (por ejemplo, el Pro manual venció mientras tanto), se avisa con
+  un mensaje.
+- Mientras tenga un beneficio vigente el profesional es Pro: pacientes
+  ilimitados y la comisión del plan Pro, salvo que tenga comisión
+  personalizada.
 
-Mientras tenga un beneficio vigente el profesional es Pro (comisión del plan
-Pro y pacientes ilimitados), salvo que tenga comisión personalizada.
+## Cuando vence el Pro manual
 
-La comisión de un cobro se fija al crearlo (`pagos.services.crear_pago`):
-cambiarla no modifica los cobros ya creados.
+Vuelve a **Gratis** (o a lo que le corresponda por su suscripción) y queda
+como "Vencido/pausado · Beneficio vencido". **Conserva todos sus
+pacientes**, pero con 15 o más (el máximo del plan Gratis,
+`PLAN_GRATIS_MAX_PACIENTES`) no puede dar de alta nuevos hasta bajar del
+máximo o pasarse a Pro.
+
+## Comisión personalizada
+
+Se guarda en `AjustePlan.comision_porcentaje` y la usa
+`planes.services.comision_porcentaje_de`. `pagos.services.crear_pago` fija
+la comisión **al crear** cada cobro (`Pago.comision`): cambiarla o quitarla
+no modifica los cobros ya creados. Los pagos adicionales siguen sin
+comisión.
 
 ## Mercado Pago
 
-**Los beneficios no tocan Mercado Pago.** Si el profesional tiene una
-suscripción (pendiente, autorizada o pausada) sus cobros siguen igual: el
-panel lo avisa. Dar Pro sin cargo a alguien que paga no le suspende la
-cuota; si corresponde, que cancele la suscripción desde su pantalla de
-planes (sigue con Pro sin cargo hasta la fecha del beneficio).
+**El panel no toca Mercado Pago**: ninguna acción llama a su API ni cambia
+las suscripciones. Si el profesional tiene una suscripción vigente
+(pendiente, autorizada o pausada), la ficha muestra un aviso y cada acción
+lo repite: sus cobros siguen igual. Si alguien que paga recibe Pro sin
+cargo y quiere dejar de pagar, cancela la suscripción desde su pantalla de
+planes.
 
 Si la suscripción se cancela o se pausa mientras tiene un beneficio
 vigente, no se le manda el mail "volviste al plan Gratis" (sigue siendo
 Pro).
 
+## Privacidad
+
+De pacientes y turnos el panel **solo hace `COUNT`**: no lee ni muestra
+nombres, emails, teléfonos, notas ni fechas de turnos. Lo verifican, en
+`administracion/tests.py`:
+
+- `PrivacidadSQLTests`: revisa el SQL de la lista (con y sin filtros) y de
+  la ficha; fuera de los `COUNT`, ninguna consulta toca tablas de pacientes
+  ni de turnos.
+- `ListaTests.test_sin_datos_de_pacientes` y
+  `FichaTests.test_contenido_sin_datos_de_pacientes`: los datos de los
+  pacientes no aparecen en el HTML.
+
+El detalle de `AccionAdmin` tampoco lleva datos personales.
+
+## Auditoría
+
+Cada acción crea un `AccionAdmin` con el profesional, el administrador, la
+acción, la fecha y un detalle corto (por ejemplo "+30 días, hasta
+18/01/2027" o "Comisión 1,50%"). Se ve en la ficha ("Historial de
+acciones") y en el admin de Django. Si se borra la cuenta del
+administrador, el registro queda ("Cuenta borrada").
+
 ## Deploy
 
-1. Backup de la base antes de migrar:
+1. Backup antes de migrar (planes `0003` y `0004`):
    `pg_dump -Fc -f psiquito-antes-planes-0003.dump <base>`.
-2. `python manage.py migrate` (aplica `planes.0003_ajuste_plan_y_acciones_admin`:
-   tablas `AjustePlan` y `AccionAdmin`; y `planes.0004_comision_0_50_y_quitar_pro_manual`:
-   comisión personalizada de 0 a 50 y la acción "Quitar el Pro manual").
-   Si la 0003 ya estaba aplicada, la 0004 lleva a 50 las comisiones
-   personalizadas mayores a 50 antes de agregar el constraint nuevo.
-3. Definir `ADMIN_EMAIL` en el `.env` (antes se llamaba `PANEL_ADMIN_EMAIL`)
-   y reiniciar la app.
+2. `python manage.py migrate`: `planes.0003_ajuste_plan_y_acciones_admin`
+   (tablas `AjustePlan` y `AccionAdmin`) y
+   `planes.0004_comision_0_50_y_quitar_pro_manual` (comisión de 0 a 50 y la
+   acción "Quitar el Pro manual"; si la 0003 ya estaba aplicada, lleva a 50
+   las comisiones mayores antes de agregar el constraint).
+3. `ADMIN_EMAIL` en el `.env` (**antes se llamaba `PANEL_ADMIN_EMAIL`**:
+   renombrala) y reiniciar la app.
 4. Crear la cuenta si no existe y correr
    `python manage.py habilitar_admin_panel`.
+
+## Qué no incluye
+
+- **Matrícula profesional para auditoría**: verificar o mostrar la
+  matrícula de cada profesional queda para más adelante.
+- Acciones sobre Mercado Pago (cancelar, pausar o cambiar suscripciones).

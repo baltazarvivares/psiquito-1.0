@@ -12,6 +12,7 @@ def limitar_comision_a_50(apps, schema_editor):
         comision_porcentaje=Decimal('50')
     )
 
+
 class Migration(migrations.Migration):
 
     dependencies = [

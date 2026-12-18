@@ -56,7 +56,13 @@
   --esp-7: 48px;
   --radio-sm: 8px;
   --radio-md: 12px;
+  /* Píldoras (etiquetas redondeadas): el mismo radio que .role-pill y los chips. */
+  --radio-pildora: 980px;
   --toque-min: 44px;
+
+  /* Grosores de borde además del de 1px */
+  --borde-grueso: 2px;
+  --borde-acento: 5px;
 
   /* Alias de los nombres anteriores */
   --bg: var(--fondo);
@@ -3599,7 +3605,7 @@ form fieldset.field legend {
   align-items: center;
   gap: var(--esp-1);
   padding: 2px var(--esp-3);
-  border-radius: 980px;
+  border-radius: var(--radio-pildora);
   border: 1px solid currentColor;
   font-size: var(--texto-sm);
   font-weight: 600;
@@ -3635,7 +3641,7 @@ form fieldset.field legend {
 
 /* Marca de cobro rechazado: además del color, borde más grueso. */
 .estado-admin--marca {
-  border-width: 2px;
+  border-width: var(--borde-grueso);
 }
 
 .estado-admin__detalle {
@@ -3813,7 +3819,7 @@ form fieldset.field legend {
 }
 
 .admin-accion--quitar {
-  border-left: 5px solid var(--peligro);
+  border-left: var(--borde-acento) solid var(--peligro);
 }
 
 /* No aplica: borde punteado y fondo suave (además del texto que lo explica). */
@@ -3930,7 +3936,7 @@ form fieldset.field legend {
   .tabla-admin--apilable td[data-label]::before {
     content: attr(data-label);
     display: block;
-    margin-bottom: 2px;
+    margin-bottom: var(--esp-1);
     font-size: var(--texto-sm);
     font-weight: 600;
     color: var(--texto-secundario);

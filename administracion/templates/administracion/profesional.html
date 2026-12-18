@@ -27,10 +27,6 @@
     <p class="secondary-cell">De sus pacientes solo se muestran cantidades.</p>
     <dl class="datos-turno admin-datos">
       <div>
-        <dt>Estado</dt>
-        <dd>{% include "administracion/_estado.html" %}</dd>
-      </div>
-      <div>
         <dt>Hasta</dt>
         <dd>{% if estado.hasta %}{{ estado.hasta|date:"d/m/Y" }}{% elif estado.estado == "pro" %}Se renueva cada mes{% else %}—{% endif %}</dd>
       </div>
@@ -79,18 +75,28 @@
           {% csrf_token %}
           {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
           <div class="admin-accion__campos">
-            <div class="field">
-              <label for="extender-cantidad">{{ extender_form.cantidad.label }}</label>
-              <input type="number" name="{{ extender_form.cantidad.html_name }}" id="extender-cantidad" min="1" max="180" inputmode="numeric" required aria-describedby="extender-cantidad-ayuda">
-            </div>
-            <div class="field">
-              <label for="extender-unidad">{{ extender_form.unidad.label }}</label>
-              <select name="{{ extender_form.unidad.html_name }}" id="extender-unidad">
-                {% for valor, texto in extender_form.unidad.field.choices %}
-                  <option value="{{ valor }}"{% if valor == extender_form.unidad.initial %} selected{% endif %}>{{ texto }}</option>
-                {% endfor %}
-              </select>
-            </div>
+            {% with field=extender_form.cantidad %}
+              <div class="field">
+                <label for="extender-cantidad">{{ field.label }}</label>
+                <input type="number" name="{{ field.html_name }}" id="extender-cantidad" value="{{ field.value|default_if_none:'' }}" min="1" max="180" inputmode="numeric" required aria-describedby="extender-cantidad-ayuda{% if field.errors %} extender-cantidad-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+                {% if field.errors %}
+                  <div class="field-error" id="extender-cantidad-error" data-para="extender-cantidad">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+            {% with field=extender_form.unidad %}
+              <div class="field">
+                <label for="extender-unidad">{{ field.label }}</label>
+                <select name="{{ field.html_name }}" id="extender-unidad"{% if field.errors %} aria-invalid="true" aria-describedby="extender-unidad-error"{% endif %}>
+                  {% for valor, texto in field.field.choices %}
+                    <option value="{{ valor }}"{% if valor == field.value %} selected{% endif %}>{{ texto }}</option>
+                  {% endfor %}
+                </select>
+                {% if field.errors %}
+                  <div class="field-error" id="extender-unidad-error" data-para="extender-unidad">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
           </div>
           <p class="secondary-cell" id="extender-cantidad-ayuda">De 1 a 180 días o de 1 a 6 meses, desde lo más tardío entre hoy, la prueba extendida y la de Mercado Pago.</p>
           {% include "administracion/_confirmar.html" with field=extender_form.confirmar id="extender-confirmar" %}
@@ -107,11 +113,16 @@
           {% csrf_token %}
           {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
           <div class="admin-accion__campos">
-            <div class="field">
-              <label for="dar-pro-meses">{{ dar_pro_form.meses.label }}</label>
-              <input type="number" name="{{ dar_pro_form.meses.html_name }}" id="dar-pro-meses" min="1" max="24" inputmode="numeric" required aria-describedby="dar-pro-meses-ayuda">
-              <p class="secondary-cell" id="dar-pro-meses-ayuda">De 1 a 24 meses calendario, desde hoy o desde el fin del Pro manual actual. Conserva sus pacientes al vencer.</p>
-            </div>
+            {% with field=dar_pro_form.meses %}
+              <div class="field">
+                <label for="dar-pro-meses">{{ field.label }}</label>
+                <input type="number" name="{{ field.html_name }}" id="dar-pro-meses" value="{{ field.value|default_if_none:'' }}" min="1" max="24" inputmode="numeric" required aria-describedby="dar-pro-meses-ayuda{% if field.errors %} dar-pro-meses-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+                <p class="secondary-cell" id="dar-pro-meses-ayuda">De 1 a 24 meses calendario, desde hoy o desde el fin del Pro manual actual. Conserva sus pacientes al vencer.</p>
+                {% if field.errors %}
+                  <div class="field-error" id="dar-pro-meses-error" data-para="dar-pro-meses">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
           </div>
           {% include "administracion/_confirmar.html" with field=dar_pro_form.confirmar id="dar-pro-confirmar" %}
           <div class="form-actions admin-accion__botones">
@@ -127,11 +138,16 @@
           {% csrf_token %}
           {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
           <div class="admin-accion__campos">
-            <div class="field">
-              <label for="fijar-comision">{{ comision_form.porcentaje.label }}</label>
-              <input type="text" name="{{ comision_form.porcentaje.html_name }}" id="fijar-comision" inputmode="decimal" autocomplete="off" maxlength="10" required aria-describedby="fijar-comision-ayuda">
-              <p class="secondary-cell" id="fijar-comision-ayuda">Entre 0 y 50, hasta 2 decimales (por ejemplo 1,5).</p>
-            </div>
+            {% with field=comision_form.porcentaje %}
+              <div class="field">
+                <label for="fijar-comision">{{ field.label }}</label>
+                <input type="text" name="{{ field.html_name }}" id="fijar-comision" value="{{ field.value|default_if_none:'' }}" inputmode="decimal" autocomplete="off" maxlength="10" required aria-describedby="fijar-comision-ayuda{% if field.errors %} fijar-comision-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+                <p class="secondary-cell" id="fijar-comision-ayuda">Entre 0 y 50, hasta 2 decimales (por ejemplo 1,5).</p>
+                {% if field.errors %}
+                  <div class="field-error" id="fijar-comision-error" data-para="fijar-comision">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
           </div>
           {% include "administracion/_confirmar.html" with field=comision_form.confirmar id="fijar-comision-confirmar" %}
           <div class="form-actions admin-accion__botones">
@@ -142,7 +158,7 @@
 
       <section class="admin-accion{% if tiene_pro_manual %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-pro-manual">
         <h3 class="admin-accion__titulo" id="titulo-quitar-pro-manual">Quitar el Pro manual</h3>
-        {% if tiene_pro_manual %}
+        {% if tiene_pro_manual or quitar_pro_manual_form.is_bound %}
           <p class="admin-accion__ayuda">Termina el Pro manual ahora.</p>
           <form method="post" action="{% url 'administracion:quitar_pro_manual' psicologo.pk %}" novalidate>
             {% csrf_token %}
@@ -159,7 +175,7 @@
 
       <section class="admin-accion{% if tiene_prueba_extendida %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-prueba">
         <h3 class="admin-accion__titulo" id="titulo-quitar-prueba">Quitar la prueba extendida</h3>
-        {% if tiene_prueba_extendida %}
+        {% if tiene_prueba_extendida or quitar_beneficio_form.is_bound %}
           <p class="admin-accion__ayuda">Termina la prueba extendida ahora.</p>
           <form method="post" action="{% url 'administracion:quitar_beneficio' psicologo.pk %}" novalidate>
             {% csrf_token %}
@@ -176,7 +192,7 @@
 
       <section class="admin-accion{% if estado.comision_personalizada %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-comision">
         <h3 class="admin-accion__titulo" id="titulo-quitar-comision">Quitar la comisión personalizada</h3>
-        {% if estado.comision_personalizada %}
+        {% if estado.comision_personalizada or quitar_comision_form.is_bound %}
           <p class="admin-accion__ayuda">Vuelve a la comisión de su plan.</p>
           <form method="post" action="{% url 'administracion:quitar_comision' psicologo.pk %}" novalidate>
             {% csrf_token %}
@@ -198,30 +214,30 @@
       <h2 class="card__title" id="titulo-suscripciones">Historial de suscripción</h2>
     </div>
     {% if suscripciones %}
-      <div class="table-wrap admin-tabla-wrap" role="region" tabindex="0" aria-labelledby="caption-suscripciones">
-        <table class="tabla-admin tabla-admin--apilable">
+      <div class="table-wrap admin-tabla-wrap">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
           <caption id="caption-suscripciones">Suscripciones de Mercado Pago de esta cuenta, las más nuevas primero.</caption>
-          <thead>
-            <tr>
-              <th scope="col">Creada</th>
-              <th scope="col">Estado</th>
-              <th scope="col">Con prueba</th>
-              <th scope="col">Autorizada</th>
-              <th scope="col">Próximo cobro</th>
-              <th scope="col">Último cobro</th>
-              <th scope="col">Cancelada</th>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Creada</th>
+              <th scope="col" role="columnheader">Estado</th>
+              <th scope="col" role="columnheader">Con prueba</th>
+              <th scope="col" role="columnheader">Autorizada</th>
+              <th scope="col" role="columnheader">Próximo cobro</th>
+              <th scope="col" role="columnheader">Último cobro</th>
+              <th scope="col" role="columnheader">Cancelada</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {% for s in suscripciones %}
-              <tr>
-                <td data-label="Creada" class="admin-numero">{{ s.creada_en|date:"d/m/Y" }}</td>
-                <td data-label="Estado">{{ s.get_estado_display }}</td>
-                <td data-label="Con prueba">{{ s.con_prueba_gratis|yesno:"Sí,No" }}</td>
-                <td data-label="Autorizada" class="admin-numero">{{ s.autorizada_en|date:"d/m/Y"|default:"—" }}</td>
-                <td data-label="Próximo cobro" class="admin-numero">{{ s.proximo_cobro|date:"d/m/Y"|default:"—" }}</td>
-                <td data-label="Último cobro">{% if s.ultimo_cobro_estado %}{{ s.get_ultimo_cobro_estado_display }}{% if s.ultimo_cobro_en %} ({{ s.ultimo_cobro_en|date:"d/m/Y" }}){% endif %}{% else %}—{% endif %}</td>
-                <td data-label="Cancelada" class="admin-numero">{{ s.cancelada_en|date:"d/m/Y"|default:"—" }}</td>
+              <tr role="row">
+                <td role="cell" data-label="Creada" class="admin-numero">{{ s.creada_en|date:"d/m/Y" }}</td>
+                <td role="cell" data-label="Estado">{{ s.get_estado_display }}</td>
+                <td role="cell" data-label="Con prueba">{{ s.con_prueba_gratis|yesno:"Sí,No" }}</td>
+                <td role="cell" data-label="Autorizada" class="admin-numero">{{ s.autorizada_en|date:"d/m/Y"|default:"—" }}</td>
+                <td role="cell" data-label="Próximo cobro" class="admin-numero">{{ s.proximo_cobro|date:"d/m/Y"|default:"—" }}</td>
+                <td role="cell" data-label="Último cobro">{% if s.ultimo_cobro_estado %}{{ s.get_ultimo_cobro_estado_display }}{% if s.ultimo_cobro_en %} ({{ s.ultimo_cobro_en|date:"d/m/Y" }}){% endif %}{% else %}—{% endif %}</td>
+                <td role="cell" data-label="Cancelada" class="admin-numero">{{ s.cancelada_en|date:"d/m/Y"|default:"—" }}</td>
               </tr>
             {% endfor %}
           </tbody>
@@ -239,24 +255,24 @@
       <h2 class="card__title" id="titulo-eventos">Eventos del plan</h2>
     </div>
     {% if eventos %}
-      <div class="table-wrap admin-tabla-wrap" role="region" tabindex="0" aria-labelledby="caption-eventos">
-        <table class="tabla-admin tabla-admin--apilable">
+      <div class="table-wrap admin-tabla-wrap">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
           <caption id="caption-eventos">Cambios de estado de sus suscripciones (hasta los últimos 50), los más nuevos primero.</caption>
-          <thead>
-            <tr>
-              <th scope="col">Fecha</th>
-              <th scope="col">Cambio</th>
-              <th scope="col">Origen</th>
-              <th scope="col">Detalle</th>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Fecha</th>
+              <th scope="col" role="columnheader">Cambio</th>
+              <th scope="col" role="columnheader">Origen</th>
+              <th scope="col" role="columnheader">Detalle</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {% for evento in eventos %}
-              <tr>
-                <td data-label="Fecha" class="admin-numero">{{ evento.creado_en|date:"d/m/Y H:i" }} hs</td>
-                <td data-label="Cambio">{{ evento.get_estado_anterior_display }} → {{ evento.get_estado_nuevo_display }}</td>
-                <td data-label="Origen">{{ evento.get_origen_display }}</td>
-                <td data-label="Detalle">{{ evento.detalle|default:"—" }}</td>
+              <tr role="row">
+                <td role="cell" data-label="Fecha" class="admin-numero">{{ evento.creado_en|date:"d/m/Y H:i" }} hs</td>
+                <td role="cell" data-label="Cambio">{{ evento.get_estado_anterior_display }} → {{ evento.get_estado_nuevo_display }}</td>
+                <td role="cell" data-label="Origen">{{ evento.get_origen_display }}</td>
+                <td role="cell" data-label="Detalle">{{ evento.detalle|default:"—" }}</td>
               </tr>
             {% endfor %}
           </tbody>
@@ -274,24 +290,24 @@
       <h2 class="card__title" id="titulo-historial">Historial de acciones</h2>
     </div>
     {% if historial %}
-      <div class="table-wrap admin-tabla-wrap" role="region" tabindex="0" aria-labelledby="caption-historial">
-        <table class="tabla-admin tabla-admin--apilable">
+      <div class="table-wrap admin-tabla-wrap">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
           <caption id="caption-historial">Acciones del administrador sobre esta cuenta (hasta las últimas 50), las más nuevas primero.</caption>
-          <thead>
-            <tr>
-              <th scope="col">Fecha</th>
-              <th scope="col">Acción</th>
-              <th scope="col">Detalle</th>
-              <th scope="col">Hecha por</th>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Fecha</th>
+              <th scope="col" role="columnheader">Acción</th>
+              <th scope="col" role="columnheader">Detalle</th>
+              <th scope="col" role="columnheader">Hecha por</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {% for accion in historial %}
-              <tr>
-                <td data-label="Fecha" class="admin-numero">{{ accion.creado_en|date:"d/m/Y H:i" }} hs</td>
-                <td data-label="Acción">{{ accion.get_accion_display }}</td>
-                <td data-label="Detalle">{{ accion.detalle|default:"—" }}</td>
-                <td data-label="Hecha por" class="tabla-admin__email">{% if accion.admin %}{{ accion.admin.email }}{% else %}Cuenta borrada{% endif %}</td>
+              <tr role="row">
+                <td role="cell" data-label="Fecha" class="admin-numero">{{ accion.creado_en|date:"d/m/Y H:i" }} hs</td>
+                <td role="cell" data-label="Acción">{{ accion.get_accion_display }}</td>
+                <td role="cell" data-label="Detalle">{{ accion.detalle|default:"—" }}</td>
+                <td role="cell" data-label="Hecha por" class="tabla-admin__email">{% if accion.admin %}{{ accion.admin.email }}{% else %}Cuenta borrada{% endif %}</td>
               </tr>
             {% endfor %}
           </tbody>

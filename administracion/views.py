@@ -157,17 +157,28 @@ def usuarios(request):
     )
 
 
-@admin_requerido
-@require_GET
-def profesional(request, pk):
-    """One professional: plan, dates, fee, counts, subscriptions, the actions and their history.
+# Clave del contexto de la ficha de cada formulario de acción.
+FORMS_DE_ACCION = {
+    "extender_form": ExtenderPruebaForm,
+    "dar_pro_form": DarProForm,
+    "quitar_pro_manual_form": QuitarProManualForm,
+    "quitar_beneficio_form": QuitarBeneficioForm,
+    "comision_form": FijarComisionForm,
+    "quitar_comision_form": QuitarComisionForm,
+}
 
-    ``suscripciones``: all of them, newest first, from the prefetch of
-    ``con_datos_de_plan`` (only the fields the panel reads).
+
+def _ficha(request, pk, volver, form_fallido=None, status=200):
+    """Render the detail page of professional ``pk``.
+
+    ``form_fallido``: an invalid action form (bound) that replaces the
+    empty one of its kind, so the page shows what was typed and the
+    errors next to each field. ``suscripciones``: all of them, newest
+    first, from the prefetch of ``con_datos_de_plan`` (only the fields the
+    panel reads).
     """
     psicologo = services.profesional(pk)
     ahora = timezone.now()
-    volver = _volver_a_la_lista(request.GET.get("volver"))
     try:
         ajuste = psicologo.ajuste_plan
     except AjustePlan.DoesNotExist:
@@ -178,6 +189,10 @@ def profesional(request, pk):
         and ajuste.pro_regalado_hasta is not None
         and ajuste.pro_regalado_hasta > ahora
     )
+    forms = {
+        clave: form_fallido if type(form_fallido) is clase else clase()
+        for clave, clase in FORMS_DE_ACCION.items()
+    }
     return render(
         request,
         "administracion/profesional.html",
@@ -199,42 +214,45 @@ def profesional(request, pk):
             "suscripciones": list(psicologo.suscripciones.all()),
             "eventos": services.eventos_de_suscripcion(psicologo),
             "historial": admin_acciones.historial(psicologo),
-            "extender_form": ExtenderPruebaForm(),
-            "dar_pro_form": DarProForm(),
-            "quitar_pro_manual_form": QuitarProManualForm(),
-            "quitar_beneficio_form": QuitarBeneficioForm(),
-            "comision_form": FijarComisionForm(),
-            "quitar_comision_form": QuitarComisionForm(),
+            **forms,
         },
+        status=status,
     )
+
+
+@admin_requerido
+@require_GET
+def profesional(request, pk):
+    """One professional: plan, dates, fee, counts, subscriptions, the actions and their history."""
+    return _ficha(request, pk, _volver_a_la_lista(request.GET.get("volver")))
 
 
 def _accion(form_class, ejecutar):
     """POST view: validate ``form_class``, run ``ejecutar(psicologo, datos, admin)``, redirect.
 
-    Errors and results go as ``messages``; always back to the detail page
-    (keeping the list's filters if the form sends a valid ``volver``).
+    Invalid form: the detail page again, with status 400, the typed values
+    and the errors next to each field (nothing is run). Otherwise results
+    and errors of the action (``AccionNoAplicable``) go as ``messages`` and
+    it redirects to the detail page (keeping the list's filters if the
+    form sends a valid ``volver``).
     """
 
     @admin_requerido
     @require_POST
     def vista(request, pk):
         psicologo = get_object_or_404(Psicologo, pk=pk)
-        form = form_class(request.POST)
-        if form.is_valid():
-            try:
-                resultado = ejecutar(psicologo, form.cleaned_data, request.user)
-            except admin_acciones.AccionNoAplicable as exc:
-                messages.error(request, str(exc))
-            else:
-                messages.success(request, resultado.mensaje)
-                if resultado.aviso_mp:
-                    messages.info(request, resultado.aviso_mp)
-        else:
-            for errores in form.errors.values():
-                for error in errores:
-                    messages.error(request, error)
         volver = _volver_a_la_lista(request.POST.get("volver"))
+        form = form_class(request.POST)
+        if not form.is_valid():
+            return _ficha(request, psicologo.pk, volver, form_fallido=form, status=400)
+        try:
+            resultado = ejecutar(psicologo, form.cleaned_data, request.user)
+        except admin_acciones.AccionNoAplicable as exc:
+            messages.error(request, str(exc))
+        else:
+            messages.success(request, resultado.mensaje)
+            if resultado.aviso_mp:
+                messages.info(request, resultado.aviso_mp)
         return redirect(
             reverse("administracion:profesional", args=[psicologo.pk]) + _sufijo_volver(volver)
         )

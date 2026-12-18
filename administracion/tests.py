@@ -323,6 +323,18 @@ def _mensajes(respuesta):
     return [str(m) for m in get_messages(respuesta.wsgi_request)]
 
 
+def _errores(respuesta):
+    """Errors of the action form that came back invalid (the detail page with status 400)."""
+    from administracion.views import FORMS_DE_ACCION
+
+    return [
+        error
+        for clave in FORMS_DE_ACCION
+        for errores in respuesta.context[clave].errors.values()
+        for error in errores
+    ]
+
+
 def _fecha(valor):
     return f"{timezone.localtime(valor):%d/%m/%Y}"
 
@@ -574,10 +586,10 @@ class AccionesTests(_PanelMixin, TestCase):
         for cantidad, unidad in invalidos:
             with self.subTest(cantidad=cantidad, unidad=unidad):
                 respuesta = self._extender(cantidad, unidad)
-                self.assertRedirects(respuesta, self.url_ficha)
-                self.assertTrue(_mensajes(respuesta))
-        self.assertIn("Los meses tienen que ser entre 1 y 6.", _mensajes(self._extender("7", "meses")))
-        self.assertIn("Los días tienen que ser entre 1 y 180.", _mensajes(self._extender("181")))
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertTrue(_errores(respuesta))
+        self.assertIn("Los meses tienen que ser entre 1 y 6.", _errores(self._extender("7", "meses")))
+        self.assertIn("Los días tienen que ser entre 1 y 180.", _errores(self._extender("181")))
         self.assertFalse(AjustePlan.objects.exists())
         self.assertFalse(AccionAdmin.objects.exists())
         self._extender("180")
@@ -601,7 +613,8 @@ class AccionesTests(_PanelMixin, TestCase):
 
     def test_extender_prueba_sin_confirmar_no_hace_nada(self):
         respuesta = self._extender(5, confirmar=False)
-        self.assertIn("Para seguir, marcá la casilla de confirmación.", _mensajes(respuesta))
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertIn("Para seguir, marcá la casilla de confirmación.", _errores(respuesta))
         self.assertFalse(AjustePlan.objects.exists())
 
     # -- dar Pro --
@@ -657,7 +670,7 @@ class AccionesTests(_PanelMixin, TestCase):
             psicologo=self.psicologo, pro_regalado_hasta=hasta, prueba_extendida_hasta=prueba,
         )
         sin_confirmar = self._post("quitar_pro_manual", confirmar=False)
-        self.assertIn("marcá la casilla", " ".join(_mensajes(sin_confirmar)))
+        self.assertIn("marcá la casilla", " ".join(_errores(sin_confirmar)))
         self.assertEqual(self._ajuste().pro_regalado_hasta, hasta)
         self.assertFalse(AccionAdmin.objects.exists())
 
@@ -697,7 +710,7 @@ class AccionesTests(_PanelMixin, TestCase):
             pro_regalado_hasta=pro,
         )
         sin_confirmar = self._post("quitar_beneficio", confirmar=False)
-        self.assertIn("marcá la casilla", " ".join(_mensajes(sin_confirmar)))
+        self.assertIn("marcá la casilla", " ".join(_errores(sin_confirmar)))
         self.assertFalse(AccionAdmin.objects.exists())
 
         # Solo la prueba extendida, aunque se mande otro "beneficio".
@@ -742,11 +755,11 @@ class AccionesTests(_PanelMixin, TestCase):
         for valor in ("-1", "50,01", "51", "100", "1,505", "abc", "", "NaN", "1.000,5", "Infinity"):
             with self.subTest(valor=valor):
                 respuesta = self._post("fijar_comision", {"porcentaje": valor})
-                self.assertRedirects(respuesta, self.url_ficha)
-                self.assertTrue(_mensajes(respuesta))
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertTrue(_errores(respuesta))
         self.assertIn(
             "La comisión tiene que ser un número entre 0 y 50, con hasta 2 decimales.",
-            _mensajes(self._post("fijar_comision", {"porcentaje": "60"})),
+            _errores(self._post("fijar_comision", {"porcentaje": "60"})),
         )
         self._post("fijar_comision", {"porcentaje": "5"}, confirmar=False)
         self.assertFalse(AccionAdmin.objects.exists())
@@ -1410,12 +1423,21 @@ class InterfazTests(_PanelMixin, TestCase):
 
     def test_resumen_y_tabla(self):
         respuesta = self.client.get(self.url)
-        self.assertContains(respuesta, '<p class="admin-resumen" aria-live="polite">')
+        self.assertContains(respuesta, '<p class="admin-resumen">')
+        self.assertNotContains(respuesta, "aria-live")
         self.assertContains(respuesta, "<strong>1 profesional</strong>", html=True)
         self._psicologo(2)
         respuesta = self.client.get(self.url, {"estado": "gratis"})
         self.assertContains(respuesta, "<strong>2 profesionales</strong>", html=True)
-        self.assertContains(respuesta, 'aria-labelledby="caption-profesionales"')
+        # Roles explícitos: la tabla sigue siendo tabla aunque en el celular
+        # sea display:block; sin region con tabindex (en tarjetas no hay scroll).
+        self.assertContains(respuesta, '<table class="tabla-admin tabla-admin--apilable" role="table">')
+        self.assertContains(respuesta, '<thead role="rowgroup">')
+        self.assertContains(respuesta, '<th scope="col" role="columnheader">Nombre</th>', html=True)
+        self.assertContains(respuesta, '<th scope="row" role="rowheader" data-label="Nombre">')
+        self.assertContains(respuesta, '<td role="cell" data-label="Email"')
+        self.assertNotContains(respuesta, 'tabindex="0"')
+        self.assertNotContains(respuesta, '<td data-label=')
         self.assertContains(respuesta, "Limpiar filtros")
         for etiqueta in ("Nombre", "Email", "Plan/estado", "Alta", "Turnos", "Pacientes", "Comisión"):
             self.assertContains(respuesta, f'data-label="{etiqueta}"')
@@ -1496,3 +1518,115 @@ class InterfazTests(_PanelMixin, TestCase):
         self.assertContains(respuesta, 'class="btn btn-danger"', count=3)
         self.assertContains(respuesta, "Volver a la lista")
 
+
+    def test_elipsis_de_la_paginacion_oculta_en_el_li(self):
+        for numero in range(2, 7):
+            self._psicologo(numero)
+        with mock.patch("administracion.services.PROFESIONALES_POR_PAGINA", 1):
+            respuesta = self.client.get(self.url)
+        self.assertContains(
+            respuesta,
+            '<li aria-hidden="true"><span class="paginacion-admin__elipsis">…</span></li>',
+            html=True,
+        )
+        self.assertNotContains(respuesta, 'class="paginacion-admin__elipsis" aria-hidden')
+
+    def test_ficha_muestra_el_estado_una_sola_vez(self):
+        respuesta = self.client.get(self.url_ficha)
+        self.assertContains(respuesta, 'class="estado-admin__etiqueta', count=1)
+        self.assertNotContains(respuesta, "<dt>Estado</dt>", html=True)
+        self.assertContains(respuesta, "<dt>Hasta</dt>", html=True)
+        # Historiales: roles explícitos y sin region con tabindex.
+        self._suscripcion(self.psicologo, autorizada_en=self.ahora)
+        respuesta = self.client.get(self.url_ficha)
+        self.assertContains(respuesta, '<td role="cell" data-label="Creada"')
+        self.assertNotContains(respuesta, 'tabindex="0"')
+
+
+class ErroresDeAccionTests(_PanelMixin, TestCase):
+    """Form de una acción inválido: la ficha con 400, lo tipeado y el error junto al campo."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.admin)
+
+    def _contiene(self, respuesta, texto, **extra):
+        self.assertContains(respuesta, texto, status_code=400, **extra)
+
+    def _no_contiene(self, respuesta, texto, **extra):
+        self.assertNotContains(respuesta, texto, status_code=400, **extra)
+
+    def _post(self, nombre, datos):
+        return self.client.post(reverse(f"administracion:{nombre}", args=[self.psicologo.pk]), datos)
+
+    def test_extender_conserva_lo_tipeado_y_liga_el_error(self):
+        respuesta = self._post("extender_prueba", {"cantidad": "7", "unidad": "meses", "confirmar": "on"})
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertTemplateUsed(respuesta, "administracion/profesional.html")
+        self._contiene(
+            respuesta,
+            '<input type="number" name="cantidad" id="extender-cantidad" value="7" min="1" max="180"'
+            ' inputmode="numeric" required aria-describedby="extender-cantidad-ayuda extender-cantidad-error"'
+            ' aria-invalid="true">',
+            html=True,
+        )
+        self._contiene(
+            respuesta,
+            '<div class="field-error" id="extender-cantidad-error" data-para="extender-cantidad">'
+            "Los meses tienen que ser entre 1 y 6.</div>",
+            html=True,
+        )
+        self._contiene(respuesta, '<option value="meses" selected>Meses</option>', html=True)
+        # La casilla marcada se conserva; sin error en ella.
+        self._contiene(respuesta, 'id="extender-confirmar" required checked>')
+        self._no_contiene(respuesta, 'id="extender-confirmar-error"')
+        # Los otros formularios quedan vacíos y sin errores.
+        self._contiene(respuesta, 'class="field-error"', count=1)
+        self._contiene(respuesta, 'id="dar-pro-meses" value="" ')
+        self.assertFalse(AccionAdmin.objects.exists())
+        self.assertFalse(AjustePlan.objects.exists())
+
+    def test_comision_invalida_conserva_el_texto(self):
+        respuesta = self._post("fijar_comision", {"porcentaje": "60,5", "confirmar": "on"})
+        self.assertEqual(respuesta.status_code, 400)
+        self._contiene(respuesta, 'id="fijar-comision" value="60,5"')
+        self._contiene(
+            respuesta,
+            'aria-describedby="fijar-comision-ayuda fijar-comision-error" aria-invalid="true"',
+        )
+        self._contiene(respuesta, 'id="fijar-comision-error" data-para="fijar-comision"')
+        # Sin mensajes sueltos: el error va solo junto al campo.
+        self.assertEqual(_mensajes(respuesta), [])
+
+    def test_sin_confirmar_marca_la_casilla(self):
+        respuesta = self._post("dar_pro", {"meses": "3"})
+        self.assertEqual(respuesta.status_code, 400)
+        self._contiene(respuesta, 'id="dar-pro-meses" value="3"')
+        self._contiene(
+            respuesta,
+            '<input type="checkbox" name="confirmar" id="dar-pro-confirmar" required'
+            ' aria-invalid="true" aria-describedby="dar-pro-confirmar-error">',
+            html=True,
+        )
+        self._contiene(
+            respuesta,
+            '<div class="field-error" id="dar-pro-confirmar-error" data-para="dar-pro-confirmar">'
+            "Para seguir, marcá la casilla de confirmación.</div>",
+            html=True,
+        )
+
+    def test_quitar_sin_confirmar_muestra_el_form_aunque_ya_no_aplique(self):
+        respuesta = self._post("quitar_pro_manual", {})
+        self.assertEqual(respuesta.status_code, 400)
+        self._contiene(respuesta, 'id="quitar-pro-manual-confirmar-error"')
+
+    def test_conserva_los_filtros_de_la_lista(self):
+        volver = f"{self.url}?q=ana"
+        respuesta = self._post("dar_pro", {"meses": "99", "confirmar": "on", "volver": volver})
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertEqual(respuesta.context["volver"], volver)
+        self._contiene(respuesta, f'name="volver" value="{escape(volver)}"')
+
+    def test_no_admin_sigue_siendo_404(self):
+        self.client.force_login(self.psicologo)
+        self.assertEqual(self._post("dar_pro", {"meses": "99"}).status_code, 404)

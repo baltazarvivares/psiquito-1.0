@@ -39,39 +39,39 @@
       </div>
     </form>
 
-    <p class="admin-resumen" aria-live="polite">
+    <p class="admin-resumen">
       <strong>{{ pagina.paginator.count }} profesional{{ pagina.paginator.count|pluralize:"es" }}</strong>{% if busqueda %} que coincide{{ pagina.paginator.count|pluralize:"n" }} con «{{ busqueda }}»{% endif %}{% if estado_filtro %} en estado «{{ etiqueta_filtro }}»{% endif %}{% if pagina.paginator.num_pages > 1 %} · página {{ pagina.number }} de {{ pagina.paginator.num_pages }}{% endif %}
     </p>
 
     {% if filas %}
-      <div class="table-wrap admin-tabla-wrap" role="region" tabindex="0" aria-labelledby="caption-profesionales">
-        <table class="tabla-admin tabla-admin--apilable">
+      <div class="table-wrap admin-tabla-wrap">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
           <caption id="caption-profesionales">
             Profesionales, ordenados por fecha de alta: los más nuevos primero.
           </caption>
-          <thead>
-            <tr>
-              <th scope="col">Nombre</th>
-              <th scope="col">Email</th>
-              <th scope="col">Plan/estado</th>
-              <th scope="col" class="tabla-admin__numero">Alta</th>
-              <th scope="col" class="tabla-admin__numero">Turnos</th>
-              <th scope="col" class="tabla-admin__numero">Pacientes</th>
-              <th scope="col" class="tabla-admin__numero">Comisión</th>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Nombre</th>
+              <th scope="col" role="columnheader">Email</th>
+              <th scope="col" role="columnheader">Plan/estado</th>
+              <th scope="col" role="columnheader" class="tabla-admin__numero">Alta</th>
+              <th scope="col" role="columnheader" class="tabla-admin__numero">Turnos</th>
+              <th scope="col" role="columnheader" class="tabla-admin__numero">Pacientes</th>
+              <th scope="col" role="columnheader" class="tabla-admin__numero">Comisión</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {% for psicologo, estado in filas %}
-              <tr>
-                <th scope="row" data-label="Nombre"><a href="{% url 'administracion:profesional' psicologo.pk %}{{ sufijo_ficha }}">{{ psicologo.first_name }} {{ psicologo.last_name }}</a></th>
-                <td data-label="Email" class="tabla-admin__email">{{ psicologo.email }}</td>
-                <td data-label="Plan/estado">
+              <tr role="row">
+                <th scope="row" role="rowheader" data-label="Nombre"><a href="{% url 'administracion:profesional' psicologo.pk %}{{ sufijo_ficha }}">{{ psicologo.first_name }} {{ psicologo.last_name }}</a></th>
+                <td role="cell" data-label="Email" class="tabla-admin__email">{{ psicologo.email }}</td>
+                <td role="cell" data-label="Plan/estado">
                   {% include "administracion/_estado.html" %}
                 </td>
-                <td data-label="Alta" class="tabla-admin__numero">{{ psicologo.date_joined|date:"d/m/Y" }}</td>
-                <td data-label="Turnos" class="tabla-admin__numero">{{ psicologo.cantidad_turnos }}</td>
-                <td data-label="Pacientes" class="tabla-admin__numero">{{ psicologo.cantidad_pacientes }}</td>
-                <td data-label="Comisión" class="tabla-admin__numero">
+                <td role="cell" data-label="Alta" class="tabla-admin__numero">{{ psicologo.date_joined|date:"d/m/Y" }}</td>
+                <td role="cell" data-label="Turnos" class="tabla-admin__numero">{{ psicologo.cantidad_turnos }}</td>
+                <td role="cell" data-label="Pacientes" class="tabla-admin__numero">{{ psicologo.cantidad_pacientes }}</td>
+                <td role="cell" data-label="Comisión" class="tabla-admin__numero">
                   {{ estado.comision|floatformat:"-2" }}&nbsp;%
                   {% if estado.comision_personalizada %}<span class="estado-admin__detalle secondary-cell">Personalizada</span>{% endif %}
                 </td>
@@ -90,7 +90,7 @@
             {% endif %}
             {% for numero in paginas %}
               {% if numero == elipsis %}
-                <li><span class="paginacion-admin__elipsis" aria-hidden="true">…</span></li>
+                <li aria-hidden="true"><span class="paginacion-admin__elipsis">…</span></li>
               {% elif numero == pagina.number %}
                 <li><a class="paginacion-admin__link" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ numero }}" aria-current="page"><span class="visually-hidden">Página </span>{{ numero }}</a></li>
               {% else %}
