@@ -34,6 +34,7 @@ from .forms import (
     EtiquetaPacienteForm,
     HorarioForm,
     ObraSocialForm,
+    PacienteNuevoForm,
     PerfilPsicologoForm,
     PrecargaBloqueoForm,
     PrecargaTurnoForm,
@@ -49,6 +50,7 @@ from .notificaciones import (
     avisar_cancelacion_paciente,
     avisar_cancelacion_por_profesional,
     avisar_cuenta_creada,
+    avisar_paciente_agregado,
     avisar_pago_para_confirmar,
     avisar_reprogramacion_paciente,
     avisar_reserva_publica,
@@ -103,6 +105,7 @@ from .services import (
     actualizar_slug_agenda,
     anotar_cobro_pagado,
     anotar_pago_en_proceso,
+    agregar_paciente_nuevo,
     asignar_obra_social_paciente,
     cancelar_pendiente_pago_paciente,
     cancelar_serie,
@@ -974,8 +977,9 @@ def eliminar_bloqueo(request, id_bloqueo):
 MENSAJE_SIN_PERMISO_PACIENTES = "No tenés permisos para administrar pacientes."
 
 
-def _render_pacientes(request, psicologo, form=None):
-    """Render the patients page: counts, filtered list and own health insurances."""
+def _render_pacientes(request, psicologo, form=None, form_paciente=None):
+    """Render the patients page: counts, filtered list, "Agregar paciente" and
+    own health insurances."""
     datos = listar_pacientes_psicologo(
         psicologo,
         obra_social=request.GET.get("os", ""),
@@ -987,6 +991,7 @@ def _render_pacientes(request, psicologo, form=None):
         {
             "psicologo": psicologo,
             "form": form or ObraSocialForm(psicologo=psicologo),
+            "form_paciente": form_paciente or PacienteNuevoForm(psicologo=psicologo),
             **datos,
             "conteo": conteo_pacientes_por_obra_social(psicologo),
             "filtro_sin": FILTRO_SIN_OBRA_SOCIAL,
@@ -997,11 +1002,14 @@ def _render_pacientes(request, psicologo, form=None):
 
 @login_required
 def pacientes(request):
-    """List the psychologist's patients and create their own health insurances."""
+    """List the psychologist's patients, add new ones and create their own
+    health insurances."""
     psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
     if denegado:
         return denegado
 
+    if request.method == "POST" and request.POST.get("accion") == ACCION_AGREGAR_PACIENTE:
+        return _agregar_paciente(request, psicologo)
     if request.method == "POST":
         form = ObraSocialForm(request.POST, psicologo=psicologo)
         if form.is_valid():
@@ -1015,6 +1023,40 @@ def pacientes(request):
         return _render_pacientes(request, psicologo, form)
 
     return _render_pacientes(request, psicologo)
+
+
+# POST de la página de pacientes con este "accion": "Agregar paciente" (sin
+# él, el alta de una obra social). Misma URL, así un error vuelve a mostrar
+# la página con los links y el "next" de siempre.
+ACCION_AGREGAR_PACIENTE = "agregar_paciente"
+
+
+def _agregar_paciente(request, psicologo):
+    """Add a NEW patient to the psychologist's roster, without booking a turno.
+
+    Creates the account (no usable password) and emails the patient the link
+    to create it. Errors (email already registered, plan limit...) show the
+    patients page again with the form open.
+    """
+    form = PacienteNuevoForm(request.POST, psicologo=psicologo)
+    if form.is_valid():
+        try:
+            paciente = agregar_paciente_nuevo(
+                psicologo,
+                form.cleaned_data,
+                obra_social=form.cleaned_data.get("obra_social"),
+            )
+        except (CuentaExistente, LimitePacientesAlcanzado, ObraSocialNoDisponible) as exc:
+            form.add_error(None, str(exc))
+        else:
+            avisar_paciente_agregado(psicologo, paciente)
+            messages.success(
+                request,
+                f"Se agregó a {paciente} a tus pacientes. Le enviamos un mail a "
+                f"{paciente.email} para que cree su contraseña.",
+            )
+            return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+    return _render_pacientes(request, psicologo, form_paciente=form)
 
 
 @login_required

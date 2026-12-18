@@ -949,6 +949,36 @@ class EtiquetaPacienteForm(forms.Form):
         )
 
 
+class PacienteNuevoForm(DatosPacienteForm):
+    """"Agregar paciente" of the patients page: a new patient, without a turno.
+
+    The staff data of a new patient (``DatosPacienteForm``) plus, optionally,
+    one of the psychologist's own health insurances. Prefixed ("paciente-")
+    so its fields never clash with the health insurance form of the page.
+    """
+
+    es_reserva_publica = False
+
+    obra_social = forms.ModelChoiceField(
+        label="Obra social",
+        queryset=ObraSocialProfesional.objects.none(),
+        required=False,
+        empty_label="Sin obra social",
+        error_messages={"invalid_choice": MENSAJE_OBRA_SOCIAL_NO_DISPONIBLE},
+    )
+
+    def __init__(self, *args, psicologo, **kwargs):
+        kwargs.setdefault("prefix", "paciente")
+        super().__init__(*args, psicologo=psicologo, **kwargs)
+        # Only this option exists here: the mandatory fields are required
+        # in the HTML too (clean() enforces them anyway).
+        for field_name in self.CAMPOS_OBLIGATORIOS_STAFF:
+            self.fields[field_name].required = True
+        self.fields["obra_social"].queryset = ObraSocialProfesional.objects.filter(
+            psicologo=psicologo
+        )
+
+
 class ReprogramarTurnoForm(forms.Form):
     """New day, time and modality the patient picks to move their appointment.
 

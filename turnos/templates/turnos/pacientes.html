@@ -10,13 +10,48 @@
   <div class="page-header">
     <div>
       <h1>Pacientes</h1>
-      <p class="page-subtitle">Buscá a tus pacientes, mirá sus turnos y organizalos por obra social. Las obras sociales son solo tuyas: tus pacientes y otros profesionales no las ven.</p>
+      <p class="page-subtitle">Buscá a tus pacientes, agregá pacientes nuevos, mirá sus turnos y organizalos por obra social. Las obras sociales son solo tuyas: tus pacientes y otros profesionales no las ven.</p>
     </div>
+    <a href="#agregar-paciente" class="btn btn-primary" data-abrir-panel="agregar-paciente">Agregar paciente</a>
   </div>
 
   {% include "turnos/_nav_psicologo.html" %}
 
   {% load planes_panel %}{% aviso_limite_pacientes %}
+
+  <details class="create-panel" id="agregar-paciente"{% if form_paciente.errors %} open{% endif %}>
+    <summary>
+      <span>Agregar paciente</span>
+      <span class="create-panel__hint">Sin agendarle un turno</span>
+    </summary>
+    <div class="create-panel__body">
+      <form method="post" action="{% url 'turnos:pacientes' %}">
+        {% csrf_token %}
+        <input type="hidden" name="accion" value="agregar_paciente">
+        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+        {% if form_paciente.non_field_errors %}
+          <div class="form-errors" role="alert">{{ form_paciente.non_field_errors }}</div>
+        {% endif %}
+        <div class="form-grid">
+          {% for field in form_paciente %}
+            <div class="field">
+              <label for="{{ field.id_for_label }}">{{ field.label }}{% if not field.field.required %} <span class="secondary-cell">(opcional)</span>{% endif %}</label>
+              {{ field }}
+              {% if field.errors %}
+                <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+        <div class="alert alert--info">
+          Se crea la cuenta del paciente con este mail y le enviamos un mail para que cree su contraseña y pueda ver sus turnos. Después vas a poder elegirlo como "Paciente existente" al agendarle un turno.
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Agregar paciente</button>
+        </div>
+      </form>
+    </div>
+  </details>
 
   <section class="card" aria-labelledby="titulo-buscar">
     <div class="card__header">
@@ -121,7 +156,7 @@
           <p>Revisá cómo está escrito o buscá solo por el apellido. Para ver a todos tus pacientes, tocá <a href="{{ request.path }}">Limpiar búsqueda</a>.</p>
         {% else %}
           <strong>Todavía no tenés pacientes.</strong>
-          <p>Aparecen acá solos cuando les agendás un turno o cuando reservan desde tu agenda online.</p>
+          <p>Agregalos con <a href="#agregar-paciente" data-abrir-panel="agregar-paciente">Agregar paciente</a>, o aparecen acá solos cuando les agendás un turno o cuando reservan desde tu agenda online.</p>
           <p><a href="{% url 'turnos:crear_turno' %}?next={{ request.get_full_path|urlencode }}" class="btn btn-secondary">Agendar un turno</a></p>
         {% endif %}
       </div>

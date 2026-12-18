@@ -798,3 +798,23 @@ if (menusAcciones.length) {
     });
   });
 }
+
+// ---------------------------------------------------------------------------
+// Links que abren un panel desplegable (<details id="...">), p. ej.
+// "Agregar paciente". Sin JS el link solo baja hasta el panel.
+// ---------------------------------------------------------------------------
+document.querySelectorAll("[data-abrir-panel]").forEach((link) => {
+  const panel = document.getElementById(link.dataset.abrirPanel);
+  if (!panel || panel.tagName !== "DETAILS") {
+    return;
+  }
+  link.addEventListener("click", (evento) => {
+    evento.preventDefault();
+    panel.open = true;
+    panel.scrollIntoView({ block: "start" });
+    const campo = panel.querySelector("input:not([type=hidden]), select, textarea");
+    if (campo) {
+      campo.focus({ preventScroll: true });
+    }
+  });
+});

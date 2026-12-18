@@ -478,6 +478,27 @@ def avisar_alta_paciente_por_profesional(turno):
     _programar(asunto, "bienvenida_paciente", contexto, turno.paciente.email, turno.pk)
 
 
+def avisar_paciente_agregado(psicologo, paciente):
+    """Welcome a patient the professional added from "Pacientes", without a turno.
+
+    Only the link to create the password (the account has none). Sent after
+    the commit; an SMTP failure is logged and does not undo the account (the
+    patient can ask for a new link with "Olvidé mi contraseña").
+    """
+    _programar(
+        f"{psicologo} te agregó como paciente en Psiquito",
+        "alta_paciente_profesional",
+        {
+            "paciente": paciente,
+            "psicologo": psicologo,
+            "url_definir_contrasena": url_definir_contrasena(paciente),
+            "url_recuperar": url_absoluta(reverse("usuarios:password_reset")),
+        },
+        paciente.email,
+        None,
+    )
+
+
 def avisar_pago_para_confirmar(turno):
     """Ask the patient to pay a "cobrar para confirmar" appointment to confirm it.
 
