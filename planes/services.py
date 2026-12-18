@@ -4,6 +4,11 @@
   cobros a pacientes y hasta ``PLAN_GRATIS_MAX_PACIENTES`` pacientes en la
   cartera (``Psicologo.pacientes``).
 - Pro: comisión ``PLAN_PRO_COMISION_PORCENTAJE`` y pacientes ilimitados.
+  Se es Pro con una suscripción autorizada en Mercado Pago o con un
+  beneficio vigente que dio el administrador (``AjustePlan``: prueba
+  extendida o Pro sin cargo, ``beneficio_vigente``). El administrador
+  también puede fijar una comisión propia para un profesional, que pisa la
+  del plan (``comision_porcentaje_de``).
 
 Pasar de Pro a Gratis no quita pacientes: los conserva todos, pero no puede
 agregar nuevos mientras tenga el máximo o más (puede quitar pacientes).
@@ -36,7 +41,7 @@ from turnos.models import Paciente, Psicologo, Turno
 
 from . import mp
 from .cotizacion import cotizacion_para_cobrar, cotizacion_vigente, precio_pro_ars
-from .models import EventoSuscripcion, Suscripcion
+from .models import AjustePlan, EventoSuscripcion, Suscripcion
 from .notificaciones import (
     AVISO_COBRO_RECHAZADO,
     AVISO_PRO_ACTIVADO,
@@ -78,26 +83,89 @@ class LimitePacientesAlcanzado(Exception):
         super().__init__(mensaje or mensaje_limite_pacientes())
 
 
-def plan_de(psicologo):
-    """``PLAN_PRO`` with an authorized subscription (free trial included), else ``PLAN_GRATIS``.
+# Beneficios que da el administrador (``AjustePlan``).
+BENEFICIO_PRUEBA = "prueba"
+BENEFICIO_PRO = "pro"
 
-    Pending, paused or cancelled subscriptions are Free.
+
+@dataclass(frozen=True)
+class Beneficio:
+    """A current benefit: ``tipo`` (``BENEFICIO_*``) until ``hasta``."""
+
+    tipo: str
+    hasta: object  # datetime
+
+    @property
+    def es_prueba(self):
+        return self.tipo == BENEFICIO_PRUEBA
+
+
+def _ajuste_de(psicologo):
+    """The psychologist's ``AjustePlan`` or ``None`` (one query, never cached)."""
+    return AjustePlan.objects.filter(psicologo_id=psicologo.pk).first()
+
+
+def _beneficio_del_ajuste(ajuste, ahora):
+    """``Beneficio`` in force according to ``ajuste`` (no queries), or ``None``.
+
+    Free Pro wins over an extended trial when both are in force (it is
+    shown as Pro; when it ends, the trial is shown if still in force).
     """
-    pro = Suscripcion.objects.filter(
+    if ajuste is None:
+        return None
+    if ajuste.pro_regalado_hasta and ajuste.pro_regalado_hasta > ahora:
+        return Beneficio(BENEFICIO_PRO, ajuste.pro_regalado_hasta)
+    if ajuste.prueba_extendida_hasta and ajuste.prueba_extendida_hasta > ahora:
+        return Beneficio(BENEFICIO_PRUEBA, ajuste.prueba_extendida_hasta)
+    return None
+
+
+def beneficio_vigente(psicologo, ahora=None):
+    """The administrator's benefit in force (``Beneficio``) or ``None`` (one query)."""
+    return _beneficio_del_ajuste(_ajuste_de(psicologo), ahora or timezone.now())
+
+
+def _tiene_suscripcion_autorizada(psicologo):
+    return Suscripcion.objects.filter(
         psicologo_id=psicologo.pk, estado=Suscripcion.ESTADO_AUTORIZADA
     ).exists()
-    return PLAN_PRO if pro else PLAN_GRATIS
+
+
+def plan_de(psicologo, ahora=None):
+    """``PLAN_PRO`` with an authorized subscription (free trial included) or a benefit in force.
+
+    Pending, paused or cancelled subscriptions are Free. The benefit
+    (``beneficio_vigente``) is only looked up without an authorized
+    subscription: at most two queries.
+    """
+    if _tiene_suscripcion_autorizada(psicologo) or beneficio_vigente(psicologo, ahora):
+        return PLAN_PRO
+    return PLAN_GRATIS
 
 
 def es_pro(psicologo):
     return plan_de(psicologo) == PLAN_PRO
 
 
-def comision_porcentaje_de(psicologo):
-    """Psiquito's fee percentage (Decimal) for the psychologist's current plan."""
-    if es_pro(psicologo):
+def _comision_del_plan(pro):
+    if pro:
         return Decimal(settings.PLAN_PRO_COMISION_PORCENTAJE)
     return Decimal(settings.PLAN_GRATIS_COMISION_PORCENTAJE)
+
+
+def comision_porcentaje_de(psicologo, ahora=None):
+    """Psiquito's fee percentage (Decimal) for the psychologist right now.
+
+    The administrator's fixed one (``AjustePlan.comision_porcentaje``) when
+    set; otherwise the current plan's. At most two queries.
+    """
+    ajuste = _ajuste_de(psicologo)
+    if ajuste is not None and ajuste.comision_porcentaje is not None:
+        return Decimal(ajuste.comision_porcentaje)
+    pro = _beneficio_del_ajuste(ajuste, ahora or timezone.now()) is not None or (
+        _tiene_suscripcion_autorizada(psicologo)
+    )
+    return _comision_del_plan(pro)
 
 
 def max_pacientes_de(psicologo):
@@ -1146,44 +1214,67 @@ def init_point_valido(url):
     return any(host == base or host.endswith(f".{base}") for base in HOSTS_INIT_POINT)
 
 
+def _en_prueba(suscripcion, ahora):
+    """Free trial in progress: authorized with trial and no charge yet.
+
+    The first charge is on ``proximo_cobro``.
+    """
+    return bool(
+        suscripcion.estado == Suscripcion.ESTADO_AUTORIZADA
+        and suscripcion.con_prueba_gratis
+        and not suscripcion.ultimo_cobro_estado
+        and suscripcion.proximo_cobro
+        and suscripcion.proximo_cobro > ahora
+    )
+
+
 def resumen_plan(psicologo, ahora=None):
     """Everything the plans screen shows about the psychologist (a dict).
 
     ``suscripcion`` is the current one or, if none, the latest (possibly
     cancelled) for history. ``cotizacion`` is ``None`` when there is no
     recent one (``cotizacion_para_cobrar``): no price in pesos is shown and
-    Pro cannot be started.
+    Pro cannot be started. ``es_pro`` / ``plan`` / ``max_pacientes`` /
+    ``comision`` include the administrator's benefit and fixed fee;
+    ``pro_por_suscripcion`` is Pro because of the MP subscription alone (a
+    benefit never blocks subscribing nor changes anything in MP).
     """
     ahora = ahora or timezone.now()
     suscripcion = suscripcion_vigente_de(psicologo) or (
         Suscripcion.objects.filter(psicologo_id=psicologo.pk).first()
     )
-    es_pro = suscripcion is not None and suscripcion.estado == Suscripcion.ESTADO_AUTORIZADA
-    cotizacion = cotizacion_para_cobrar()
-    # Prueba gratis en curso: autorizada con prueba y sin ningún cobro todavía
-    # (el primero es en ``proximo_cobro``).
-    en_prueba = bool(
-        es_pro
-        and suscripcion.con_prueba_gratis
-        and not suscripcion.ultimo_cobro_estado
-        and suscripcion.proximo_cobro
-        and suscripcion.proximo_cobro > ahora
+    pro_por_suscripcion = (
+        suscripcion is not None and suscripcion.estado == Suscripcion.ESTADO_AUTORIZADA
     )
+    ajuste = _ajuste_de(psicologo)
+    beneficio = _beneficio_del_ajuste(ajuste, ahora)
+    es_pro = pro_por_suscripcion or beneficio is not None
+    comision_personalizada = ajuste is not None and ajuste.comision_porcentaje is not None
+    cotizacion = cotizacion_para_cobrar()
     maximo = settings.PLAN_GRATIS_MAX_PACIENTES
     return {
         "plan": PLAN_PRO if es_pro else PLAN_GRATIS,
         "es_pro": es_pro,
+        # Pro por la suscripción de MP (con o sin beneficio además).
+        "pro_por_suscripcion": pro_por_suscripcion,
+        # Beneficio del administrador en vigor (``Beneficio``: tipo y hasta).
+        "beneficio": beneficio,
         "pacientes": cantidad_pacientes(psicologo),
         "max_pacientes": None if es_pro else maximo,
         "max_pacientes_gratis": maximo,
-        "comision": comision_porcentaje_de(psicologo),
+        "comision": (
+            Decimal(ajuste.comision_porcentaje)
+            if comision_personalizada
+            else _comision_del_plan(es_pro)
+        ),
+        "comision_personalizada": comision_personalizada,
         "comision_gratis": Decimal(settings.PLAN_GRATIS_COMISION_PORCENTAJE),
         "comision_pro": Decimal(settings.PLAN_PRO_COMISION_PORCENTAJE),
         "suscripcion": suscripcion,
         "vigente": suscripcion is not None
         and suscripcion.estado in Suscripcion.ESTADOS_VIGENTES,
-        "en_prueba": en_prueba,
-        "cobro_rechazado": es_pro
+        "en_prueba": pro_por_suscripcion and _en_prueba(suscripcion, ahora),
+        "cobro_rechazado": pro_por_suscripcion
         and suscripcion.ultimo_cobro_estado == Suscripcion.COBRO_RECHAZADO,
         "cotizacion": cotizacion,
         "precio_pro_usd": settings.PLAN_PRO_PRECIO_USD,
@@ -1255,3 +1346,133 @@ def cobro_pro_rechazado(psicologo):
         estado=Suscripcion.ESTADO_AUTORIZADA,
         ultimo_cobro_estado=Suscripcion.COBRO_RECHAZADO,
     ).exists()
+
+
+# --- Estado del plan para el panel del administrador ---
+
+ESTADO_ADMIN_GRATIS = "gratis"
+ESTADO_ADMIN_PRUEBA = "prueba"
+ESTADO_ADMIN_PRO = "pro"
+ESTADO_ADMIN_VENCIDO = "vencido"
+ETIQUETAS_ESTADO_ADMIN = {
+    ESTADO_ADMIN_GRATIS: "Gratis",
+    ESTADO_ADMIN_PRUEBA: "Prueba",
+    ESTADO_ADMIN_PRO: "Pro",
+    ESTADO_ADMIN_VENCIDO: "Vencido",
+}
+
+
+@dataclass(frozen=True)
+class EstadoAdmin:
+    """A psychologist's plan as the administrator sees it.
+
+    - ``estado``: ``ESTADO_ADMIN_*``.
+    - ``hasta``: end of the trial or of the free Pro (``None`` for a paid
+      subscription, which renews, or when not Pro).
+    - ``sin_cargo``: it comes from an administrator's benefit.
+    - ``vencio_en``: when it stopped being Pro ("vencido"), if known.
+    - ``cobro_rechazado``: Pro by subscription and its last charge was
+      rejected (an indicator, not another status).
+    - ``comision`` / ``comision_personalizada``: the effective fee (the same
+      as ``comision_porcentaje_de``) and whether it is the fixed one.
+    """
+
+    estado: str
+    comision: Decimal
+    comision_personalizada: bool = False
+    hasta: object = None
+    sin_cargo: bool = False
+    vencio_en: object = None
+    cobro_rechazado: bool = False
+
+    @property
+    def etiqueta(self):
+        return ETIQUETAS_ESTADO_ADMIN[self.estado]
+
+
+def _fue_autorizada(suscripcion):
+    """Same rule as ``uso_prueba_gratis``, on an already loaded subscription."""
+    return bool(
+        suscripcion.autorizada_en
+        or suscripcion.ultimo_cobro_en
+        or suscripcion.ultimo_cobro_estado
+    )
+
+
+def _calcular_estado_admin(suscripciones, ajuste, ahora):
+    """``EstadoAdmin`` from loaded data (no queries).
+
+    Priority when several apply: a paid subscription (authorized, out of
+    its trial) > free Pro > subscription in its trial / extended trial
+    (the later end is shown) > "vencido" (was Pro once: a subscription
+    authorized at some point or a benefit that ended) > "gratis".
+    """
+    autorizada = next(
+        (s for s in suscripciones if s.estado == Suscripcion.ESTADO_AUTORIZADA), None
+    )
+    beneficio = _beneficio_del_ajuste(ajuste, ahora)
+    personalizada = ajuste is not None and ajuste.comision_porcentaje is not None
+    cobro_rechazado = (
+        autorizada is not None
+        and autorizada.ultimo_cobro_estado == Suscripcion.COBRO_RECHAZADO
+    )
+    datos = {"cobro_rechazado": cobro_rechazado, "comision_personalizada": personalizada}
+
+    if autorizada is not None and not _en_prueba(autorizada, ahora):
+        datos.update(estado=ESTADO_ADMIN_PRO)
+    elif beneficio is not None and beneficio.tipo == BENEFICIO_PRO:
+        datos.update(estado=ESTADO_ADMIN_PRO, hasta=beneficio.hasta, sin_cargo=True)
+    elif autorizada is not None:
+        hasta = autorizada.proximo_cobro
+        sin_cargo = False
+        if beneficio is not None and beneficio.hasta > hasta:
+            hasta, sin_cargo = beneficio.hasta, True
+        datos.update(estado=ESTADO_ADMIN_PRUEBA, hasta=hasta, sin_cargo=sin_cargo)
+    elif beneficio is not None:
+        datos.update(estado=ESTADO_ADMIN_PRUEBA, hasta=beneficio.hasta, sin_cargo=True)
+    else:
+        fechas_fin = [
+            s.cancelada_en for s in suscripciones if _fue_autorizada(s) and s.cancelada_en
+        ]
+        fue_pro = any(_fue_autorizada(s) for s in suscripciones)
+        if ajuste is not None:
+            for fin in (ajuste.prueba_extendida_hasta, ajuste.pro_regalado_hasta):
+                if fin is not None:  # ya pasó: si no, habría beneficio vigente
+                    fue_pro = True
+                    fechas_fin.append(fin)
+        if fue_pro:
+            datos.update(
+                estado=ESTADO_ADMIN_VENCIDO, vencio_en=max(fechas_fin, default=None)
+            )
+        else:
+            datos.update(estado=ESTADO_ADMIN_GRATIS)
+
+    pro = datos["estado"] in (ESTADO_ADMIN_PRO, ESTADO_ADMIN_PRUEBA)
+    datos["comision"] = (
+        Decimal(ajuste.comision_porcentaje) if personalizada else _comision_del_plan(pro)
+    )
+    return EstadoAdmin(**datos)
+
+
+def con_datos_de_plan(psicologos):
+    """``psicologos`` (a queryset) with what ``estado_admin`` needs preloaded.
+
+    ``select_related`` of the ``AjustePlan`` and ``prefetch_related`` of the
+    subscriptions: the status of a whole page costs one extra query.
+    """
+    return psicologos.select_related("ajuste_plan").prefetch_related("suscripciones")
+
+
+def estado_admin(psicologo, ahora=None):
+    """``EstadoAdmin`` of ``psicologo``.
+
+    Without queries if it comes from ``con_datos_de_plan``; otherwise two
+    (subscriptions and ``AjustePlan``, which get cached on the instance).
+    """
+    try:
+        ajuste = psicologo.ajuste_plan
+    except AjustePlan.DoesNotExist:
+        ajuste = None
+    return _calcular_estado_admin(
+        list(psicologo.suscripciones.all()), ajuste, ahora or timezone.now()
+    )

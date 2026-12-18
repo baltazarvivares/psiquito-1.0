@@ -97,6 +97,7 @@ INSTALLED_APPS = [
     'usuarios',
     'pagos',
     'planes',
+    'administracion',
 ]
 
 MIDDLEWARE = [
@@ -157,6 +158,9 @@ DATABASES = {
             "DB_CONN_MAX_AGE", os.getenv("DB_CONN_MAX_AGE", "60"), minimo=0
         ),
         "CONN_HEALTH_CHECKS": True,
+        # Permite usar otra base de test (DB_TEST_NAME) para correr suites en
+        # paralelo; vacío = la de Django (test_<DB_NAME>).
+        "TEST": {"NAME": os.getenv("DB_TEST_NAME", "").strip() or None},
     }
 }
 
@@ -463,6 +467,11 @@ LOGGING = {
 }
 
 AUTH_USER_MODEL = 'turnos.Persona'
+
+# Panel del administrador del sitio (/administracion/): un único
+# administrador, la cuenta activa con este email (sin distinguir mayúsculas).
+# Vacío = panel deshabilitado (responde 404 a todos).
+PANEL_ADMIN_EMAIL = os.getenv("PANEL_ADMIN_EMAIL", "").strip().lower()
 
 # Inicio de sesión por email (también en el admin), no por nombre de usuario.
 AUTHENTICATION_BACKENDS = ["usuarios.backends.EmailBackend"]

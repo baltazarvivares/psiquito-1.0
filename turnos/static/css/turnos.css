@@ -3574,3 +3574,20 @@ form fieldset.field legend {
   border: 1px dashed var(--borde-campo);
   cursor: not-allowed;
 }
+
+/* ---------- Panel del administrador ---------- */
+
+/* El nombre del profesional es el encabezado de cada fila: se ve como una
+   celda destacada, no como un encabezado de columna. */
+.tabla-admin th[scope="row"] {
+  font-size: var(--texto-base);
+  font-weight: 600;
+  color: var(--texto);
+  padding: var(--esp-4) var(--esp-3);
+  border-bottom: 1px solid var(--borde);
+  vertical-align: top;
+}
+
+.tabla-admin tbody tr:last-child th {
+  border-bottom: none;
+}

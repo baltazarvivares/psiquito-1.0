@@ -48,9 +48,15 @@
         <dt>Pacientes</dt>
         <dd>{% if resumen.max_pacientes %}{{ resumen.pacientes }} de {{ resumen.max_pacientes }}{% else %}{{ resumen.pacientes }} (ilimitados){% endif %}</dd>
       </div>
+      {% if resumen.beneficio %}
+        <div>
+          <dt>{% if resumen.beneficio.es_prueba %}Prueba gratis{% else %}Pro sin cargo{% endif %}</dt>
+          <dd><span aria-hidden="true">★</span> {% if resumen.beneficio.es_prueba %}Prueba gratis extendida hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }}{% else %}Tenés Pro sin cargo hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }}{% endif %}</dd>
+        </div>
+      {% endif %}
       <div>
         <dt>Comisión de Psiquito</dt>
-        <dd>{{ resumen.comision|floatformat:"-2" }}% de cada cobro online</dd>
+        <dd>{{ resumen.comision|floatformat:"-2" }}% de cada cobro online{% if resumen.comision_personalizada %} (comisión especial para tu cuenta){% endif %}</dd>
       </div>
       {% if s %}
         <div>
@@ -133,9 +139,12 @@
           {% if resumen.prueba_disponible %}<li>El primer mes es gratis</li>{% endif %}
           <li>Se paga con Mercado Pago y cancelás cuando quieras</li>
         </ul>
-        {% if resumen.es_pro %}
+        {% if resumen.pro_por_suscripcion %}
           <p class="secondary-cell">Es tu plan actual.</p>
         {% elif not pendiente %}
+          {% if resumen.beneficio %}
+            <p class="secondary-cell">Tenés Pro sin cargo hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }}. Si querés seguir en Pro después, podés suscribirte: la suscripción de Mercado Pago corre por separado desde que la autorizás.</p>
+          {% endif %}
           {% if not resumen.mp_habilitado %}
             <p class="secondary-cell" id="pro-no-disponible">La suscripción al plan Pro todavía no está disponible en este sitio.</p>
             <div class="form-actions">
@@ -161,9 +170,13 @@
   {# ---------------- Cancelar ---------------- #}
   {% if resumen.vigente %}
     <section class="card zona-peligro" aria-labelledby="titulo-cancelar">
-      <h2 class="card__title" id="titulo-cancelar">{% if resumen.es_pro %}Cancelar Pro{% else %}Cancelar la suscripción{% endif %}</h2>
-      {% if resumen.es_pro %}
-        <p>Si cancelás, tu cuenta vuelve al plan Gratis en el momento{% if resumen.en_prueba %} (también se termina el mes de prueba){% endif %}:</p>
+      <h2 class="card__title" id="titulo-cancelar">{% if resumen.pro_por_suscripcion %}Cancelar Pro{% else %}Cancelar la suscripción{% endif %}</h2>
+      {% if resumen.pro_por_suscripcion %}
+        {% if resumen.beneficio %}
+          <p>Si cancelás, seguís con Pro sin cargo hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }} y después tu cuenta pasa al plan Gratis:</p>
+        {% else %}
+          <p>Si cancelás, tu cuenta vuelve al plan Gratis en el momento{% if resumen.en_prueba %} (también se termina el mes de prueba){% endif %}:</p>
+        {% endif %}
         <ul>
           <li>Conservás todos tus pacientes y tus turnos.</li>
           <li>Psiquito cobra una comisión del {{ resumen.comision_gratis|floatformat:"-2" }}% sobre los cobros online.</li>
@@ -171,10 +184,10 @@
           <li>Mercado Pago no te cobra más cuotas.</li>
         </ul>
       {% else %}
-        <p>Tu cuenta ya está en el plan Gratis. Cancelando la suscripción, Mercado Pago no la va a poder activar ni cobrar.</p>
+        <p>{% if resumen.beneficio %}Tu suscripción no está activa (tenés Pro sin cargo hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }}).{% else %}Tu cuenta ya está en el plan Gratis.{% endif %} Cancelando la suscripción, Mercado Pago no la va a poder activar ni cobrar.</p>
       {% endif %}
       <details class="create-panel">
-        <summary>{% if resumen.es_pro %}Cancelar mi plan Pro{% else %}Cancelar la suscripción{% endif %}</summary>
+        <summary>{% if resumen.pro_por_suscripcion %}Cancelar mi plan Pro{% else %}Cancelar la suscripción{% endif %}</summary>
         <div class="create-panel__body">
           <form method="post" action="{% url 'planes:cancelar_pro' %}" novalidate>
             {% csrf_token %}
@@ -187,7 +200,7 @@
               </div>
             {% endwith %}
             <div class="form-actions">
-              <button type="submit" class="btn btn-danger">{% if resumen.es_pro %}Cancelar Pro{% else %}Cancelar la suscripción{% endif %}</button>
+              <button type="submit" class="btn btn-danger">{% if resumen.pro_por_suscripcion %}Cancelar Pro{% else %}Cancelar la suscripción{% endif %}</button>
             </div>
           </form>
         </div>

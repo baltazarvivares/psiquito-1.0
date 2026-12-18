@@ -1,0 +1,41 @@
+"""Acceso al panel del administrador del sitio.
+
+Hay un único administrador: la cuenta activa cuyo email coincide (sin
+distinguir mayúsculas) con ``settings.PANEL_ADMIN_EMAIL``. Con el setting
+vacío el panel está deshabilitado.
+"""
+
+from functools import wraps
+
+from django.conf import settings
+from django.contrib.auth.views import redirect_to_login
+from django.http import Http404
+
+
+def es_admin_panel(usuario):
+    """Whether ``usuario`` is the site administrator (``PANEL_ADMIN_EMAIL``)."""
+    email_admin = (settings.PANEL_ADMIN_EMAIL or "").strip().lower()
+    return bool(
+        email_admin
+        and usuario.is_authenticated
+        and usuario.is_active
+        and (usuario.email or "").strip().lower() == email_admin
+    )
+
+
+def admin_requerido(vista):
+    """Only the administrator gets in.
+
+    Anonymous: redirect to the login. Anyone else logged in, or the panel
+    disabled: 404, so the panel's existence is not revealed.
+    """
+
+    @wraps(vista)
+    def envoltura(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect_to_login(request.get_full_path())
+        if not es_admin_panel(request.user):
+            raise Http404
+        return vista(request, *args, **kwargs)
+
+    return envoltura

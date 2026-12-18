@@ -10,6 +10,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.http import HttpResponseForbidden, HttpResponseRedirect
 from django.shortcuts import redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
 from . import services
@@ -21,6 +22,10 @@ logger = logging.getLogger("planes")
 MENSAJE_SOLO_PROFESIONALES = "Esta sección es solo para profesionales."
 MENSAJE_PRO_CANCELADO = (
     "Cancelaste tu suscripción: tu cuenta volvió al plan Gratis y conservás todos tus pacientes."
+)
+MENSAJE_PRO_CANCELADO_CON_BENEFICIO = (
+    "Cancelaste tu suscripción: Mercado Pago no te cobra más cuotas y seguís con Pro "
+    "sin cargo hasta el {hasta:%d/%m/%Y}."
 )
 MENSAJE_PENDIENTE_CANCELADA = "Cancelaste la suscripción pendiente al plan Pro."
 
@@ -105,5 +110,12 @@ def cancelar_pro(request):
         messages.error(request, str(exc))
         return redirect("planes:planes")
     era_pro = suscripcion.autorizada_en is not None
-    messages.success(request, MENSAJE_PRO_CANCELADO if era_pro else MENSAJE_PENDIENTE_CANCELADA)
+    beneficio = services.beneficio_vigente(psicologo) if era_pro else None
+    if beneficio is not None:
+        hasta = timezone.localtime(beneficio.hasta)
+        messages.success(request, MENSAJE_PRO_CANCELADO_CON_BENEFICIO.format(hasta=hasta))
+    else:
+        messages.success(
+            request, MENSAJE_PRO_CANCELADO if era_pro else MENSAJE_PENDIENTE_CANCELADA
+        )
     return redirect("planes:planes")

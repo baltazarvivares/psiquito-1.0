@@ -1,0 +1,119 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Profesionales · Administración · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Administración</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Profesionales</h1>
+      <p class="page-subtitle">Las cuentas de profesionales, su plan y su actividad. De los pacientes solo se muestran cantidades.</p>
+    </div>
+  </div>
+
+  <section class="card" aria-labelledby="titulo-profesionales">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-profesionales">Cuentas de profesionales</h2>
+    </div>
+
+    <form method="get" action="{{ request.path }}" class="filters-bar" role="search" aria-label="Buscar profesionales" novalidate>
+      {% with field=form.q %}
+        <div class="field">
+          <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+          {{ field }}
+          {% if field.errors %}
+            <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+          {% endif %}
+        </div>
+      {% endwith %}
+      <div class="form-actions form-actions--en-linea">
+        <button type="submit" class="btn btn-primary">Buscar</button>
+        {% if busqueda %}
+          <a href="{{ request.path }}" class="btn btn-secondary">Ver todos</a>
+        {% endif %}
+      </div>
+    </form>
+
+    {% if filas %}
+      <div class="table-wrap" role="region" tabindex="0" aria-labelledby="caption-profesionales">
+        <table class="tabla-admin">
+          <caption id="caption-profesionales">
+            Profesionales{% if busqueda %} que coinciden con «{{ busqueda }}»{% endif %}: {{ pagina.paginator.count }} en total{% if pagina.paginator.num_pages > 1 %}, página {{ pagina.number }} de {{ pagina.paginator.num_pages }}{% endif %}. Ordenados por fecha de alta, los más nuevos primero.
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Profesional</th>
+              <th scope="col">Email</th>
+              <th scope="col">Plan</th>
+              <th scope="col">Comisión</th>
+              <th scope="col">Alta</th>
+              <th scope="col">Turnos</th>
+              <th scope="col">Pacientes</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for psicologo, estado in filas %}
+              <tr>
+                <th scope="row" data-label="Profesional">{{ psicologo.first_name }} {{ psicologo.last_name }}</th>
+                <td data-label="Email">{{ psicologo.email }}</td>
+                <td data-label="Plan">
+                  {% if estado.estado == "pro" %}
+                    <span class="badge badge--confirmado"><span aria-hidden="true">★</span> {{ estado.etiqueta }}</span>
+                  {% elif estado.estado == "prueba" %}
+                    <span class="badge badge--realizado">{{ estado.etiqueta }}</span>
+                  {% elif estado.estado == "vencido" %}
+                    <span class="badge badge--cancelado">{{ estado.etiqueta }}</span>
+                  {% else %}
+                    <span class="badge badge--modalidad">{{ estado.etiqueta }}</span>
+                  {% endif %}
+                  {% if estado.cobro_rechazado %}
+                    <span class="badge badge--ausente"><span aria-hidden="true">⚠</span> Cobro rechazado</span>
+                  {% endif %}
+                  <div class="secondary-cell">
+                    {% if estado.hasta %}
+                      {% if estado.sin_cargo %}Sin cargo, hasta{% else %}Hasta{% endif %} el {{ estado.hasta|date:"d/m/Y" }}
+                    {% elif estado.estado == "pro" %}
+                      Suscripción paga
+                    {% elif estado.vencio_en %}
+                      Desde el {{ estado.vencio_en|date:"d/m/Y" }}
+                    {% endif %}
+                  </div>
+                </td>
+                <td data-label="Comisión">
+                  {{ estado.comision|floatformat:"-2" }}%
+                  {% if estado.comision_personalizada %}<div class="secondary-cell">Personalizada</div>{% endif %}
+                </td>
+                <td data-label="Alta">{{ psicologo.date_joined|date:"d/m/Y" }}</td>
+                <td data-label="Turnos">{{ psicologo.cantidad_turnos }}</td>
+                <td data-label="Pacientes">{{ psicologo.cantidad_pacientes }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      {% if pagina.paginator.num_pages > 1 %}
+        <nav class="paginacion" aria-label="Páginas de profesionales">
+          {% if pagina.has_previous %}
+            <a class="btn btn-secondary" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ pagina.previous_page_number }}" rel="prev">← Anterior</a>
+          {% endif %}
+          <span class="paginacion__actual" aria-current="page">Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}</span>
+          {% if pagina.has_next %}
+            <a class="btn btn-secondary" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ pagina.next_page_number }}" rel="next">Siguiente →</a>
+          {% endif %}
+        </nav>
+      {% endif %}
+    {% else %}
+      <div class="empty-state" role="status">
+        {% if busqueda %}
+          <strong>No hay profesionales que coincidan con «{{ busqueda }}».</strong>
+        {% else %}
+          <strong>Todavía no hay profesionales registrados.</strong>
+        {% endif %}
+      </div>
+    {% endif %}
+  </section>
+{% endblock %}
