@@ -2788,11 +2788,21 @@ class BeneficioAdminTests(_AjusteMixin, _PlanesMixin, TestCase):
             comision_porcentaje_de(self.psicologo)
 
     def test_comision_fuera_de_rango_no_se_guarda(self):
-        with self.assertRaises(IntegrityError), transaction.atomic():
-            self._ajuste(comision_porcentaje=Decimal("100.01"))
-        with self.assertRaises(IntegrityError), transaction.atomic():
-            self._ajuste(comision_porcentaje=Decimal("-1"))
-        self._ajuste(comision_porcentaje=Decimal("100"))
+        for valor in ("50.01", "100", "-1"):
+            with self.subTest(valor=valor):
+                with self.assertRaises(IntegrityError), transaction.atomic():
+                    self._ajuste(comision_porcentaje=Decimal(valor))
+        self._ajuste(comision_porcentaje=Decimal("50"))
+        self._ajuste(comision_porcentaje=Decimal("0"))
+
+    def test_validadores_de_la_comision_0_a_50(self):
+        from django.core.exceptions import ValidationError
+
+        ajuste = AjustePlan(psicologo=self.psicologo, comision_porcentaje=Decimal("50.01"))
+        with self.assertRaises(ValidationError):
+            ajuste.full_clean()
+        ajuste.comision_porcentaje = Decimal("50")
+        ajuste.full_clean()
 
     def test_accion_admin_protege_al_psicologo(self):
         from django.db.models.deletion import ProtectedError
@@ -2863,11 +2873,14 @@ class EstadoAdminTests(_AjusteMixin, _PlanesMixin, TestCase):
         self.assertEqual(estado.estado, services.ESTADO_ADMIN_PRO)
         self.assertTrue(estado.cobro_rechazado)
 
-    def test_pro_regalado(self):
+    def test_pro_manual(self):
         hasta = self.ahora + timedelta(days=90)
         self._ajuste(pro_regalado_hasta=hasta)
         estado = self._estado()
-        self.assertEqual(estado.estado, services.ESTADO_ADMIN_PRO)
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_PRO_MANUAL)
+        self.assertEqual(estado.etiqueta, "Pro manual")
+        self.assertEqual(estado.icono, "✦")
+        self.assertEqual(estado.comision, Decimal("0.00"))
         self.assertEqual(estado.hasta, hasta)
         self.assertTrue(estado.sin_cargo)
 
@@ -2879,9 +2892,37 @@ class EstadoAdminTests(_AjusteMixin, _PlanesMixin, TestCase):
             cancelada_en=cancelada_en,
         )
         estado = self._estado()
-        self.assertEqual(estado.estado, services.ESTADO_ADMIN_VENCIDO)
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_CANCELADO)
+        self.assertEqual(estado.etiqueta, "Cancelado")
+        self.assertEqual(estado.icono, "✕")
         self.assertEqual(estado.vencio_en, cancelada_en)
         self.assertEqual(estado.comision, Decimal("3.00"))
+
+    def test_pro_manual_con_suscripcion_paga_es_pro(self):
+        self._ajuste(pro_regalado_hasta=self.ahora + timedelta(days=30))
+        self._suscripcion(
+            autorizada_en=self.ahora - timedelta(days=40),
+            ultimo_cobro_estado=Suscripcion.COBRO_APROBADO,
+        )
+        self.assertEqual(self._estado().estado, services.ESTADO_ADMIN_PRO)
+
+    def test_pro_manual_gana_a_la_prueba_de_mp(self):
+        self._ajuste(pro_regalado_hasta=self.ahora + timedelta(days=5))
+        self._suscripcion(
+            con_prueba_gratis=True, autorizada_en=self.ahora,
+            proximo_cobro=self.ahora + timedelta(days=20),
+        )
+        self.assertEqual(self._estado().estado, services.ESTADO_ADMIN_PRO_MANUAL)
+
+    def test_etiquetas_e_iconos(self):
+        self.assertEqual(
+            list(services.ETIQUETAS_ESTADO_ADMIN.values()),
+            ["Gratis", "Prueba", "Pro", "Pro manual", "Vencido/pausado", "Cancelado"],
+        )
+        self.assertEqual(
+            list(services.ICONOS_ESTADO_ADMIN.values()), ["○", "◷", "★", "✦", "⏸", "✕"]
+        )
+        self.assertEqual(self._estado().icono, "○")
 
     def test_vencido_por_beneficio_vencido(self):
         fin = self.ahora - timedelta(days=1)
@@ -2911,7 +2952,7 @@ class EstadoAdminTests(_AjusteMixin, _PlanesMixin, TestCase):
                 if campos:
                     self._ajuste(**campos)
                 estado = self._estado()
-                es_pro = estado.estado in (services.ESTADO_ADMIN_PRO, services.ESTADO_ADMIN_PRUEBA)
+                es_pro = estado.estado in services.ESTADOS_ADMIN_PRO
                 self.assertEqual(es_pro, plan_de(self.psicologo, self.ahora) == PLAN_PRO)
                 self.assertEqual(
                     estado.comision, comision_porcentaje_de(self.psicologo, self.ahora)
@@ -3074,9 +3115,13 @@ class MotivoVencidoTests(_AjusteMixin, _PlanesMixin, TestCase):
             Suscripcion.ESTADO_CANCELADA, autorizada_en=self.ahora - timedelta(days=90),
             cancelada_en=self.ahora - timedelta(days=10),
         )
-        self.assertEqual(self._estado().texto_vencido, "Pro cancelado")
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_CANCELADO)
+        self.assertEqual(estado.texto_vencido, "Pro cancelado")
         self._ajuste(pro_regalado_hasta=self.ahora - timedelta(days=2))
         estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_VENCIDO)
+        self.assertEqual(estado.etiqueta, "Vencido/pausado")
         self.assertEqual(estado.motivo_vencido, services.VENCIDO_BENEFICIO)
         self.assertEqual(estado.texto_vencido, "Beneficio vencido")
         self.assertEqual(estado.vencio_en, self.ahora - timedelta(days=2))
@@ -3087,6 +3132,16 @@ class MotivoVencidoTests(_AjusteMixin, _PlanesMixin, TestCase):
         estado = self._estado()
         self.assertEqual(estado.estado, services.ESTADO_ADMIN_VENCIDO)
         self.assertEqual(estado.texto_vencido, "Pro pausado")
+        self.assertEqual(estado.icono, "⏸")
+
+    def test_beneficio_vencido_despues_de_cancelar_y_al_reves(self):
+        self._suscripcion(
+            Suscripcion.ESTADO_CANCELADA, autorizada_en=self.ahora - timedelta(days=90),
+            cancelada_en=self.ahora - timedelta(days=1),
+        )
+        self._ajuste(pro_regalado_hasta=self.ahora - timedelta(days=10))
+        # Lo último que terminó fue la suscripción: cancelado.
+        self.assertEqual(self._estado().estado, services.ESTADO_ADMIN_CANCELADO)
 
     def test_no_vencido_sin_texto(self):
         self.assertEqual(self._estado().texto_vencido, "")

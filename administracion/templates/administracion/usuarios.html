@@ -6,6 +6,8 @@
   <span class="role-pill">Administración</span>
 {% endblock %}
 
+{% block logout_url %}{% url 'administracion:salir' %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -29,9 +31,15 @@
           {% endif %}
         </div>
       {% endwith %}
+      {% with field=form.estado %}
+        <div class="field">
+          <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+          {{ field }}
+        </div>
+      {% endwith %}
       <div class="form-actions form-actions--en-linea">
         <button type="submit" class="btn btn-primary">Buscar</button>
-        {% if busqueda %}
+        {% if busqueda or estado_filtro %}
           <a href="{{ request.path }}" class="btn btn-secondary">Ver todos</a>
         {% endif %}
       </div>
@@ -41,7 +49,7 @@
       <div class="table-wrap" role="region" tabindex="0" aria-labelledby="caption-profesionales">
         <table class="tabla-admin">
           <caption id="caption-profesionales">
-            Profesionales{% if busqueda %} que coinciden con «{{ busqueda }}»{% endif %}: {{ pagina.paginator.count }} en total{% if pagina.paginator.num_pages > 1 %}, página {{ pagina.number }} de {{ pagina.paginator.num_pages }}{% endif %}. Ordenados por fecha de alta, los más nuevos primero.
+            Profesionales{% if busqueda %} que coinciden con «{{ busqueda }}»{% endif %}{% if estado_filtro %} en estado «{{ etiqueta_filtro }}»{% endif %}: {{ pagina.paginator.count }} en total{% if pagina.paginator.num_pages > 1 %}, página {{ pagina.number }} de {{ pagina.paginator.num_pages }}{% endif %}. Ordenados por fecha de alta, los más nuevos primero.
           </caption>
           <thead>
             <tr>
@@ -60,27 +68,7 @@
                 <th scope="row" data-label="Profesional"><a href="{% url 'administracion:profesional' psicologo.pk %}">{{ psicologo.first_name }} {{ psicologo.last_name }}</a></th>
                 <td data-label="Email">{{ psicologo.email }}</td>
                 <td data-label="Plan">
-                  {% if estado.estado == "pro" %}
-                    <span class="badge badge--confirmado"><span aria-hidden="true">★</span> {{ estado.etiqueta }}</span>
-                  {% elif estado.estado == "prueba" %}
-                    <span class="badge badge--realizado">{{ estado.etiqueta }}</span>
-                  {% elif estado.estado == "vencido" %}
-                    <span class="badge badge--cancelado">{{ estado.etiqueta }}</span>
-                  {% else %}
-                    <span class="badge badge--modalidad">{{ estado.etiqueta }}</span>
-                  {% endif %}
-                  {% if estado.cobro_rechazado %}
-                    <span class="badge badge--ausente"><span aria-hidden="true">⚠</span> Cobro rechazado</span>
-                  {% endif %}
-                  <div class="secondary-cell">
-                    {% if estado.hasta %}
-                      {% if estado.sin_cargo %}Sin cargo, hasta{% else %}Hasta{% endif %} el {{ estado.hasta|date:"d/m/Y" }}
-                    {% elif estado.estado == "pro" %}
-                      Suscripción paga
-                    {% elif estado.estado == "vencido" %}
-                      {{ estado.texto_vencido }}{% if estado.vencio_en %}, desde el {{ estado.vencio_en|date:"d/m/Y" }}{% endif %}
-                    {% endif %}
-                  </div>
+                  {% include "administracion/_estado.html" %}
                 </td>
                 <td data-label="Comisión">
                   {{ estado.comision|floatformat:"-2" }}%
@@ -108,8 +96,8 @@
       {% endif %}
     {% else %}
       <div class="empty-state" role="status">
-        {% if busqueda %}
-          <strong>No hay profesionales que coincidan con «{{ busqueda }}».</strong>
+        {% if busqueda or estado_filtro %}
+          <strong>No hay profesionales que coincidan{% if busqueda %} con «{{ busqueda }}»{% endif %}{% if estado_filtro %} en estado «{{ etiqueta_filtro }}»{% endif %}.</strong>
         {% else %}
           <strong>Todavía no hay profesionales registrados.</strong>
         {% endif %}

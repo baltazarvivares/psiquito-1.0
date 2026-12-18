@@ -1,0 +1,7 @@
+{# Casilla obligatoria de confirmación de una acción (field: el BooleanField "confirmar"; id: el id del input). #}
+<div class="field">
+  <label class="aceptar-politica" for="{{ id }}">
+    <input type="checkbox" name="{{ field.html_name }}" id="{{ id }}" required>
+    <span>{{ field.label }} <span class="secondary-cell">Cuenta: {{ psicologo.first_name }} {{ psicologo.last_name }} ({{ psicologo.email }}).</span></span>
+  </label>
+</div>

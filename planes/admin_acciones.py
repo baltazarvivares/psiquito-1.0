@@ -7,7 +7,8 @@ Deja un ``AccionAdmin`` con el administrador y un ``detalle`` corto, sin
 datos personales.
 
 Nada de esto toca Mercado Pago: una suscripción existente se sigue cobrando
-igual. Los cambios valen desde ahora: la comisión de pagos ya creados no
+igual (si hay una vigente, el resultado trae ``aviso_mp``). Los cambios valen
+desde ahora: la comisión de pagos ya creados no
 cambia (``pagos.services.crear_pago`` la fija al crear el pago).
 """
 
@@ -21,11 +22,17 @@ from django.utils import timezone
 
 from turnos.models import Psicologo
 
-from .models import AccionAdmin, AjustePlan, Suscripcion
+from .models import COMISION_PERSONALIZADA_MAXIMA, AccionAdmin, AjustePlan, Suscripcion
 from .services import _en_prueba, suscripcion_vigente_de
 
+# Unidades para extender la prueba.
+UNIDAD_DIAS = "dias"
+UNIDAD_MESES = "meses"
 DIAS_PRUEBA_MAXIMO = 180
+MESES_PRUEBA_MAXIMO = 6
+MAXIMO_PRUEBA_POR_UNIDAD = {UNIDAD_DIAS: DIAS_PRUEBA_MAXIMO, UNIDAD_MESES: MESES_PRUEBA_MAXIMO}
 MESES_PRO_MAXIMO = 24
+COMISION_MAXIMA = COMISION_PERSONALIZADA_MAXIMA
 
 QUITAR_PRUEBA = "prueba"
 QUITAR_PRO = "pro"
@@ -67,6 +74,22 @@ def _fecha(valor):
     return f"{timezone.localtime(valor):%d/%m/%Y}"
 
 
+def _cantidad(cantidad, unidad):
+    """``(1, "dias")`` -> ``"1 día"``; ``(3, "meses")`` -> ``"3 meses"``."""
+    if unidad == UNIDAD_MESES:
+        return f"{cantidad} {'mes' if cantidad == 1 else 'meses'}"
+    return f"{cantidad} {'día' if cantidad == 1 else 'días'}"
+
+
+def comision_valida(porcentaje):
+    """Whether ``porcentaje`` (Decimal) is a valid fixed fee: 0 to 50, up to 2 decimals."""
+    return bool(
+        porcentaje.is_finite()
+        and Decimal("0") <= porcentaje <= COMISION_MAXIMA
+        and porcentaje.as_tuple().exponent >= -2
+    )
+
+
 def formatear_porcentaje(valor):
     """``Decimal("1.5")`` -> ``"1,50%"``."""
     return f"{Decimal(valor):.2f}%".replace(".", ",")
@@ -94,14 +117,19 @@ def _aviso_mp(psicologo):
     return AVISO_SUSCRIPCION_MP if suscripcion_vigente_de(psicologo) is not None else ""
 
 
-def extender_prueba(psicologo, dias, admin, ahora=None):
-    """Extend the free trial ``dias`` days (1 to ``DIAS_PRUEBA_MAXIMO``).
+def extender_prueba(psicologo, cantidad, admin, unidad=UNIDAD_DIAS, ahora=None):
+    """Extend the free trial ``cantidad`` days (1 to 180) or calendar months (1 to 6).
 
     From the latest of: now, the current extended trial, the end of the
-    Mercado Pago trial in progress. MP's charges are not touched.
+    Mercado Pago trial in progress. Months use ``sumar_meses``. MP's
+    charges are not touched.
     """
-    if not 1 <= dias <= DIAS_PRUEBA_MAXIMO:
-        raise AccionNoAplicable(f"Los días tienen que ser entre 1 y {DIAS_PRUEBA_MAXIMO}.")
+    maximo = MAXIMO_PRUEBA_POR_UNIDAD.get(unidad)
+    if maximo is None:
+        raise AccionNoAplicable("Elegí si querés sumar días o meses.")
+    if not 1 <= cantidad <= maximo:
+        nombre = "meses" if unidad == UNIDAD_MESES else "días"
+        raise AccionNoAplicable(f"Los {nombre} tienen que ser entre 1 y {maximo}.")
     ahora = ahora or timezone.now()
     with transaction.atomic():
         ajuste = _bloquear(psicologo)
@@ -111,20 +139,27 @@ def extender_prueba(psicologo, dias, admin, ahora=None):
         vigente = suscripcion_vigente_de(psicologo)
         if vigente is not None and _en_prueba(vigente, ahora):
             desde.append(vigente.proximo_cobro)
-        ajuste.prueba_extendida_hasta = max(desde) + timedelta(days=dias)
+        if unidad == UNIDAD_MESES:
+            ajuste.prueba_extendida_hasta = sumar_meses(max(desde), cantidad)
+        else:
+            ajuste.prueba_extendida_hasta = max(desde) + timedelta(days=cantidad)
         ajuste.save(update_fields=["prueba_extendida_hasta", "actualizado_en"])
         hasta = _fecha(ajuste.prueba_extendida_hasta)
         accion = _registrar(
-            psicologo, admin, AccionAdmin.ACCION_EXTENDER_PRUEBA, f"+{dias} días, hasta {hasta}"
+            psicologo, admin, AccionAdmin.ACCION_EXTENDER_PRUEBA,
+            f"+{_cantidad(cantidad, unidad)}, hasta {hasta}",
         )
         aviso = AVISO_SUSCRIPCION_MP if vigente is not None else ""
     return ResultadoAccion(accion, f"Prueba gratis extendida hasta el {hasta}.", aviso)
 
 
 def dar_pro(psicologo, meses, admin, ahora=None):
-    """Give Pro at no charge for ``meses`` calendar months (1 to ``MESES_PRO_MAXIMO``).
+    """Give "Pro manual" (Pro at no charge) for ``meses`` calendar months (1 to ``MESES_PRO_MAXIMO``).
 
-    From the latest of now and the current free Pro. MP is not touched.
+    From the latest of now and the current manual Pro. MP is not touched.
+    When it ends the psychologist goes back to their plan (Free unless they
+    pay): their patients stay, but no new one gets in while they have
+    ``PLAN_GRATIS_MAX_PACIENTES`` or more (``puede_agregar_paciente``).
     """
     if not 1 <= meses <= MESES_PRO_MAXIMO:
         raise AccionNoAplicable(f"Los meses tienen que ser entre 1 y {MESES_PRO_MAXIMO}.")
@@ -135,12 +170,36 @@ def dar_pro(psicologo, meses, admin, ahora=None):
         ajuste.pro_regalado_hasta = sumar_meses(desde, meses)
         ajuste.save(update_fields=["pro_regalado_hasta", "actualizado_en"])
         hasta = _fecha(ajuste.pro_regalado_hasta)
-        unidad = "mes" if meses == 1 else "meses"
         accion = _registrar(
-            psicologo, admin, AccionAdmin.ACCION_DAR_PRO, f"+{meses} {unidad}, hasta {hasta}"
+            psicologo, admin, AccionAdmin.ACCION_DAR_PRO,
+            f"+{_cantidad(meses, UNIDAD_MESES)}, hasta {hasta}",
         )
         aviso = _aviso_mp(psicologo)
-    return ResultadoAccion(accion, f"Pro sin cargo hasta el {hasta}.", aviso)
+    return ResultadoAccion(accion, f"Pro manual activado: vence el {hasta}.", aviso)
+
+
+def quitar_pro_manual(psicologo, admin, ahora=None):
+    """End the manual Pro now (only if it is in force).
+
+    The date is set to now (it is shown as an ended benefit). MP is not
+    touched.
+    """
+    ahora = ahora or timezone.now()
+    with transaction.atomic():
+        ajuste = _bloquear(psicologo, crear=False)
+        hasta = ajuste.pro_regalado_hasta if ajuste is not None else None
+        if hasta is None or hasta <= ahora:
+            raise AccionNoAplicable("No tiene Pro manual vigente: no se cambió nada.")
+        ajuste.pro_regalado_hasta = ahora
+        ajuste.save(update_fields=["pro_regalado_hasta", "actualizado_en"])
+        accion = _registrar(
+            psicologo, admin, AccionAdmin.ACCION_QUITAR_PRO_MANUAL,
+            f"Era hasta {_fecha(hasta)}",
+        )
+        aviso = _aviso_mp(psicologo)
+    return ResultadoAccion(
+        accion, "Pro manual quitado: desde ahora vale su plan sin el beneficio.", aviso
+    )
 
 
 def quitar_beneficio(psicologo, cual, admin, ahora=None):
@@ -157,7 +216,7 @@ def quitar_beneficio(psicologo, cual, admin, ahora=None):
         QUITAR_PRO: ("pro_regalado_hasta",),
         QUITAR_TODOS: ("prueba_extendida_hasta", "pro_regalado_hasta"),
     }[cual]
-    nombres = {"prueba_extendida_hasta": "Prueba extendida", "pro_regalado_hasta": "Pro sin cargo"}
+    nombres = {"prueba_extendida_hasta": "Prueba extendida", "pro_regalado_hasta": "Pro manual"}
     with transaction.atomic():
         ajuste = _bloquear(psicologo, crear=False)
         quitados = []
@@ -171,14 +230,15 @@ def quitar_beneficio(psicologo, cual, admin, ahora=None):
         ajuste.save(update_fields=[*campos, "actualizado_en"])
         detalle = "Quitado: " + "; ".join(quitados)
         accion = _registrar(psicologo, admin, AccionAdmin.ACCION_QUITAR_BENEFICIO, detalle)
-    return ResultadoAccion(accion, f"Beneficio quitado. {detalle}.")
+        aviso = _aviso_mp(psicologo)
+    return ResultadoAccion(accion, f"Beneficio quitado. {detalle}.", aviso)
 
 
 def fijar_comision(psicologo, porcentaje, admin):
-    """Fix the psychologist's fee (0 to 100, two decimals) from now on."""
+    """Fix the psychologist's fee (0 to 50, two decimals) from now on."""
     porcentaje = Decimal(porcentaje)
-    if not porcentaje.is_finite() or not Decimal("0") <= porcentaje <= Decimal("100") or porcentaje.as_tuple().exponent < -2:
-        raise AccionNoAplicable("La comisión tiene que ser entre 0 y 100, con hasta 2 decimales.")
+    if not comision_valida(porcentaje):
+        raise AccionNoAplicable("La comisión tiene que ser entre 0 y 50, con hasta 2 decimales.")
     with transaction.atomic():
         ajuste = _bloquear(psicologo)
         ajuste.comision_porcentaje = porcentaje
@@ -187,8 +247,9 @@ def fijar_comision(psicologo, porcentaje, admin):
         accion = _registrar(
             psicologo, admin, AccionAdmin.ACCION_FIJAR_COMISION, f"Comisión {texto}"
         )
+        aviso = _aviso_mp(psicologo)
     return ResultadoAccion(
-        accion, f"Comisión fijada en {texto} para los cobros que se creen desde ahora."
+        accion, f"Comisión fijada en {texto} para los cobros que se creen desde ahora.", aviso
     )
 
 
@@ -205,7 +266,8 @@ def quitar_comision(psicologo, admin):
             psicologo, admin, AccionAdmin.ACCION_QUITAR_COMISION,
             f"Vuelve a la del plan (era {anterior})",
         )
-    return ResultadoAccion(accion, "Comisión personalizada quitada: vuelve a la del plan.")
+        aviso = _aviso_mp(psicologo)
+    return ResultadoAccion(accion, "Comisión personalizada quitada: vuelve a la del plan.", aviso)
 
 
 def historial(psicologo, limite=50):

@@ -1,6 +1,7 @@
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from io import StringIO
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 from django.contrib.messages import get_messages
@@ -12,10 +13,21 @@ from django.urls import reverse
 from django.utils import timezone
 
 from pagos.services import crear_pago
-from planes import admin_acciones
-from planes.models import AccionAdmin, AjustePlan, Suscripcion
-from planes.services import comision_porcentaje_de, con_datos_de_plan, estado_admin
+from planes import admin_acciones, mp
+from planes.models import AccionAdmin, AjustePlan, EventoSuscripcion, Suscripcion
+from planes.services import (
+    PLAN_GRATIS,
+    PLAN_PRO,
+    LimitePacientesAlcanzado,
+    comision_porcentaje_de,
+    con_datos_de_plan,
+    estado_admin,
+    exigir_cupo_paciente,
+    plan_de,
+    puede_agregar_paciente,
+)
 from turnos.models import Paciente, Persona, Psicologo, Turno
+from usuarios.forms import MENSAJE_LOGIN_INVALIDO
 
 from .decorators import es_admin_panel
 
@@ -24,7 +36,7 @@ ADMIN_EMAIL = "admin.sitio@example.com"
 
 class _PanelMixin:
     def setUp(self):
-        ajuste = override_settings(PANEL_ADMIN_EMAIL=ADMIN_EMAIL)
+        ajuste = override_settings(ADMIN_EMAIL=ADMIN_EMAIL)
         ajuste.enable()
         self.addCleanup(ajuste.disable)
         self.url = reverse("administracion:usuarios")
@@ -70,13 +82,27 @@ class _PanelMixin:
 
 class AccesoTests(_PanelMixin, TestCase):
     def test_url(self):
-        self.assertEqual(self.url, "/administracion/")
+        self.assertEqual(self.url, "/panel-admin/")
 
-    def test_anonimo_va_al_login(self):
-        respuesta = self.client.get(self.url)
-        self.assertEqual(respuesta.status_code, 302)
-        self.assertIn(reverse("usuarios:login"), respuesta["Location"])
-        self.assertIn("next=/administracion/", respuesta["Location"])
+    def test_anonimo_va_al_login_del_panel(self):
+        url_ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
+        for url in (self.url, url_ficha, f"{self.url}?q=ana"):
+            with self.subTest(url=url):
+                respuesta = self.client.get(url)
+                self.assertEqual(respuesta.status_code, 302)
+                # El login del panel, no el general.
+                self.assertTrue(respuesta["Location"].startswith("/panel-admin/entrar/?next="))
+        respuesta = self.client.get(url_ficha)
+        self.assertEqual(
+            respuesta["Location"], f"/panel-admin/entrar/?next=/panel-admin/{self.psicologo.pk}/"
+        )
+        # Las acciones (POST) también.
+        respuesta = self.client.post(
+            reverse("administracion:dar_pro", args=[self.psicologo.pk]),
+            {"meses": 1, "confirmar": "on"},
+        )
+        self.assertTrue(respuesta["Location"].startswith("/panel-admin/entrar/?next="))
+        self.assertFalse(AjustePlan.objects.exists())
 
     def test_psicologo_no_admin_404(self):
         self.client.force_login(self.psicologo)
@@ -97,7 +123,7 @@ class AccesoTests(_PanelMixin, TestCase):
 
     def test_admin_con_mayusculas_distintas(self):
         self.client.force_login(self.admin)
-        with self.settings(PANEL_ADMIN_EMAIL="  Admin.Sitio@EXAMPLE.com "):
+        with self.settings(ADMIN_EMAIL="  Admin.Sitio@EXAMPLE.com "):
             self.assertEqual(self.client.get(self.url).status_code, 200)
         # El email de la cuenta también se compara sin mayúsculas.
         Persona.objects.filter(pk=self.admin.pk).update(email="ADMIN.sitio@example.com")
@@ -105,7 +131,7 @@ class AccesoTests(_PanelMixin, TestCase):
 
     def test_setting_vacio_deshabilita_el_panel(self):
         self.client.force_login(self.admin)
-        with self.settings(PANEL_ADMIN_EMAIL=""):
+        with self.settings(ADMIN_EMAIL=""):
             self.assertEqual(self.client.get(self.url).status_code, 404)
 
     def test_cuenta_inactiva_no_es_admin(self):
@@ -134,7 +160,7 @@ class AccesoTests(_PanelMixin, TestCase):
 
     def test_otro_email_404(self):
         self.client.force_login(self.admin)
-        with self.settings(PANEL_ADMIN_EMAIL="otra.persona@example.com"):
+        with self.settings(ADMIN_EMAIL="otra.persona@example.com"):
             self.assertEqual(self.client.get(self.url).status_code, 404)
 
 
@@ -213,8 +239,8 @@ class ListaTests(_PanelMixin, TestCase):
             en_prueba.pk: "prueba",
             extendida.pk: "prueba",
             pro.pk: "pro",
-            regalado.pk: "pro",
-            cancelado.pk: "vencido",
+            regalado.pk: "pro_manual",
+            cancelado.pk: "cancelado",
             vencido.pk: "vencido",
         }
         self.assertEqual({pk: e.estado for pk, e in estados.items()}, esperados)
@@ -226,8 +252,11 @@ class ListaTests(_PanelMixin, TestCase):
         self.assertContains(respuesta, "Cobro rechazado")
         self.assertContains(respuesta, "Personalizada")
         self.assertContains(respuesta, "Suscripción paga")
-        for etiqueta in ("Gratis", "Prueba", "Pro", "Vencido"):
+        for etiqueta in ("Gratis", "Prueba", "Pro", "Pro manual", "Vencido/pausado", "Cancelado"):
             self.assertContains(respuesta, etiqueta)
+        for icono in ("○", "◷", "★", "✦", "⏸", "✕"):
+            self.assertContains(respuesta, icono)
+        self.assertEqual(estados[regalado.pk].icono, "✦")
 
     def test_busqueda(self):
         self._psicologo(2, first_name="Bruno", last_name="Diaz", email="bruno@example.com")
@@ -303,7 +332,7 @@ class FichaTests(_PanelMixin, TestCase):
         self.url_ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
 
     def test_url_y_404(self):
-        self.assertEqual(self.url_ficha, f"/administracion/{self.psicologo.pk}/")
+        self.assertEqual(self.url_ficha, f"/panel-admin/{self.psicologo.pk}/")
         # Un pk que no es un psicólogo (el paciente, el admin) o que no existe.
         for pk in (self.paciente.pk, self.admin.pk, 999999):
             with self.subTest(pk=pk):
@@ -348,16 +377,46 @@ class FichaTests(_PanelMixin, TestCase):
         self.assertContains(respuesta, "csrfmiddlewaretoken", count=5)
 
     def test_formularios_de_quitar_solo_si_aplican(self):
+        urls = {
+            nombre: reverse(f"administracion:{nombre}", args=[self.psicologo.pk])
+            for nombre in ("quitar_pro_manual", "quitar_beneficio", "quitar_comision")
+        }
         respuesta = self.client.get(self.url_ficha)
-        self.assertNotContains(respuesta, reverse("administracion:quitar_beneficio", args=[self.psicologo.pk]))
-        self.assertNotContains(respuesta, reverse("administracion:quitar_comision", args=[self.psicologo.pk]))
-        AjustePlan.objects.create(
+        for url in urls.values():
+            self.assertNotContains(respuesta, url)
+        ajuste = AjustePlan.objects.create(
             psicologo=self.psicologo, pro_regalado_hasta=self.ahora + timedelta(days=5),
             comision_porcentaje=Decimal("2"),
         )
         respuesta = self.client.get(self.url_ficha)
-        self.assertContains(respuesta, reverse("administracion:quitar_beneficio", args=[self.psicologo.pk]))
-        self.assertContains(respuesta, reverse("administracion:quitar_comision", args=[self.psicologo.pk]))
+        self.assertContains(respuesta, urls["quitar_pro_manual"])
+        self.assertNotContains(respuesta, urls["quitar_beneficio"])
+        self.assertContains(respuesta, urls["quitar_comision"])
+        ajuste.pro_regalado_hasta = None
+        ajuste.prueba_extendida_hasta = self.ahora + timedelta(days=5)
+        ajuste.save()
+        respuesta = self.client.get(self.url_ficha)
+        self.assertNotContains(respuesta, urls["quitar_pro_manual"])
+        self.assertContains(respuesta, urls["quitar_beneficio"])
+
+    def test_todas_las_acciones_tienen_casilla_obligatoria(self):
+        AjustePlan.objects.create(
+            psicologo=self.psicologo, pro_regalado_hasta=self.ahora + timedelta(days=5),
+            prueba_extendida_hasta=self.ahora + timedelta(days=5), comision_porcentaje=Decimal("2"),
+        )
+        respuesta = self.client.get(self.url_ficha)
+        # 6 acciones, cada una con su casilla "required" y el nombre de la cuenta.
+        self.assertContains(respuesta, 'type="checkbox" name="confirmar"', count=6)
+        self.assertContains(respuesta, "Cuenta: Ana Horarios (psico1@example.com).", count=6)
+        for texto in (
+            "Confirmo que quiero extenderle la prueba gratis.",
+            "Confirmo que quiero darle Pro manual (sin cargo).",
+            "Confirmo que quiero quitarle el Pro manual desde ahora.",
+            "Confirmo que quiero quitarle la prueba extendida desde ahora.",
+            "Confirmo que quiero fijarle esta comisión para los cobros nuevos.",
+            "Confirmo que vuelve a la comisión de su plan desde ahora.",
+        ):
+            self.assertContains(respuesta, texto)
 
     def test_historial_ultimas_50(self):
         for numero in range(55):
@@ -390,7 +449,9 @@ class FichaTests(_PanelMixin, TestCase):
         AjustePlan.objects.create(psicologo=otro, pro_regalado_hasta=self.ahora - timedelta(days=1))
         respuesta = self.client.get(self.url)
         estados = {p.pk: e for p, e in respuesta.context["filas"]}
+        self.assertEqual(estados[self.psicologo.pk].estado, "cancelado")
         self.assertEqual(estados[self.psicologo.pk].texto_vencido, "Pro cancelado")
+        self.assertEqual(estados[otro.pk].estado, "vencido")
         self.assertEqual(estados[otro.pk].texto_vencido, "Beneficio vencido")
         self.assertContains(respuesta, "Pro cancelado, desde el")
         self.assertContains(respuesta, "Beneficio vencido, desde el")
@@ -415,9 +476,16 @@ class AccionesTests(_PanelMixin, TestCase):
         self.client.force_login(self.admin)
         self.url_ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
 
-    def _post(self, nombre, datos=None, psicologo=None):
+    def _post(self, nombre, datos=None, psicologo=None, confirmar=True):
+        """POST to the action ``nombre`` (with the confirmation checkbox unless ``confirmar=False``)."""
         url = reverse(f"administracion:{nombre}", args=[(psicologo or self.psicologo).pk])
-        return self.client.post(url, datos or {})
+        datos = dict(datos or {})
+        if confirmar:
+            datos.setdefault("confirmar", "on")
+        return self.client.post(url, datos)
+
+    def _extender(self, cantidad, unidad="dias", **extra):
+        return self._post("extender_prueba", {"cantidad": cantidad, "unidad": unidad}, **extra)
 
     def _ajuste(self):
         return AjustePlan.objects.get(psicologo=self.psicologo)
@@ -425,11 +493,15 @@ class AccionesTests(_PanelMixin, TestCase):
     # -- acceso --
 
     def test_no_admin_404_y_get_405(self):
-        acciones = ("extender_prueba", "dar_pro", "quitar_beneficio", "fijar_comision", "quitar_comision")
+        acciones = (
+            "extender_prueba", "dar_pro", "quitar_pro_manual", "quitar_beneficio",
+            "fijar_comision", "quitar_comision",
+        )
         self.client.force_login(self.psicologo)
+        datos = {"cantidad": 5, "unidad": "dias", "meses": 1, "porcentaje": "1"}
         for nombre in acciones:
             with self.subTest(nombre=nombre):
-                self.assertEqual(self._post(nombre, {"dias": 5, "meses": 1}).status_code, 404)
+                self.assertEqual(self._post(nombre, datos).status_code, 404)
         self.assertFalse(AjustePlan.objects.exists())
         self.client.force_login(self.admin)
         for nombre in acciones:
@@ -439,18 +511,20 @@ class AccionesTests(_PanelMixin, TestCase):
         # Un pk que no es psicólogo.
         respuesta = self._post("dar_pro", {"meses": 1}, psicologo=self.paciente)
         self.assertEqual(respuesta.status_code, 404)
+        respuesta = self._post("quitar_pro_manual", psicologo=self.paciente)
+        self.assertEqual(respuesta.status_code, 404)
 
     def test_csrf_obligatorio(self):
         cliente = Client(enforce_csrf_checks=True)
         cliente.force_login(self.admin)
         url = reverse("administracion:dar_pro", args=[self.psicologo.pk])
-        self.assertEqual(cliente.post(url, {"meses": 1}).status_code, 403)
+        self.assertEqual(cliente.post(url, {"meses": 1, "confirmar": "on"}).status_code, 403)
         self.assertFalse(AjustePlan.objects.exists())
 
     # -- extender la prueba --
 
     def test_extender_prueba_desde_ahora(self):
-        respuesta = self._post("extender_prueba", {"dias": 30})
+        respuesta = self._extender(30)
         self.assertRedirects(respuesta, self.url_ficha)
         hasta = self._ajuste().prueba_extendida_hasta
         self.assertAlmostEqual(hasta, self.ahora + timedelta(days=30), delta=timedelta(minutes=1))
@@ -464,14 +538,14 @@ class AccionesTests(_PanelMixin, TestCase):
     def test_extender_prueba_suma_a_la_actual(self):
         actual = self.ahora + timedelta(days=10)
         AjustePlan.objects.create(psicologo=self.psicologo, prueba_extendida_hasta=actual)
-        self._post("extender_prueba", {"dias": 5})
+        self._extender(5)
         self.assertEqual(self._ajuste().prueba_extendida_hasta, actual + timedelta(days=5))
 
     def test_extender_prueba_vencida_cuenta_desde_ahora(self):
         AjustePlan.objects.create(
             psicologo=self.psicologo, prueba_extendida_hasta=self.ahora - timedelta(days=10)
         )
-        self._post("extender_prueba", {"dias": 5})
+        self._extender(5)
         self.assertAlmostEqual(
             self._ajuste().prueba_extendida_hasta, self.ahora + timedelta(days=5),
             delta=timedelta(minutes=1),
@@ -482,7 +556,7 @@ class AccionesTests(_PanelMixin, TestCase):
         suscripcion = self._suscripcion(
             self.psicologo, con_prueba_gratis=True, autorizada_en=self.ahora, proximo_cobro=fin_mp,
         )
-        respuesta = self._post("extender_prueba", {"dias": 10})
+        respuesta = self._extender(10)
         self.assertEqual(self._ajuste().prueba_extendida_hasta, fin_mp + timedelta(days=10))
         mensajes = _mensajes(respuesta)
         self.assertIn(admin_acciones.AVISO_SUSCRIPCION_MP, mensajes)
@@ -491,15 +565,42 @@ class AccionesTests(_PanelMixin, TestCase):
         self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_AUTORIZADA)
 
     def test_extender_prueba_limites(self):
-        for dias in ("0", "181", "abc", ""):
-            with self.subTest(dias=dias):
-                respuesta = self._post("extender_prueba", {"dias": dias})
+        invalidos = (
+            ("0", "dias"), ("181", "dias"), ("abc", "dias"), ("", "dias"),
+            ("0", "meses"), ("7", "meses"), ("180", "meses"), ("5", "semanas"), ("5", ""),
+        )
+        for cantidad, unidad in invalidos:
+            with self.subTest(cantidad=cantidad, unidad=unidad):
+                respuesta = self._extender(cantidad, unidad)
                 self.assertRedirects(respuesta, self.url_ficha)
                 self.assertTrue(_mensajes(respuesta))
+        self.assertIn("Los meses tienen que ser entre 1 y 6.", _mensajes(self._extender("7", "meses")))
+        self.assertIn("Los días tienen que ser entre 1 y 180.", _mensajes(self._extender("181")))
         self.assertFalse(AjustePlan.objects.exists())
         self.assertFalse(AccionAdmin.objects.exists())
-        self._post("extender_prueba", {"dias": "180"})
-        self.assertEqual(AccionAdmin.objects.count(), 1)
+        self._extender("180")
+        self._extender("6", "meses")
+        self.assertEqual(AccionAdmin.objects.count(), 2)
+        with self.assertRaises(admin_acciones.AccionNoAplicable):
+            admin_acciones.extender_prueba(self.psicologo, 7, self.admin, unidad="meses")
+
+    def test_extender_prueba_por_meses(self):
+        actual = self.ahora + timedelta(days=10)
+        AjustePlan.objects.create(psicologo=self.psicologo, prueba_extendida_hasta=actual)
+        respuesta = self._extender(2, "meses")
+        hasta = self._ajuste().prueba_extendida_hasta
+        self.assertEqual(hasta, admin_acciones.sumar_meses(actual, 2))
+        self.assertEqual(AccionAdmin.objects.get().detalle, f"+2 meses, hasta {_fecha(hasta)}")
+        self.assertIn(f"Prueba gratis extendida hasta el {_fecha(hasta)}.", _mensajes(respuesta))
+        self._extender(1, "meses")
+        self._extender(1)
+        detalles = [a.detalle[:8] for a in AccionAdmin.objects.order_by("pk")]
+        self.assertEqual(detalles, ["+2 meses", "+1 mes, ", "+1 día, "])
+
+    def test_extender_prueba_sin_confirmar_no_hace_nada(self):
+        respuesta = self._extender(5, confirmar=False)
+        self.assertIn("Para seguir, marcá la casilla de confirmación.", _mensajes(respuesta))
+        self.assertFalse(AjustePlan.objects.exists())
 
     # -- dar Pro --
 
@@ -525,6 +626,8 @@ class AccionesTests(_PanelMixin, TestCase):
         accion = AccionAdmin.objects.get()
         self.assertEqual(accion.accion, AccionAdmin.ACCION_DAR_PRO)
         self.assertEqual(accion.detalle, f"+3 meses, hasta {_fecha(hasta)}")
+        self.assertEqual(accion.get_accion_display(), "Dar Pro manual")
+        self.assertIn(f"Pro manual activado: vence el {_fecha(hasta)}.", _mensajes(respuesta))
         self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("0.00"))
         # Sin suscripción de MP no hay aviso.
         self.assertNotIn(admin_acciones.AVISO_SUSCRIPCION_MP, _mensajes(respuesta))
@@ -540,44 +643,84 @@ class AccionesTests(_PanelMixin, TestCase):
         for meses in ("0", "25", "1.5"):
             with self.subTest(meses=meses):
                 self._post("dar_pro", {"meses": meses})
+        self._post("dar_pro", {"meses": "2"}, confirmar=False)
         self.assertFalse(AccionAdmin.objects.exists())
 
-    # -- quitar beneficio --
+    # -- quitar el Pro manual --
 
-    def test_quitar_beneficio(self):
+    def test_quitar_pro_manual(self):
+        hasta = self.ahora + timedelta(days=50)
+        prueba = self.ahora + timedelta(days=10)
+        AjustePlan.objects.create(
+            psicologo=self.psicologo, pro_regalado_hasta=hasta, prueba_extendida_hasta=prueba,
+        )
+        sin_confirmar = self._post("quitar_pro_manual", confirmar=False)
+        self.assertIn("marcá la casilla", " ".join(_mensajes(sin_confirmar)))
+        self.assertEqual(self._ajuste().pro_regalado_hasta, hasta)
+        self.assertFalse(AccionAdmin.objects.exists())
+
+        respuesta = self._post("quitar_pro_manual")
+        self.assertRedirects(respuesta, self.url_ficha)
+        ajuste = self._ajuste()
+        self.assertLessEqual(ajuste.pro_regalado_hasta, timezone.now())
+        self.assertEqual(ajuste.prueba_extendida_hasta, prueba)  # la prueba no se toca
+        accion = AccionAdmin.objects.get()
+        self.assertEqual(accion.accion, AccionAdmin.ACCION_QUITAR_PRO_MANUAL)
+        self.assertEqual(accion.detalle, f"Era hasta {_fecha(hasta)}")
+        self.assertIn("Pro manual quitado", " ".join(_mensajes(respuesta)))
+        # Sigue con la prueba extendida.
+        estado = estado_admin(Psicologo.objects.get(pk=self.psicologo.pk))
+        self.assertEqual(estado.estado, "prueba")
+
+    def test_quitar_pro_manual_sin_vigente_no_hace_nada(self):
+        respuesta = self._post("quitar_pro_manual")
+        self.assertIn("No tiene Pro manual vigente", " ".join(_mensajes(respuesta)))
+        self.assertFalse(AjustePlan.objects.exists())
+        vencido = self.ahora - timedelta(days=3)
+        AjustePlan.objects.create(
+            psicologo=self.psicologo, pro_regalado_hasta=vencido,
+            prueba_extendida_hasta=self.ahora + timedelta(days=3),
+        )
+        self._post("quitar_pro_manual")
+        self.assertEqual(self._ajuste().pro_regalado_hasta, vencido)
+        self.assertFalse(AccionAdmin.objects.exists())
+
+    # -- quitar la prueba extendida --
+
+    def test_quitar_prueba_extendida(self):
+        pro = self.ahora + timedelta(days=50)
         AjustePlan.objects.create(
             psicologo=self.psicologo,
             prueba_extendida_hasta=self.ahora + timedelta(days=10),
-            pro_regalado_hasta=self.ahora + timedelta(days=50),
+            pro_regalado_hasta=pro,
         )
-        sin_confirmar = self._post("quitar_beneficio", {"beneficio": "pro"})
+        sin_confirmar = self._post("quitar_beneficio", confirmar=False)
         self.assertIn("marcá la casilla", " ".join(_mensajes(sin_confirmar)))
         self.assertFalse(AccionAdmin.objects.exists())
 
-        self._post("quitar_beneficio", {"beneficio": "pro", "confirmar": "on"})
-        ajuste = self._ajuste()
-        self.assertLessEqual(ajuste.pro_regalado_hasta, timezone.now())
-        self.assertGreater(ajuste.prueba_extendida_hasta, timezone.now())
-        self.assertIn("Pro sin cargo", AccionAdmin.objects.get().detalle)
-
-        self._post("quitar_beneficio", {"beneficio": "todos", "confirmar": "on"})
+        # Solo la prueba extendida, aunque se mande otro "beneficio".
+        self._post("quitar_beneficio", {"beneficio": "todos"})
         ajuste = self._ajuste()
         self.assertLessEqual(ajuste.prueba_extendida_hasta, timezone.now())
-        self.assertEqual(AccionAdmin.objects.count(), 2)
+        self.assertEqual(ajuste.pro_regalado_hasta, pro)
+        self.assertIn("Prueba extendida", AccionAdmin.objects.get().detalle)
+
+        self._post("quitar_pro_manual")
         # Queda como beneficio vencido.
         respuesta = self.client.get(self.url)
         estado = dict((p.pk, e) for p, e in respuesta.context["filas"])[self.psicologo.pk]
         self.assertEqual(estado.estado, "vencido")
         self.assertEqual(estado.texto_vencido, "Beneficio vencido")
 
-    def test_quitar_beneficio_sin_vigente_no_hace_nada(self):
-        respuesta = self._post("quitar_beneficio", {"beneficio": "todos", "confirmar": "on"})
+    def test_quitar_prueba_extendida_sin_vigente_no_hace_nada(self):
+        respuesta = self._post("quitar_beneficio")
         self.assertIn("No tiene ese beneficio vigente", " ".join(_mensajes(respuesta)))
         self.assertFalse(AjustePlan.objects.exists())
-        vencido = self.ahora - timedelta(days=3)
-        AjustePlan.objects.create(psicologo=self.psicologo, pro_regalado_hasta=vencido)
-        self._post("quitar_beneficio", {"beneficio": "pro", "confirmar": "on"})
-        self.assertEqual(self._ajuste().pro_regalado_hasta, vencido)
+        AjustePlan.objects.create(
+            psicologo=self.psicologo, pro_regalado_hasta=self.ahora + timedelta(days=3)
+        )
+        self._post("quitar_beneficio")
+        self.assertGreater(self._ajuste().pro_regalado_hasta, timezone.now())
         self.assertFalse(AccionAdmin.objects.exists())
 
     # -- comisión --
@@ -588,26 +731,34 @@ class AccionesTests(_PanelMixin, TestCase):
         self.assertEqual(self._ajuste().comision_porcentaje, Decimal("1.50"))
         self.assertEqual(AccionAdmin.objects.get().detalle, "Comisión 1,50%")
         self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("1.50"))
-        for valor in ("0", "100", "2.25"):
+        for valor in ("0", "50", "50,00", "2.25"):
             self._post("fijar_comision", {"porcentaje": valor})
         self.assertEqual(self._ajuste().comision_porcentaje, Decimal("2.25"))
+        self.assertEqual(AccionAdmin.objects.count(), 5)
 
     def test_fijar_comision_invalida(self):
-        for valor in ("-1", "100,01", "1,505", "abc", "", "NaN", "1.000,5", "Infinity"):
+        for valor in ("-1", "50,01", "51", "100", "1,505", "abc", "", "NaN", "1.000,5", "Infinity"):
             with self.subTest(valor=valor):
                 respuesta = self._post("fijar_comision", {"porcentaje": valor})
                 self.assertRedirects(respuesta, self.url_ficha)
                 self.assertTrue(_mensajes(respuesta))
+        self.assertIn(
+            "La comisión tiene que ser un número entre 0 y 50, con hasta 2 decimales.",
+            _mensajes(self._post("fijar_comision", {"porcentaje": "60"})),
+        )
+        self._post("fijar_comision", {"porcentaje": "5"}, confirmar=False)
         self.assertFalse(AccionAdmin.objects.exists())
+        with self.assertRaises(admin_acciones.AccionNoAplicable):
+            admin_acciones.fijar_comision(self.psicologo, Decimal("50.01"), self.admin)
 
     def test_quitar_comision(self):
-        respuesta = self._post("quitar_comision", {"confirmar": "on"})
+        respuesta = self._post("quitar_comision")
         self.assertIn("No tiene una comisión personalizada", " ".join(_mensajes(respuesta)))
         self.assertFalse(AccionAdmin.objects.exists())
         self._post("fijar_comision", {"porcentaje": "7"})
-        self._post("quitar_comision", {})  # sin confirmar
+        self._post("quitar_comision", confirmar=False)
         self.assertEqual(self._ajuste().comision_porcentaje, Decimal("7.00"))
-        self._post("quitar_comision", {"confirmar": "on"})
+        self._post("quitar_comision")
         self.assertIsNone(self._ajuste().comision_porcentaje)
         self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("3.00"))
         self.assertEqual(
@@ -632,7 +783,7 @@ class AccionesTests(_PanelMixin, TestCase):
         nuevo = crear_pago(turno(), Decimal("10000.00"), "ARS")
         self.assertEqual(nuevo.comision, Decimal("150.00"))
         self._post("dar_pro", {"meses": 1})
-        self._post("quitar_comision", {"confirmar": "on"})
+        self._post("quitar_comision")
         nuevo.refresh_from_db()
         self.assertEqual(nuevo.comision, Decimal("150.00"))
         self.assertEqual(crear_pago(turno(), Decimal("10000.00"), "ARS").comision, Decimal("0.00"))
@@ -657,18 +808,18 @@ class HabilitarAdminPanelTests(TestCase):
         return salida.getvalue(), errores.getvalue()
 
     def test_setting_vacio(self):
-        with self.settings(PANEL_ADMIN_EMAIL=""):
-            with self.assertRaisesMessage(CommandError, "PANEL_ADMIN_EMAIL está vacío"):
+        with self.settings(ADMIN_EMAIL=""):
+            with self.assertRaisesMessage(CommandError, "ADMIN_EMAIL está vacío"):
                 self._correr()
 
     def test_sin_cuenta(self):
-        with self.settings(PANEL_ADMIN_EMAIL="nadie@example.com"):
+        with self.settings(ADMIN_EMAIL="nadie@example.com"):
             with self.assertRaisesMessage(CommandError, "No hay ninguna cuenta"):
                 self._correr()
 
     def test_habilita_sin_tocar_superuser_ni_clave_e_idempotente(self):
         clave = self.cuenta.password
-        with self.settings(PANEL_ADMIN_EMAIL="  Admin.Sitio@EXAMPLE.com "):
+        with self.settings(ADMIN_EMAIL="  Admin.Sitio@EXAMPLE.com "):
             salida, _ = self._correr()
             self.assertIn("habilitada", salida)
             self.cuenta.refresh_from_db()
@@ -683,6 +834,481 @@ class HabilitarAdminPanelTests(TestCase):
 
     def test_cuenta_inactiva_avisa(self):
         Persona.objects.filter(pk=self.cuenta.pk).update(is_active=False)
-        with self.settings(PANEL_ADMIN_EMAIL=ADMIN_EMAIL):
+        with self.settings(ADMIN_EMAIL=ADMIN_EMAIL):
             _, errores = self._correr()
         self.assertIn("inactiva", errores)
+
+
+# --- T1: login propio, filtro por estado, privacidad, ficha, Mercado Pago ---
+
+CLAVE = "ClaveSegura123!"
+
+
+class EntrarSalirTests(_PanelMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.url_entrar = reverse("administracion:entrar")
+        self.url_salir = reverse("administracion:salir")
+        self.psicologo.set_password(CLAVE)
+        self.psicologo.save(update_fields=["password"])
+
+    def _entrar(self, email=ADMIN_EMAIL, clave=CLAVE, **extra):
+        return self.client.post(self.url_entrar, {"email": email, "password": clave, **extra})
+
+    def _logueado(self):
+        return "_auth_user_id" in self.client.session
+
+    def test_urls(self):
+        self.assertEqual(self.url_entrar, "/panel-admin/entrar/")
+        self.assertEqual(self.url_salir, "/panel-admin/salir/")
+
+    def test_pantalla(self):
+        respuesta = self.client.get(self.url_entrar)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertTemplateUsed(respuesta, "administracion/entrar.html")
+        self.assertContains(respuesta, "csrfmiddlewaretoken")
+        self.assertContains(respuesta, f'action="{self.url_entrar}"')
+
+    def test_admin_entra_y_va_a_la_lista(self):
+        respuesta = self._entrar(email=" Admin.Sitio@EXAMPLE.com ")
+        self.assertRedirects(respuesta, self.url)
+        self.assertEqual(int(self.client.session["_auth_user_id"]), self.admin.pk)
+        # Misma sesión que el resto del sitio.
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+
+    def test_next_solo_si_es_seguro_y_del_panel(self):
+        ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
+        casos = (
+            (ficha, ficha),
+            (f"{self.url}?q=ana&estado=pro", f"{self.url}?q=ana&estado=pro"),
+            ("/agenda/", self.url),
+            ("https://malo.example.com/panel-admin/", self.url),
+            ("//malo.example.com/panel-admin/", self.url),
+            ("/panel-admin/../agenda/", self.url),
+            ("/panel-admin/%2e%2e/agenda/", self.url),
+            ("/panel-admin/salir/", self.url),
+            ("/panel-admin/entrar/", self.url),
+            ("", self.url),
+        )
+        for siguiente, destino in casos:
+            with self.subTest(next=siguiente):
+                self.client.logout()
+                respuesta = self._entrar(next=siguiente)
+                self.assertRedirects(respuesta, destino, fetch_redirect_response=False)
+
+    def test_otro_usuario_con_credenciales_validas_no_entra(self):
+        respuesta = self._entrar(email="psico1@example.com")
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, MENSAJE_LOGIN_INVALIDO)
+        self.assertFalse(self._logueado())
+
+    def test_mismo_error_generico(self):
+        Persona.objects.filter(pk=self.admin.pk).update(is_staff=False)
+        casos = (
+            {"clave": "otra-clave"},
+            {"email": "nadie@example.com"},
+            {},  # admin sin is_staff
+        )
+        for datos in casos:
+            with self.subTest(**datos):
+                respuesta = self._entrar(**datos)
+                self.assertEqual(respuesta.status_code, 200)
+                self.assertEqual(
+                    respuesta.context["form"].non_field_errors(), [MENSAJE_LOGIN_INVALIDO]
+                )
+                self.assertFalse(self._logueado())
+
+    def test_setting_vacio_nadie_entra(self):
+        with self.settings(ADMIN_EMAIL=""):
+            respuesta = self._entrar()
+        self.assertContains(respuesta, MENSAJE_LOGIN_INVALIDO)
+        self.assertFalse(self._logueado())
+
+    def test_csrf_obligatorio(self):
+        cliente = Client(enforce_csrf_checks=True)
+        respuesta = cliente.post(self.url_entrar, {"email": ADMIN_EMAIL, "password": CLAVE})
+        self.assertEqual(respuesta.status_code, 403)
+        self.assertNotIn("_auth_user_id", cliente.session)
+
+    def test_no_admin_logueado_404_en_entrar_y_salir(self):
+        for usuario in (self.psicologo, self.paciente):
+            with self.subTest(usuario=usuario.username):
+                self.client.force_login(usuario)
+                self.assertEqual(self.client.get(self.url_entrar).status_code, 404)
+                self.assertEqual(self.client.post(self.url_entrar).status_code, 404)
+                self.assertEqual(self.client.get(self.url_salir).status_code, 404)
+                self.assertEqual(self.client.post(self.url_salir).status_code, 404)
+                self.assertTrue(self._logueado())  # no lo desloguea
+
+    def test_admin_logueado_en_entrar_va_a_la_lista(self):
+        self.client.force_login(self.admin)
+        self.assertRedirects(self.client.get(self.url_entrar), self.url)
+
+    def test_salir_solo_por_post(self):
+        self.client.force_login(self.admin)
+        self.assertEqual(self.client.get(self.url_salir).status_code, 405)
+        self.assertTrue(self._logueado())
+        respuesta = self.client.post(self.url_salir)
+        self.assertRedirects(respuesta, self.url_entrar)
+        self.assertFalse(self._logueado())
+        # Anónimo: al login del panel.
+        self.assertRedirects(self.client.post(self.url_salir), self.url_entrar)
+
+    def test_salir_con_csrf(self):
+        cliente = Client(enforce_csrf_checks=True)
+        cliente.force_login(self.admin)
+        self.assertEqual(cliente.post(self.url_salir).status_code, 403)
+        self.assertIn("_auth_user_id", cliente.session)
+
+    def test_el_panel_cierra_sesion_con_su_ruta(self):
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.get(self.url), f'action="{self.url_salir}"')
+
+
+class FiltroEstadoTests(_PanelMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.admin)
+        ahora = self.ahora
+        # self.psicologo: gratis.
+        self.prueba = self._psicologo(2, first_name="Prueba")
+        AjustePlan.objects.create(psicologo=self.prueba, prueba_extendida_hasta=ahora + timedelta(days=9))
+        self.pro = self._psicologo(3, first_name="Pagador")
+        self._suscripcion(self.pro, autorizada_en=ahora - timedelta(days=60))
+        self.pro_manual = self._psicologo(4, first_name="Regalado")
+        AjustePlan.objects.create(psicologo=self.pro_manual, pro_regalado_hasta=ahora + timedelta(days=30))
+        self.pausado = self._psicologo(5, first_name="Pausado")
+        self._suscripcion(self.pausado, Suscripcion.ESTADO_PAUSADA, autorizada_en=ahora - timedelta(days=60))
+        self.cancelado = self._psicologo(6, first_name="Cancelado")
+        self._suscripcion(
+            self.cancelado, Suscripcion.ESTADO_CANCELADA,
+            autorizada_en=ahora - timedelta(days=90), cancelada_en=ahora - timedelta(days=3),
+        )
+
+    def _pks(self, **parametros):
+        respuesta = self.client.get(self.url, parametros)
+        self.assertEqual(respuesta.status_code, 200)
+        return {p.pk for p, _ in respuesta.context["filas"]}
+
+    def test_cada_estado(self):
+        esperados = {
+            "gratis": {self.psicologo.pk},
+            "prueba": {self.prueba.pk},
+            "pro": {self.pro.pk},
+            "pro_manual": {self.pro_manual.pk},
+            "vencido": {self.pausado.pk},
+            "cancelado": {self.cancelado.pk},
+        }
+        for estado, pks in esperados.items():
+            with self.subTest(estado=estado):
+                self.assertEqual(self._pks(estado=estado), pks)
+        self.assertEqual(len(self._pks()), 6)
+        self.assertEqual(len(self._pks(estado="")), 6)
+
+    def test_opciones_del_filtro(self):
+        respuesta = self.client.get(self.url, {"estado": "pro_manual"})
+        self.assertContains(respuesta, '<option value="pro_manual" selected>Pro manual</option>', html=True)
+        for valor, texto in (("", "Todos"), ("vencido", "Vencido/pausado"), ("cancelado", "Cancelado")):
+            self.assertContains(respuesta, f'<option value="{valor}">{texto}</option>', html=True)
+        self.assertContains(respuesta, "en estado «Pro manual»")
+
+    def test_con_busqueda(self):
+        self.assertEqual(self._pks(q="Regalado", estado="pro_manual"), {self.pro_manual.pk})
+        self.assertEqual(self._pks(q="Regalado", estado="gratis"), set())
+        respuesta = self.client.get(self.url, {"q": "Regalado", "estado": "gratis"})
+        self.assertContains(respuesta, "No hay profesionales que coincidan con «Regalado» en estado «Gratis».")
+
+    def test_estado_invalido_se_ignora_y_la_busqueda_sigue(self):
+        self.assertEqual(len(self._pks(estado="inexistente")), 6)
+        self.assertEqual(self._pks(estado="inexistente", q="Pausado"), {self.pausado.pk})
+
+    def test_paginacion_conserva_q_y_estado(self):
+        for numero in range(10, 62):  # 52 gratis más
+            self._psicologo(numero)
+        respuesta = self.client.get(self.url, {"q": "example", "estado": "gratis"})
+        self.assertEqual(len(respuesta.context["filas"]), 50)
+        self.assertContains(respuesta, "q=example&amp;estado=gratis&amp;pagina=2")
+        respuesta = self.client.get(self.url, {"q": "example", "estado": "gratis", "pagina": 2})
+        self.assertEqual(len(respuesta.context["filas"]), 3)  # 53 gratis en total
+        self.assertContains(respuesta, "q=example&amp;estado=gratis&amp;pagina=1")
+
+    def test_consultas_con_filtro_no_crecen(self):
+        def contar():
+            with CaptureQueriesContext(connection) as consultas:
+                self.assertEqual(self.client.get(self.url, {"estado": "pro"}).status_code, 200)
+            return len(consultas)
+
+        pocas = contar()
+        for numero in range(10, 25):
+            psicologo = self._psicologo(numero)
+            self._suscripcion(psicologo, autorizada_en=self.ahora - timedelta(days=40))
+            AjustePlan.objects.create(psicologo=psicologo, comision_porcentaje=Decimal("1"))
+            psicologo.pacientes.add(self.paciente)
+            self._turno(psicologo, 1, paciente=self.paciente)
+        self.assertEqual(contar(), pocas)
+        # Sesión + usuario + candidatos + sus suscripciones + conteo + página + suscripciones.
+        self.assertLessEqual(pocas, 7)
+
+    def test_candidatos_cargan_solo_lo_necesario(self):
+        from administracion import services
+
+        with CaptureQueriesContext(connection) as consultas:
+            services._pks_con_estado(Psicologo.objects.all(), "gratis", self.ahora)
+        self.assertEqual(len(consultas), 2)
+        sql = consultas[0]["sql"]
+        for columna in ("first_name", "last_name", "email", "telefono", "matricula", "password"):
+            self.assertNotIn(f'"{columna}"', sql)
+        # Suscripciones: solo los campos del estado.
+        self.assertNotIn('"mp_init_point"', consultas[1]["sql"])
+        self.assertNotIn('"mp_preapproval_id"', consultas[1]["sql"])
+
+
+def _fuera_de_count(sql):
+    """``sql`` without its ``(SELECT COUNT(...) ...)`` subqueries."""
+    marca = "(SELECT COUNT("
+    partes, i = [], 0
+    while (j := sql.find(marca, i)) != -1:
+        partes.append(sql[i:j])
+        nivel, k = 0, j
+        while True:
+            if sql[k] == "(":
+                nivel += 1
+            elif sql[k] == ")":
+                nivel -= 1
+                if nivel == 0:
+                    break
+            k += 1
+        i = k + 1
+    partes.append(sql[i:])
+    return "".join(partes)
+
+
+class PrivacidadSQLTests(_PanelMixin, TestCase):
+    """Lo que el panel lee de la base: de pacientes y turnos, solo COUNT."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.admin)
+        otro = self._psicologo(2)
+        otro.pacientes.add(self.paciente)
+        for dia in (1, 2):
+            self._turno(self.psicologo, dia, paciente=self.paciente)
+        self._turno(otro, 3, paciente=self.paciente)
+        suscripcion = self._suscripcion(self.psicologo, autorizada_en=self.ahora)
+        EventoSuscripcion.objects.create(
+            suscripcion=suscripcion, estado_anterior="pendiente", estado_nuevo="autorizada",
+            origen=EventoSuscripcion.ORIGEN_WEBHOOK,
+        )
+        admin_acciones.fijar_comision(self.psicologo, Decimal("2"), self.admin)
+        self.tablas = {
+            "paciente": Paciente._meta.db_table,
+            "persona": Persona._meta.db_table,
+            "psicologo": Psicologo._meta.db_table,
+            "turno": Turno._meta.db_table,
+            "cartera": Psicologo.pacientes.through._meta.db_table,
+        }
+
+    def _revisar(self, url, parametros=None):
+        with CaptureQueriesContext(connection) as consultas:
+            respuesta = self.client.get(url, parametros or {})
+        self.assertEqual(respuesta.status_code, 200)
+        for dato in ("Zoraida", "Reservadísima", "zoraida.secreta", "61000001", "1199990000"):
+            self.assertNotContains(respuesta, dato)
+        t = self.tablas
+        usaron_count = False
+        for consulta in consultas:
+            sql = consulta["sql"]
+            fuera = _fuera_de_count(sql)
+            usaron_count = usaron_count or fuera != sql
+            with self.subTest(sql=sql):
+                # La tabla de pacientes no se lee (ni siquiera en un COUNT).
+                self.assertNotIn(f'"{t["paciente"]}"', sql)
+                # Turnos y cartera (M2M psicólogo-pacientes): solo dentro de COUNT.
+                self.assertNotIn(f'"{t["turno"]}"', fuera)
+                self.assertNotIn(f'"{t["cartera"]}"', fuera)
+                # Filas de personas: solo psicólogos (join con su tabla), los
+                # admins del historial o la cuenta de la sesión.
+                if f'"{t["persona"]}"' in fuera:
+                    self.assertTrue(
+                        f'"{t["psicologo"]}"' in fuera
+                        or '"planes_accionadmin"' in fuera
+                        or f'"{t["persona"]}"."id" = {self.admin.pk}' in fuera,
+                        sql,
+                    )
+        self.assertTrue(usaron_count)  # los conteos sí se calculan
+        return respuesta
+
+    def test_lista(self):
+        self._revisar(self.url)
+
+    def test_lista_con_filtro_y_busqueda(self):
+        self._revisar(self.url, {"estado": "pro"})
+        self._revisar(self.url, {"estado": "gratis", "q": "Nombre2"})
+
+    def test_ficha(self):
+        respuesta = self._revisar(reverse("administracion:profesional", args=[self.psicologo.pk]))
+        self.assertEqual(respuesta.context["psicologo"].cantidad_turnos, 2)
+
+
+class FichaHistorialTests(_PanelMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.admin)
+        self.url_ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
+
+    def _evento(self, suscripcion, detalle, **extra):
+        return EventoSuscripcion.objects.create(
+            suscripcion=suscripcion, estado_anterior=Suscripcion.ESTADO_PENDIENTE,
+            estado_nuevo=Suscripcion.ESTADO_AUTORIZADA, origen=EventoSuscripcion.ORIGEN_WEBHOOK,
+            detalle=detalle, **extra,
+        )
+
+    def test_suscripciones_y_eventos(self):
+        vieja = self._suscripcion(
+            self.psicologo, Suscripcion.ESTADO_CANCELADA,
+            autorizada_en=self.ahora - timedelta(days=90), cancelada_en=self.ahora - timedelta(days=40),
+        )
+        nueva = self._suscripcion(
+            self.psicologo, autorizada_en=self.ahora - timedelta(days=10),
+            proximo_cobro=self.ahora + timedelta(days=20),
+        )
+        Suscripcion.objects.filter(pk=vieja.pk).update(creada_en=self.ahora - timedelta(days=100))
+        for numero in range(55):
+            self._evento(vieja if numero < 30 else nueva, f"evento {numero}")
+        ajena = self._suscripcion(self._psicologo(2))
+        self._evento(ajena, "evento ajeno")
+
+        respuesta = self.client.get(self.url_ficha)
+        self.assertEqual([s.pk for s in respuesta.context["suscripciones"]], [nueva.pk, vieja.pk])
+        diferidos = respuesta.context["suscripciones"][0].get_deferred_fields()
+        self.assertIn("mp_init_point", diferidos)
+        self.assertIn("mp_preapproval_id", diferidos)
+        eventos = respuesta.context["eventos"]
+        self.assertEqual(len(eventos), 50)
+        self.assertEqual(eventos[0].detalle, "evento 54")
+        self.assertNotIn("evento ajeno", [e.detalle for e in eventos])
+        self.assertContains(respuesta, "Historial de suscripción")
+        self.assertContains(respuesta, "Eventos del plan")
+        self.assertContains(respuesta, "Pendiente → Autorizada")
+        self.assertContains(respuesta, "Notificación de Mercado Pago")
+        self.assertNotContains(respuesta, "evento ajeno")
+        self.assertContains(respuesta, "Tiene una suscripción en Mercado Pago (autorizada)")
+
+    def test_sin_suscripciones(self):
+        respuesta = self.client.get(self.url_ficha)
+        self.assertEqual(respuesta.context["suscripciones"], [])
+        self.assertEqual(respuesta.context["eventos"], [])
+        self.assertContains(respuesta, "Nunca se suscribió.")
+        self.assertContains(respuesta, "Todavía no hay eventos del plan.")
+        self.assertNotContains(respuesta, "Tiene una suscripción en Mercado Pago")
+
+    def test_el_aviso_va_arriba_de_las_acciones(self):
+        self._suscripcion(self.psicologo, Suscripcion.ESTADO_PAUSADA, autorizada_en=self.ahora)
+        html = self.client.get(self.url_ficha).content.decode()
+        aviso = html.index("Tiene una suscripción en Mercado Pago (pausada)")
+        self.assertLess(aviso, html.index(reverse("administracion:extender_prueba", args=[self.psicologo.pk])))
+
+
+@override_settings(**PLANES)
+class SinMercadoPagoTests(_PanelMixin, TestCase):
+    """Ninguna acción llama a Mercado Pago ni cambia la suscripción."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.admin)
+        self.suscripcion = self._suscripcion(
+            self.psicologo, autorizada_en=self.ahora - timedelta(days=40),
+            proximo_cobro=self.ahora + timedelta(days=5), mp_preapproval_id="pre-123",
+        )
+        AjustePlan.objects.create(
+            psicologo=self.psicologo, prueba_extendida_hasta=self.ahora + timedelta(days=5),
+            pro_regalado_hasta=self.ahora + timedelta(days=5),
+        )
+
+    def test_ninguna_accion_toca_mp(self):
+        acciones = (
+            ("extender_prueba", {"cantidad": 3, "unidad": "meses"}),
+            ("dar_pro", {"meses": 2}),
+            ("fijar_comision", {"porcentaje": "4"}),
+            ("quitar_comision", {}),
+            ("quitar_beneficio", {}),
+            ("quitar_pro_manual", {}),
+        )
+        antes = list(Suscripcion.objects.values())
+        eventos = EventoSuscripcion.objects.count()
+        nombres = ("_http", "crear_preapproval", "obtener_preapproval", "modificar_monto",
+                   "cancelar_preapproval", "obtener_authorized_payment", "token_psiquito")
+        parches = [mock.patch.object(mp, nombre, side_effect=AssertionError(nombre)) for nombre in nombres]
+        mocks = [parche.start() for parche in parches]
+        for parche in parches:
+            self.addCleanup(parche.stop)
+        for nombre, datos in acciones:
+            with self.subTest(accion=nombre):
+                url = reverse(f"administracion:{nombre}", args=[self.psicologo.pk])
+                respuesta = self.client.post(url, {**datos, "confirmar": "on"})
+                mensajes = _mensajes(respuesta)
+                self.assertIn(admin_acciones.AVISO_SUSCRIPCION_MP, mensajes, mensajes)
+        self.assertEqual(AccionAdmin.objects.count(), len(acciones))
+        for falso in mocks:
+            falso.assert_not_called()
+        self.assertEqual(list(Suscripcion.objects.values()), antes)
+        self.assertEqual(EventoSuscripcion.objects.count(), eventos)
+
+
+@override_settings(**PLANES, PLAN_GRATIS_MAX_PACIENTES=15)
+class ProManualPuntaAPuntaTests(_PanelMixin, TestCase):
+    """Pro manual con más de 15 pacientes: al vencer conserva todos pero no suma nuevos."""
+
+    def _paciente(self, numero):
+        return Paciente.objects.create(
+            username=f"pac{numero}", email=f"pac{numero}@example.com",
+            first_name="Pac", last_name=f"Nro{numero}",
+        )
+
+    def test_vence_y_vuelve_a_gratis_sin_perder_pacientes(self):
+        self.client.force_login(self.admin)
+        url = reverse("administracion:dar_pro", args=[self.psicologo.pk])
+        self.client.post(url, {"meses": 1, "confirmar": "on"})
+        self.assertEqual(plan_de(self.psicologo), PLAN_PRO)
+        # Con Pro manual entra más allá del límite de Gratis (ya tiene 1).
+        for numero in range(17):
+            self.assertTrue(puede_agregar_paciente(self.psicologo))
+            self.psicologo.pacientes.add(self._paciente(numero))
+        self.assertEqual(self.psicologo.pacientes.count(), 18)
+
+        vence = AjustePlan.objects.get(psicologo=self.psicologo).pro_regalado_hasta
+        despues = vence + timedelta(minutes=1)
+        with mock.patch("django.utils.timezone.now", return_value=despues):
+            self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
+            self.assertEqual(self.psicologo.pacientes.count(), 18)  # los conserva
+            self.assertFalse(puede_agregar_paciente(self.psicologo))
+            with self.assertRaises(LimitePacientesAlcanzado):
+                exigir_cupo_paciente(self.psicologo)
+            # Uno que ya está en su cartera no cuenta como nuevo.
+            self.assertTrue(puede_agregar_paciente(self.psicologo, self.paciente))
+            estado = estado_admin(Psicologo.objects.get(pk=self.psicologo.pk))
+            self.assertEqual(estado.estado, "vencido")
+            self.assertEqual(estado.texto_vencido, "Beneficio vencido")
+            # Hasta bajar de 15.
+            sobrantes = list(self.psicologo.pacientes.order_by("-pk")[:3])
+            self.psicologo.pacientes.remove(*sobrantes)
+            self.assertEqual(self.psicologo.pacientes.count(), 15)
+            self.assertFalse(puede_agregar_paciente(self.psicologo))
+            self.psicologo.pacientes.remove(self.psicologo.pacientes.order_by("-pk").first())
+            self.assertEqual(self.psicologo.pacientes.count(), 14)
+            self.assertTrue(puede_agregar_paciente(self.psicologo))
+            exigir_cupo_paciente(self.psicologo)  # no lanza
+
+    def test_crear_pago_usa_la_comision_personalizada(self):
+        self.client.force_login(self.admin)
+        url = reverse("administracion:fijar_comision", args=[self.psicologo.pk])
+        self.client.post(url, {"porcentaje": "50", "confirmar": "on"})
+        turno = Turno.objects.create(
+            psicologo=self.psicologo, paciente=self.paciente,
+            fecha=timezone.localdate() + timedelta(days=3), hora=time(9),
+            duracion_minutos=60, modalidad=Turno.MODALIDAD_VIRTUAL,
+            estado=Turno.ESTADO_PENDIENTE_PAGO, precio=Decimal("10000"),
+            retenido_hasta=timezone.now() + timedelta(minutes=20),
+        )
+        pago = crear_pago(turno, Decimal("10000.00"), "ARS")
+        self.assertEqual(pago.comision, Decimal("5000.00"))

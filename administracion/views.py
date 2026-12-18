@@ -1,8 +1,14 @@
 """Panel del administrador del sitio. Vistas finas: ver ``services`` y ``planes.admin_acciones``."""
 
+import posixpath
+from urllib.parse import unquote, urlsplit
+
 from django.contrib import messages
+from django.contrib.auth.views import LoginView, LogoutView
 from django.core.paginator import Paginator
+from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse, reverse_lazy
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
@@ -12,15 +18,67 @@ from planes.services import estado_admin
 from turnos.models import Psicologo
 
 from . import services
-from .decorators import admin_requerido
+from .decorators import admin_requerido, es_admin_panel
 from .forms import (
     BuscarProfesionalForm,
     DarProForm,
+    EntrarPanelForm,
     ExtenderPruebaForm,
     FijarComisionForm,
     QuitarBeneficioForm,
     QuitarComisionForm,
+    QuitarProManualForm,
 )
+
+
+class EntrarView(LoginView):
+    """Login of the panel (``/panel-admin/entrar/``); shares the site's session.
+
+    Only the administrator can log in here (``EntrarPanelForm``). Anyone
+    else already logged in: 404. The administrator already logged in: to
+    the list. After logging in, ``next`` only if it is safe and inside the
+    panel; otherwise the list.
+    """
+
+    template_name = "administracion/entrar.html"
+    authentication_form = EntrarPanelForm
+    next_page = reverse_lazy("administracion:usuarios")
+
+    def dispatch(self, request, *args, **kwargs):
+        if request.user.is_authenticated:
+            if not es_admin_panel(request.user):
+                raise Http404
+            return redirect("administracion:usuarios")
+        return super().dispatch(request, *args, **kwargs)
+
+    def get_redirect_url(self):
+        url = super().get_redirect_url()  # "" si no es seguro
+        partes = urlsplit(url)
+        if partes.scheme or partes.netloc:
+            return ""
+        # Como lo resuelve el navegador ("/panel-admin/../x" es "/x").
+        ruta = posixpath.normpath(unquote(partes.path).replace("\\", "/")) + "/"
+        inicio = reverse("administracion:usuarios")
+        fuera = (reverse("administracion:entrar"), reverse("administracion:salir"))
+        if not ruta.startswith(inicio) or ruta.startswith(fuera):
+            return ""
+        return url
+
+
+class SalirView(LogoutView):
+    """Logout of the panel: POST only, back to the panel's login.
+
+    Anyone else logged in: 404; anonymous: to the panel's login.
+    """
+
+    next_page = reverse_lazy("administracion:entrar")
+
+    def dispatch(self, request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect("administracion:entrar")
+        if not es_admin_panel(request.user):
+            raise Http404
+        return super().dispatch(request, *args, **kwargs)
 
 
 # admin_requerido afuera: un POST de quien no es admin también da 404 (no 405).
@@ -29,11 +87,14 @@ from .forms import (
 def usuarios(request):
     """List of professionals with their plan, fee and counts (no patient data)."""
     form = BuscarProfesionalForm(request.GET)
-    busqueda = form.cleaned_data["q"] if form.is_valid() else ""
-    pagina = Paginator(
-        services.profesionales(busqueda), services.PROFESIONALES_POR_PAGINA
-    ).get_page(request.GET.get("pagina"))
+    form.is_valid()  # un campo inválido se ignora; el otro filtra igual
+    busqueda = form.cleaned_data.get("q", "")
+    estado_filtro = form.cleaned_data.get("estado", "")
     ahora = timezone.now()
+    pagina = Paginator(
+        services.profesionales(busqueda, estado_filtro, ahora),
+        services.PROFESIONALES_POR_PAGINA,
+    ).get_page(request.GET.get("pagina"))
     filas = [(psicologo, estado_admin(psicologo, ahora)) for psicologo in pagina]
     parametros = request.GET.copy()
     parametros.pop("pagina", None)
@@ -43,6 +104,8 @@ def usuarios(request):
         {
             "form": form,
             "busqueda": busqueda,
+            "estado_filtro": estado_filtro,
+            "etiqueta_filtro": dict(form.fields["estado"].choices).get(estado_filtro, ""),
             "pagina": pagina,
             "filas": filas,
             "parametros": parametros.urlencode(),
@@ -53,7 +116,11 @@ def usuarios(request):
 @admin_requerido
 @require_GET
 def profesional(request, pk):
-    """One professional: plan, dates, fee, counts, the actions and their history."""
+    """One professional: plan, dates, fee, counts, subscriptions, the actions and their history.
+
+    ``suscripciones``: all of them, newest first, from the prefetch of
+    ``con_datos_de_plan`` (only the fields the panel reads).
+    """
     psicologo = services.profesional(pk)
     ahora = timezone.now()
     try:
@@ -61,6 +128,11 @@ def profesional(request, pk):
     except AjustePlan.DoesNotExist:
         ajuste = None
     suscripcion = admin_acciones.suscripcion_para_mostrar(psicologo)
+    tiene_pro_manual = (
+        ajuste is not None
+        and ajuste.pro_regalado_hasta is not None
+        and ajuste.pro_regalado_hasta > ahora
+    )
     return render(
         request,
         "administracion/profesional.html",
@@ -69,17 +141,19 @@ def profesional(request, pk):
             "estado": estado_admin(psicologo, ahora),
             "ajuste": ajuste,
             "ahora": ahora,
-            "tiene_beneficio_vigente": ajuste is not None
-            and any(
-                hasta is not None and hasta > ahora
-                for hasta in (ajuste.prueba_extendida_hasta, ajuste.pro_regalado_hasta)
-            ),
+            "tiene_pro_manual": tiene_pro_manual,
+            "tiene_prueba_extendida": ajuste is not None
+            and ajuste.prueba_extendida_hasta is not None
+            and ajuste.prueba_extendida_hasta > ahora,
             "suscripcion": suscripcion,
             "suscripcion_vigente": suscripcion is not None
             and suscripcion.estado in Suscripcion.ESTADOS_VIGENTES,
+            "suscripciones": list(psicologo.suscripciones.all()),
+            "eventos": services.eventos_de_suscripcion(psicologo),
             "historial": admin_acciones.historial(psicologo),
             "extender_form": ExtenderPruebaForm(),
             "dar_pro_form": DarProForm(),
+            "quitar_pro_manual_form": QuitarProManualForm(),
             "quitar_beneficio_form": QuitarBeneficioForm(),
             "comision_form": FijarComisionForm(),
             "quitar_comision_form": QuitarComisionForm(),
@@ -118,16 +192,23 @@ def _accion(form_class, ejecutar):
 
 extender_prueba = _accion(
     ExtenderPruebaForm,
-    lambda psicologo, datos, admin: admin_acciones.extender_prueba(psicologo, datos["dias"], admin),
+    lambda psicologo, datos, admin: admin_acciones.extender_prueba(
+        psicologo, datos["cantidad"], admin, unidad=datos["unidad"]
+    ),
 )
 dar_pro = _accion(
     DarProForm,
     lambda psicologo, datos, admin: admin_acciones.dar_pro(psicologo, datos["meses"], admin),
 )
+quitar_pro_manual = _accion(
+    QuitarProManualForm,
+    lambda psicologo, datos, admin: admin_acciones.quitar_pro_manual(psicologo, admin),
+)
+# Desde el panel solo quita la prueba extendida (el Pro manual tiene la suya).
 quitar_beneficio = _accion(
     QuitarBeneficioForm,
     lambda psicologo, datos, admin: admin_acciones.quitar_beneficio(
-        psicologo, datos["beneficio"], admin
+        psicologo, admin_acciones.QUITAR_PRUEBA, admin
     ),
 )
 fijar_comision = _accion(

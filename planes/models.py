@@ -197,15 +197,20 @@ class CotizacionDolar(models.Model):
         return f"Dólar {self.casa} {self.fecha:%d/%m/%Y}: {self.valor_venta}"
 
 
+# Tope de la comisión personalizada que fija el administrador (porcentaje).
+COMISION_PERSONALIZADA_MAXIMA = Decimal("50")
+
+
 class AjustePlan(models.Model):
     """What the site administrator changed by hand on a psychologist's plan.
 
     - ``prueba_extendida_hasta``: extended free trial; while it is in the
       future the psychologist is Pro at no charge (shown as "prueba").
-    - ``pro_regalado_hasta``: Pro given for free; while it is in the future
-      the psychologist is Pro at no charge.
-    - ``comision_porcentaje``: fixed fee for this psychologist; when set it
-      overrides the plan's (``planes.services.comision_porcentaje_de``).
+    - ``pro_regalado_hasta``: "Pro manual", Pro given for free; while it is
+      in the future the psychologist is Pro at no charge.
+    - ``comision_porcentaje``: fixed fee for this psychologist (0 to
+      ``COMISION_PERSONALIZADA_MAXIMA``); when set it overrides the plan's
+      (``planes.services.comision_porcentaje_de``).
 
     None of this touches Mercado Pago: an existing subscription keeps being
     charged on its own. CASCADE: it is a setting with no meaning without
@@ -223,7 +228,10 @@ class AjustePlan(models.Model):
         decimal_places=2,
         null=True,
         blank=True,
-        validators=[MinValueValidator(Decimal("0")), MaxValueValidator(Decimal("100"))],
+        validators=[
+            MinValueValidator(Decimal("0")),
+            MaxValueValidator(COMISION_PERSONALIZADA_MAXIMA),
+        ],
     )
     actualizado_en = models.DateTimeField(auto_now=True)
 
@@ -233,8 +241,8 @@ class AjustePlan(models.Model):
         constraints = [
             models.CheckConstraint(
                 condition=Q(comision_porcentaje__isnull=True)
-                | Q(comision_porcentaje__gte=0, comision_porcentaje__lte=100),
-                name="ajuste_plan_comision_0_100",
+                | Q(comision_porcentaje__gte=0, comision_porcentaje__lte=50),
+                name="ajuste_plan_comision_0_50",
             ),
         ]
 
@@ -254,9 +262,13 @@ class AccionAdmin(models.Model):
     ACCION_QUITAR_BENEFICIO = "quitar_beneficio"
     ACCION_FIJAR_COMISION = "fijar_comision"
     ACCION_QUITAR_COMISION = "quitar_comision"
+    ACCION_QUITAR_PRO_MANUAL = "quitar_pro_manual"
     ACCION_CHOICES = (
         (ACCION_EXTENDER_PRUEBA, "Extender la prueba gratis"),
-        (ACCION_DAR_PRO, "Dar Pro sin cargo"),
+        (ACCION_DAR_PRO, "Dar Pro manual"),
+        (ACCION_QUITAR_PRO_MANUAL, "Quitar el Pro manual"),
+        # Desde el panel, hoy solo la prueba extendida (el detalle dice qué
+        # se quitó; las más viejas pueden ser del Pro manual).
         (ACCION_QUITAR_BENEFICIO, "Quitar el beneficio"),
         (ACCION_FIJAR_COMISION, "Fijar una comisión"),
         (ACCION_QUITAR_COMISION, "Quitar la comisión fija"),

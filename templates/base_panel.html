@@ -22,7 +22,7 @@
           {% block user_info %}{{ request.user }}{% endblock %}
         </span>
         {% if request.user.is_authenticated %}
-          <form method="post" action="{% url 'usuarios:logout' %}" class="inline-form">
+          <form method="post" action="{% block logout_url %}{% url 'usuarios:logout' %}{% endblock %}" class="inline-form">
             {% csrf_token %}
             <button type="submit" class="btn btn-secondary">Cerrar sesión</button>
           </form>

@@ -1378,14 +1378,30 @@ def cobro_pro_rechazado(psicologo):
 ESTADO_ADMIN_GRATIS = "gratis"
 ESTADO_ADMIN_PRUEBA = "prueba"
 ESTADO_ADMIN_PRO = "pro"
+ESTADO_ADMIN_PRO_MANUAL = "pro_manual"
 ESTADO_ADMIN_VENCIDO = "vencido"
+ESTADO_ADMIN_CANCELADO = "cancelado"
+# En este orden se ofrecen en el filtro de la lista.
 ETIQUETAS_ESTADO_ADMIN = {
     ESTADO_ADMIN_GRATIS: "Gratis",
     ESTADO_ADMIN_PRUEBA: "Prueba",
     ESTADO_ADMIN_PRO: "Pro",
-    ESTADO_ADMIN_VENCIDO: "Vencido",
+    ESTADO_ADMIN_PRO_MANUAL: "Pro manual",
+    ESTADO_ADMIN_VENCIDO: "Vencido/pausado",
+    ESTADO_ADMIN_CANCELADO: "Cancelado",
 }
-# Por qué está "vencido" (texto secundario, no otro estado).
+# Ícono (texto) de cada estado, para que no dependa solo del color.
+ICONOS_ESTADO_ADMIN = {
+    ESTADO_ADMIN_GRATIS: "○",
+    ESTADO_ADMIN_PRUEBA: "◷",
+    ESTADO_ADMIN_PRO: "★",
+    ESTADO_ADMIN_PRO_MANUAL: "✦",
+    ESTADO_ADMIN_VENCIDO: "⏸",
+    ESTADO_ADMIN_CANCELADO: "✕",
+}
+# Estados en los que tiene Pro ahora (comisión del plan Pro).
+ESTADOS_ADMIN_PRO = (ESTADO_ADMIN_PRO, ESTADO_ADMIN_PRO_MANUAL, ESTADO_ADMIN_PRUEBA)
+# Por qué terminó su Pro (texto secundario de "vencido" y "cancelado").
 VENCIDO_PRO_CANCELADO = "pro_cancelado"
 VENCIDO_PRO_PAUSADO = "pro_pausado"
 VENCIDO_BENEFICIO = "beneficio"
@@ -1401,13 +1417,14 @@ class EstadoAdmin:
     """A psychologist's plan as the administrator sees it.
 
     - ``estado``: ``ESTADO_ADMIN_*``.
-    - ``hasta``: end of the trial or of the free Pro (``None`` for a paid
+    - ``hasta``: end of the trial or of the manual Pro (``None`` for a paid
       subscription, which renews, or when not Pro).
     - ``sin_cargo``: it comes from an administrator's benefit.
-    - ``vencio_en``: when it stopped being Pro ("vencido"), if known.
-    - ``motivo_vencido``: ``VENCIDO_*`` (why it is "vencido": the latest of
-      a cancelled subscription and an ended benefit; a paused subscription
-      wins, it is the current one).
+    - ``vencio_en``: when it stopped being Pro ("vencido"/"cancelado"), if known.
+    - ``motivo_vencido``: ``VENCIDO_*`` (what ended: the latest of a
+      cancelled subscription and an ended benefit; a paused subscription
+      wins, it is the current one). A cancelled subscription is
+      ``ESTADO_ADMIN_CANCELADO``; the rest, ``ESTADO_ADMIN_VENCIDO``.
     - ``cobro_rechazado``: Pro by subscription and its last charge was
       rejected (an indicator, not another status).
     - ``comision`` / ``comision_personalizada``: the effective fee (the same
@@ -1428,6 +1445,10 @@ class EstadoAdmin:
         return ETIQUETAS_ESTADO_ADMIN[self.estado]
 
     @property
+    def icono(self):
+        return ICONOS_ESTADO_ADMIN[self.estado]
+
+    @property
     def texto_vencido(self):
         return TEXTOS_VENCIDO.get(self.motivo_vencido, "")
 
@@ -1445,9 +1466,11 @@ def _calcular_estado_admin(suscripciones, ajuste, ahora):
     """``EstadoAdmin`` from loaded data (no queries).
 
     Priority when several apply: a paid subscription (authorized, out of
-    its trial) > free Pro > subscription in its trial / extended trial
-    (the later end is shown) > "vencido" (was Pro once: a subscription
-    authorized at some point or a benefit that ended) > "gratis".
+    its trial) > manual Pro (``pro_regalado_hasta`` in force) >
+    subscription in its trial / extended trial (the later end is shown) >
+    was Pro once (a subscription authorized at some point or a benefit that
+    ended): "vencido" if its subscription is paused or what ended last was
+    a benefit, "cancelado" if it was a cancelled subscription > "gratis".
     """
     autorizada = next(
         (s for s in suscripciones if s.estado == Suscripcion.ESTADO_AUTORIZADA), None
@@ -1463,7 +1486,7 @@ def _calcular_estado_admin(suscripciones, ajuste, ahora):
     if autorizada is not None and not _en_prueba(autorizada, ahora):
         datos.update(estado=ESTADO_ADMIN_PRO)
     elif beneficio is not None and beneficio.tipo == BENEFICIO_PRO:
-        datos.update(estado=ESTADO_ADMIN_PRO, hasta=beneficio.hasta, sin_cargo=True)
+        datos.update(estado=ESTADO_ADMIN_PRO_MANUAL, hasta=beneficio.hasta, sin_cargo=True)
     elif autorizada is not None:
         hasta = autorizada.proximo_cobro
         sin_cargo = False
@@ -1490,14 +1513,18 @@ def _calcular_estado_admin(suscripciones, ajuste, ahora):
             else:
                 motivo = VENCIDO_PRO_CANCELADO
             datos.update(
-                estado=ESTADO_ADMIN_VENCIDO,
+                estado=(
+                    ESTADO_ADMIN_CANCELADO
+                    if motivo == VENCIDO_PRO_CANCELADO
+                    else ESTADO_ADMIN_VENCIDO
+                ),
                 vencio_en=max((fecha for fecha, _ in fines), default=None),
                 motivo_vencido=motivo,
             )
         else:
             datos.update(estado=ESTADO_ADMIN_GRATIS)
 
-    pro = datos["estado"] in (ESTADO_ADMIN_PRO, ESTADO_ADMIN_PRUEBA)
+    pro = datos["estado"] in ESTADOS_ADMIN_PRO
     datos["comision"] = (
         Decimal(ajuste.comision_porcentaje) if personalizada else _comision_del_plan(pro)
     )

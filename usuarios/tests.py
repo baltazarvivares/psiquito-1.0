@@ -209,7 +209,7 @@ class RegisterTests(TestCase):
         self.assertFalse(Psicologo.objects.exists())
 
     def test_register_rejects_panel_admin_email_with_the_generic_message(self):
-        with self.settings(PANEL_ADMIN_EMAIL="admin.sitio@example.com"):
+        with self.settings(ADMIN_EMAIL="admin.sitio@example.com"):
             response = self.client.post(
                 reverse("usuarios:register"), self._datos(email=" Admin.Sitio@EXAMPLE.com ")
             )
@@ -224,7 +224,7 @@ class RegisterTests(TestCase):
             self.assertEqual(response.status_code, 302)
         # Sin setting no se rechaza nada por esto.
         self.client.logout()
-        with self.settings(PANEL_ADMIN_EMAIL=""):
+        with self.settings(ADMIN_EMAIL=""):
             response = self.client.post(
                 reverse("usuarios:register"),
                 self._datos(email="admin.sitio@example.com", dni="11223344", matricula="MN-33333"),

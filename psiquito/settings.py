@@ -468,10 +468,10 @@ LOGGING = {
 
 AUTH_USER_MODEL = 'turnos.Persona'
 
-# Panel del administrador del sitio (/administracion/): un único
+# Panel del administrador del sitio (/panel-admin/): un único
 # administrador, la cuenta activa con este email (sin distinguir mayúsculas).
 # Vacío = panel deshabilitado (responde 404 a todos).
-PANEL_ADMIN_EMAIL = os.getenv("PANEL_ADMIN_EMAIL", "").strip().lower()
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
 
 # Inicio de sesión por email (también en el admin), no por nombre de usuario.
 AUTHENTICATION_BACKENDS = ["usuarios.backends.EmailBackend"]
