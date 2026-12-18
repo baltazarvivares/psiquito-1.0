@@ -3829,6 +3829,28 @@ def asignar_obra_social_paciente(psicologo, paciente, obra_social):
     return ficha
 
 
+def agregar_paciente_nuevo(psicologo, datos_paciente, obra_social=None):
+    """Create a NEW patient account and add it to the psychologist's roster.
+
+    The "Agregar paciente" of the patients page: no appointment is booked.
+    Same rules as a staff appointment with a new patient
+    (``_crear_paciente_nuevo``): an email that already has an account is
+    rejected (``CuentaExistente``) and the account has no usable password.
+    Under the psychologist's lock, the plan must have room for one more
+    patient (``LimitePacientesAlcanzado``). ``obra_social`` (one of the
+    psychologist's own, optional) labels the patient; if it was deleted
+    meanwhile, ``ObraSocialNoDisponible`` and nothing is created.
+    """
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=psicologo.pk)
+        exigir_cupo_paciente(psicologo)
+        paciente = _crear_paciente_nuevo(psicologo, datos_paciente)
+        psicologo.pacientes.add(paciente)
+        if obra_social is not None:
+            asignar_obra_social_paciente(psicologo, paciente, obra_social)
+    return paciente
+
+
 def _q_busqueda_paciente(busqueda):
     """Every word must match the first/last name, email or DNI."""
     filtro = Q()

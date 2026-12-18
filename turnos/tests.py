@@ -10061,3 +10061,111 @@ class CobroParaConfirmarReprogramacionTests(_CobroParaConfirmarMixin, TestCase):
         self.assertEqual(movido.estado, Turno.ESTADO_PENDIENTE)
         pago.refresh_from_db()
         self.assertEqual((pago.mp_preference_id, pago.mp_init_point), ("", ""))
+
+
+class AgregarPacienteDesdePacientesTests(_PsicologoYPacienteMixin, TestCase):
+    """"Agregar paciente" de la pestaña Pacientes: alta sin agendar un turno."""
+
+    def setUp(self):
+        self._crear_actores()
+        self.url = reverse("turnos:pacientes")
+        self.url_pacientes = self.url
+
+    def _datos(self, **extra):
+        return {
+            "paciente-email": "Nora.Nueva@Example.com",
+            "paciente-nombre": "Nora",
+            "paciente-apellido": "Nueva",
+            "paciente-telefono": "1177778888",
+            "paciente-dni": "40.404.040",
+            "accion": "agregar_paciente",
+            "next": self.url_pacientes,
+            **extra,
+        }
+
+    def test_la_pestana_muestra_el_formulario(self):
+        self.client.force_login(self.psicologo)
+        response = self.client.get(self.url_pacientes)
+        self.assertContains(response, 'name="accion" value="agregar_paciente"')
+        self.assertContains(response, 'name="paciente-email"')
+
+    def test_crea_el_paciente_en_la_cartera_y_le_manda_el_mail(self):
+        obra = services_mod.crear_obra_social(self.psicologo, "OSDE")
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.url, self._datos(**{"paciente-obra_social": obra.pk})
+            )
+        self.assertRedirects(response, self.url_pacientes)
+        paciente = Paciente.objects.get(email="nora.nueva@example.com")
+        self.assertEqual(paciente.dni, "40404040")
+        self.assertFalse(paciente.has_usable_password())
+        self.assertTrue(self.psicologo.pacientes.filter(pk=paciente.pk).exists())
+        self.assertFalse(Turno.objects.filter(paciente=paciente).exists())
+        ficha = FichaPaciente.objects.get(psicologo=self.psicologo, paciente=paciente)
+        self.assertEqual(ficha.obra_social, obra)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["nora.nueva@example.com"])
+        self.assertIn("te agregó como paciente", mail.outbox[0].subject)
+        self.assertIn("/recuperar-contrasena/confirmar/", mail.outbox[0].body)
+
+    def test_campos_obligatorios(self):
+        self.client.force_login(self.psicologo)
+        response = self.client.post(
+            self.url, {"accion": "agregar_paciente", "paciente-email": "x@example.com"}
+        )
+        self.assertEqual(response.status_code, 200)
+        errores = response.context["form_paciente"].errors
+        for campo in ("nombre", "apellido", "telefono"):
+            self.assertIn(campo, errores)
+        self.assertFalse(Paciente.objects.filter(email="x@example.com").exists())
+
+    def test_mail_de_la_cartera_o_de_otra_cuenta_se_rechaza(self):
+        self.psicologo.pacientes.add(self.paciente)
+        self.client.force_login(self.psicologo)
+        response = self.client.post(
+            self.url, self._datos(**{"paciente-email": self.paciente.email})
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Paciente existente")
+        response = self.client.post(
+            self.url, self._datos(**{"paciente-email": self.paciente_ajeno.email})
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Ese mail ya tiene una cuenta en Psiquito")
+        self.assertFalse(
+            self.psicologo.pacientes.filter(pk=self.paciente_ajeno.pk).exists()
+        )
+
+    def test_obra_social_ajena_no_es_valida(self):
+        ajena = services_mod.crear_obra_social(self.otro_psicologo, "Ajena")
+        self.client.force_login(self.psicologo)
+        response = self.client.post(
+            self.url, self._datos(**{"paciente-obra_social": ajena.pk})
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("obra_social", response.context["form_paciente"].errors)
+        self.assertFalse(Paciente.objects.filter(email="nora.nueva@example.com").exists())
+
+    @override_settings(PLAN_GRATIS_MAX_PACIENTES=1)
+    def test_respeta_el_limite_del_plan(self):
+        self.psicologo.pacientes.add(self.paciente)
+        self.client.force_login(self.psicologo)
+        response = self.client.post(self.url, self._datos())
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "plan Gratis permite hasta 1 pacientes")
+        self.assertFalse(Paciente.objects.filter(email="nora.nueva@example.com").exists())
+
+    def test_solo_psicologos(self):
+        self.client.force_login(self.paciente)
+        response = self.client.post(self.url, self._datos())
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(Paciente.objects.filter(email="nora.nueva@example.com").exists())
+
+    def test_alta_de_obra_social_sigue_funcionando(self):
+        self.client.force_login(self.psicologo)
+        response = self.client.post(self.url, {"nombre": "IOMA"})
+        self.assertRedirects(response, self.url)
+        self.assertTrue(
+            ObraSocialProfesional.objects.filter(psicologo=self.psicologo, nombre="IOMA").exists()
+        )
