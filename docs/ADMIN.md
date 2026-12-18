@@ -31,7 +31,14 @@ vuelve al login del panel.
 
 Cualquier otra persona logueada recibe 404 en todo `/panel-admin/`,
 incluidos `entrar/` y `salir/` (no se revela que existe); sin sesión, va a
-`/panel-admin/entrar/`.
+`/panel-admin/entrar/`. Con `ADMIN_EMAIL` vacío, todo `/panel-admin/`
+(también `entrar/`) da 404, incluso sin sesión. `salir/` ignora `next`.
+
+En el panel el logo lleva a la lista, no se muestra la navegación del
+profesional y el botón de la barra es "Salir". La app normal no tiene
+ningún link al panel. La ficha recibe `?volver=` (solo la ruta de la lista
+con `q`, `estado` y `pagina`; cualquier otra cosa se ignora) para que
+"Volver a la lista" y las acciones conserven los filtros.
 
 ## Qué muestra
 
@@ -93,8 +100,8 @@ Pro).
 2. `python manage.py migrate` (aplica `planes.0003_ajuste_plan_y_acciones_admin`:
    tablas `AjustePlan` y `AccionAdmin`; y `planes.0004_comision_0_50_y_quitar_pro_manual`:
    comisión personalizada de 0 a 50 y la acción "Quitar el Pro manual").
-   Si la 0003 ya estaba aplicada, antes de la 0004 verificar que no haya
-   comisiones personalizadas mayores a 50 (si no, el constraint nuevo falla).
+   Si la 0003 ya estaba aplicada, la 0004 lleva a 50 las comisiones
+   personalizadas mayores a 50 antes de agregar el constraint nuevo.
 3. Definir `ADMIN_EMAIL` en el `.env` (antes se llamaba `PANEL_ADMIN_EMAIL`)
    y reiniciar la app.
 4. Crear la cuenta si no existe y correr

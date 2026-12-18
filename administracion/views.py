@@ -1,12 +1,12 @@
 """Panel del administrador del sitio. Vistas finas: ver ``services`` y ``planes.admin_acciones``."""
 
 import posixpath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 from django.contrib import messages
 from django.contrib.auth.views import LoginView, LogoutView
 from django.core.paginator import Paginator
-from django.http import Http404
+from django.http import Http404, QueryDict
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse, reverse_lazy
 from django.utils import timezone
@@ -18,7 +18,7 @@ from planes.services import estado_admin
 from turnos.models import Psicologo
 
 from . import services
-from .decorators import admin_requerido, es_admin_panel
+from .decorators import admin_requerido, es_admin_panel, panel_habilitado
 from .forms import (
     BuscarProfesionalForm,
     DarProForm,
@@ -34,8 +34,9 @@ from .forms import (
 class EntrarView(LoginView):
     """Login of the panel (``/panel-admin/entrar/``); shares the site's session.
 
-    Only the administrator can log in here (``EntrarPanelForm``). Anyone
-    else already logged in: 404. The administrator already logged in: to
+    Only the administrator can log in here (``EntrarPanelForm``). Panel
+    disabled (empty ``ADMIN_EMAIL``): 404 to everyone. Anyone else already
+    logged in: 404. The administrator already logged in: to
     the list. After logging in, ``next`` only if it is safe and inside the
     panel; otherwise the list.
     """
@@ -45,6 +46,8 @@ class EntrarView(LoginView):
     next_page = reverse_lazy("administracion:usuarios")
 
     def dispatch(self, request, *args, **kwargs):
+        if not panel_habilitado():
+            raise Http404
         if request.user.is_authenticated:
             if not es_admin_panel(request.user):
                 raise Http404
@@ -66,19 +69,52 @@ class EntrarView(LoginView):
 
 
 class SalirView(LogoutView):
-    """Logout of the panel: POST only, back to the panel's login.
+    """Logout of the panel: POST only, always back to the panel's login.
 
-    Anyone else logged in: 404; anonymous: to the panel's login.
+    ``next`` is ignored. Panel disabled or anyone else logged in: 404;
+    anonymous: to the panel's login.
     """
 
     next_page = reverse_lazy("administracion:entrar")
 
+    def get_redirect_url(self, request=None):
+        return ""  # siempre next_page
+
     def dispatch(self, request, *args, **kwargs):
+        if not panel_habilitado():
+            raise Http404
         if not request.user.is_authenticated:
             return redirect("administracion:entrar")
         if not es_admin_panel(request.user):
             raise Http404
         return super().dispatch(request, *args, **kwargs)
+
+
+# Parámetros de la lista que se conservan al ir a la ficha y volver.
+PARAMETROS_LISTA = ("q", "estado", "pagina")
+
+
+def _volver_a_la_lista(valor):
+    """The list URL with its filters, from the ``volver`` parameter of the detail page.
+
+    Only accepts the list's own path plus a query string; of the query
+    string only ``q``, ``estado`` and ``pagina`` are kept (re-encoded).
+    Anything else: the plain list.
+    """
+    lista = reverse("administracion:usuarios")
+    partes = urlsplit(valor or "")
+    if partes.scheme or partes.netloc or partes.path != lista:
+        return lista
+    consulta = QueryDict(partes.query)
+    parametros = [(clave, consulta[clave]) for clave in PARAMETROS_LISTA if consulta.get(clave)]
+    return f"{lista}?{urlencode(parametros)}" if parametros else lista
+
+
+def _sufijo_volver(volver):
+    """``?volver=...`` for the detail page URL, only if the list had filters."""
+    if volver == reverse("administracion:usuarios"):
+        return ""
+    return f"?{urlencode({'volver': volver})}"
 
 
 # admin_requerido afuera: un POST de quien no es admin también da 404 (no 405).
@@ -95,9 +131,14 @@ def usuarios(request):
         services.profesionales(busqueda, estado_filtro, ahora),
         services.PROFESIONALES_POR_PAGINA,
     ).get_page(request.GET.get("pagina"))
-    filas = [(psicologo, estado_admin(psicologo, ahora)) for psicologo in pagina]
     parametros = request.GET.copy()
     parametros.pop("pagina", None)
+    filas = [(psicologo, estado_admin(psicologo, ahora)) for psicologo in pagina]
+    paginas = (
+        list(pagina.paginator.get_elided_page_range(pagina.number, on_each_side=1, on_ends=1))
+        if pagina.paginator.num_pages > 1
+        else []
+    )
     return render(
         request,
         "administracion/usuarios.html",
@@ -107,7 +148,10 @@ def usuarios(request):
             "estado_filtro": estado_filtro,
             "etiqueta_filtro": dict(form.fields["estado"].choices).get(estado_filtro, ""),
             "pagina": pagina,
+            "paginas": paginas,
+            "elipsis": pagina.paginator.ELLIPSIS,
             "filas": filas,
+            "sufijo_ficha": _sufijo_volver(_volver_a_la_lista(request.get_full_path())),
             "parametros": parametros.urlencode(),
         },
     )
@@ -123,6 +167,7 @@ def profesional(request, pk):
     """
     psicologo = services.profesional(pk)
     ahora = timezone.now()
+    volver = _volver_a_la_lista(request.GET.get("volver"))
     try:
         ajuste = psicologo.ajuste_plan
     except AjustePlan.DoesNotExist:
@@ -139,6 +184,9 @@ def profesional(request, pk):
         {
             "psicologo": psicologo,
             "estado": estado_admin(psicologo, ahora),
+            "volver": volver,
+            # Solo la parte de los filtros (los formularios la mandan de vuelta).
+            "volver_filtros": "" if volver == reverse("administracion:usuarios") else volver,
             "ajuste": ajuste,
             "ahora": ahora,
             "tiene_pro_manual": tiene_pro_manual,
@@ -164,7 +212,8 @@ def profesional(request, pk):
 def _accion(form_class, ejecutar):
     """POST view: validate ``form_class``, run ``ejecutar(psicologo, datos, admin)``, redirect.
 
-    Errors and results go as ``messages``; always back to the detail page.
+    Errors and results go as ``messages``; always back to the detail page
+    (keeping the list's filters if the form sends a valid ``volver``).
     """
 
     @admin_requerido
@@ -185,7 +234,10 @@ def _accion(form_class, ejecutar):
             for errores in form.errors.values():
                 for error in errores:
                     messages.error(request, error)
-        return redirect("administracion:profesional", pk=psicologo.pk)
+        volver = _volver_a_la_lista(request.POST.get("volver"))
+        return redirect(
+            reverse("administracion:profesional", args=[psicologo.pk]) + _sufijo_volver(volver)
+        )
 
     return vista
 

@@ -17,9 +17,18 @@ from django.http import Http404
 from django.urls import reverse
 
 
+def _email_admin():
+    return (settings.ADMIN_EMAIL or "").strip().lower()
+
+
+def panel_habilitado():
+    """Whether the panel is enabled (``ADMIN_EMAIL`` not empty)."""
+    return bool(_email_admin())
+
+
 def es_admin_panel(usuario):
     """Whether ``usuario`` is the site administrator (``ADMIN_EMAIL`` and staff)."""
-    email_admin = (settings.ADMIN_EMAIL or "").strip().lower()
+    email_admin = _email_admin()
     return bool(
         email_admin
         and usuario.is_authenticated
@@ -32,13 +41,15 @@ def es_admin_panel(usuario):
 def admin_requerido(vista):
     """Only the administrator gets in.
 
-    Anonymous: redirect to the panel's own login (``administracion:entrar``).
-    Anyone else logged in, or the panel disabled: 404, so the panel's
-    existence is not revealed.
+    Panel disabled: 404 to everyone, anonymous included. Anonymous:
+    redirect to the panel's own login (``administracion:entrar``). Anyone
+    else logged in: 404, so the panel's existence is not revealed.
     """
 
     @wraps(vista)
     def envoltura(request, *args, **kwargs):
+        if not panel_habilitado():
+            raise Http404
         if not request.user.is_authenticated:
             return redirect_to_login(
                 request.get_full_path(), reverse("administracion:entrar")

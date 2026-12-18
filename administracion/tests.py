@@ -1,6 +1,7 @@
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from io import StringIO
+from urllib.parse import urlencode
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -11,6 +12,7 @@ from django.test import Client, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import escape
 
 from pagos.services import crear_pago
 from planes import admin_acciones, mp
@@ -921,8 +923,51 @@ class EntrarSalirTests(_PanelMixin, TestCase):
     def test_setting_vacio_nadie_entra(self):
         with self.settings(ADMIN_EMAIL=""):
             respuesta = self._entrar()
-        self.assertContains(respuesta, MENSAJE_LOGIN_INVALIDO)
+        self.assertEqual(respuesta.status_code, 404)
         self.assertFalse(self._logueado())
+
+    def test_setting_vacio_todo_404_tambien_al_anonimo(self):
+        ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
+        accion = reverse("administracion:dar_pro", args=[self.psicologo.pk])
+        with self.settings(ADMIN_EMAIL=""):
+            for url in (self.url, self.url_entrar, ficha):
+                with self.subTest(url=url):
+                    self.assertEqual(self.client.get(url).status_code, 404)
+            for url in (self.url_entrar, self.url_salir, accion):
+                with self.subTest(url=url, metodo="POST"):
+                    self.assertEqual(self.client.post(url).status_code, 404)
+            # Logueado como el admin, tampoco.
+            self.client.force_login(self.admin)
+            for url in (self.url, self.url_entrar, ficha):
+                with self.subTest(url=url, logueado=True):
+                    self.assertEqual(self.client.get(url).status_code, 404)
+            self.assertEqual(self.client.post(self.url_salir).status_code, 404)
+            self.assertTrue(self._logueado())
+        self.assertFalse(AjustePlan.objects.exists())
+
+    def test_salir_ignora_next(self):
+        for siguiente in (
+            reverse("administracion:profesional", args=[self.psicologo.pk]),
+            "/agenda/",
+            "https://malo.example.com/",
+        ):
+            with self.subTest(next=siguiente):
+                self.client.force_login(self.admin)
+                respuesta = self.client.post(f"{self.url_salir}?next={siguiente}", {"next": siguiente})
+                self.assertRedirects(respuesta, self.url_entrar, fetch_redirect_response=False)
+                self.assertFalse(self._logueado())
+        # Anónimo, igual.
+        respuesta = self.client.post(self.url_salir, {"next": "/agenda/"})
+        self.assertRedirects(respuesta, self.url_entrar, fetch_redirect_response=False)
+
+    def test_pantalla_de_entrar_accesible(self):
+        respuesta = self.client.get(self.url_entrar)
+        self.assertContains(respuesta, "<h1>Panel de administración</h1>", html=True)
+        self.assertContains(respuesta, 'autocomplete="username"')
+        self.assertContains(respuesta, 'autocomplete="current-password"')
+        respuesta = self._entrar(clave="otra-clave")
+        self.assertContains(respuesta, 'role="alert" id="login-error"')
+        self.assertContains(respuesta, 'aria-describedby="login-error"', count=2)
 
     def test_csrf_obligatorio(self):
         cliente = Client(enforce_csrf_checks=True)
@@ -1312,3 +1357,142 @@ class ProManualPuntaAPuntaTests(_PanelMixin, TestCase):
         )
         pago = crear_pago(turno, Decimal("10000.00"), "ARS")
         self.assertEqual(pago.comision, Decimal("5000.00"))
+
+
+class InterfazTests(_PanelMixin, TestCase):
+    """Textos y estructura de la interfaz del panel."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.admin)
+        self.url_ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
+
+    def test_barra_superior_del_panel(self):
+        for url in (self.url, self.url_ficha):
+            with self.subTest(url=url):
+                respuesta = self.client.get(url)
+                # Botón "Salir" que manda POST a la salida del panel.
+                self.assertContains(
+                    respuesta,
+                    f'<form method="post" action="{reverse("administracion:salir")}" class="inline-form">',
+                )
+                self.assertContains(respuesta, '<button type="submit" class="btn btn-secondary">Salir</button>', html=True)
+                self.assertNotContains(respuesta, "Cerrar sesión")
+                # El logo va a la lista del panel, no a la agenda.
+                self.assertContains(respuesta, f'<a href="{self.url}" class="brand">Psiquito</a>', html=True)
+                self.assertNotContains(respuesta, f'href="{reverse("turnos:agenda")}"')
+                # Sin la navegación del profesional.
+                self.assertNotContains(respuesta, "section-nav")
+
+    def test_la_app_no_linkea_al_panel(self):
+        self.client.force_login(self.psicologo)
+        respuesta = self.client.get(reverse("turnos:agenda"))
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertNotContains(respuesta, "/panel-admin/")
+        self.assertContains(respuesta, f'href="{reverse("turnos:agenda")}" class="brand"')
+
+    def test_estado_con_icono_y_texto(self):
+        respuesta = self.client.get(self.url)
+        self.assertContains(
+            respuesta,
+            '<span class="estado-admin__etiqueta estado-admin--neutro">'
+            '<span class="estado-admin__icono" aria-hidden="true">○</span> Gratis</span>',
+            html=True,
+        )
+        AjustePlan.objects.create(psicologo=self.psicologo, pro_regalado_hasta=self.ahora + timedelta(days=5))
+        respuesta = self.client.get(self.url)
+        self.assertContains(
+            respuesta,
+            '<span class="estado-admin__etiqueta estado-admin--exito">'
+            '<span class="estado-admin__icono" aria-hidden="true">✦</span> Pro manual</span>',
+            html=True,
+        )
+
+    def test_resumen_y_tabla(self):
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, '<p class="admin-resumen" aria-live="polite">')
+        self.assertContains(respuesta, "<strong>1 profesional</strong>", html=True)
+        self._psicologo(2)
+        respuesta = self.client.get(self.url, {"estado": "gratis"})
+        self.assertContains(respuesta, "<strong>2 profesionales</strong>", html=True)
+        self.assertContains(respuesta, 'aria-labelledby="caption-profesionales"')
+        self.assertContains(respuesta, "Limpiar filtros")
+        for etiqueta in ("Nombre", "Email", "Plan/estado", "Alta", "Turnos", "Pacientes", "Comisión"):
+            self.assertContains(respuesta, f'data-label="{etiqueta}"')
+        self.assertNotContains(self.client.get(self.url), "Limpiar filtros")
+
+    def test_estado_vacio(self):
+        Psicologo.objects.all().delete()
+        self.assertContains(self.client.get(self.url), "Todavía no hay profesionales registrados.")
+
+    def test_paginacion_con_aria_current(self):
+        for numero in range(2, 53):
+            self._psicologo(numero)
+        respuesta = self.client.get(self.url, {"q": "example", "estado": "gratis", "pagina": 2})
+        self.assertContains(respuesta, '<nav class="paginacion paginacion-admin" aria-label="Páginas de profesionales">')
+        self.assertContains(
+            respuesta,
+            '<a class="paginacion-admin__link" href="?q=example&amp;estado=gratis&amp;pagina=2" aria-current="page">',
+        )
+        self.assertContains(respuesta, 'aria-current="page"', count=1)
+        self.assertContains(respuesta, "q=example&amp;estado=gratis&amp;pagina=1")
+
+    def test_ficha_conserva_los_filtros_de_la_lista(self):
+        respuesta = self.client.get(self.url, {"q": "ana", "estado": "gratis"})
+        volver = f"{self.url}?q=ana&estado=gratis"
+        sufijo = "?" + urlencode({"volver": volver})
+        self.assertContains(respuesta, f'href="{self.url_ficha}{escape(sufijo)}"')
+        respuesta = self.client.get(self.url_ficha + sufijo)
+        self.assertEqual(respuesta.context["volver"], volver)
+        self.assertContains(respuesta, f'<a href="{escape(volver)}">', count=1)
+        self.assertContains(respuesta, f'name="volver" value="{escape(volver)}"', count=3)
+        # Las acciones vuelven a la ficha con los filtros.
+        respuesta = self.client.post(
+            reverse("administracion:dar_pro", args=[self.psicologo.pk]),
+            {"meses": 1, "confirmar": "on", "volver": volver},
+        )
+        self.assertRedirects(respuesta, self.url_ficha + sufijo)
+
+    def test_volver_solo_acepta_la_lista(self):
+        for valor in (
+            "https://malo.example.com/panel-admin/?q=ana",
+            "//malo.example.com/panel-admin/",
+            "/agenda/?q=ana",
+            "/panel-admin/1/",
+            "javascript:alert(1)",
+        ):
+            with self.subTest(volver=valor):
+                respuesta = self.client.get(self.url_ficha, {"volver": valor})
+                self.assertEqual(respuesta.context["volver"], self.url)
+                self.assertEqual(respuesta.context["volver_filtros"], "")
+        # De la querystring solo quedan q, estado y pagina.
+        respuesta = self.client.get(
+            self.url_ficha, {"volver": f"{self.url}?q=ana&next=//malo&pagina=2"}
+        )
+        self.assertEqual(respuesta.context["volver"], f"{self.url}?q=ana&pagina=2")
+        respuesta = self.client.post(
+            reverse("administracion:dar_pro", args=[self.psicologo.pk]),
+            {"meses": 1, "confirmar": "on", "volver": "https://malo.example.com/"},
+        )
+        self.assertRedirects(respuesta, self.url_ficha)
+
+    def test_aviso_de_mercado_pago(self):
+        self._suscripcion(self.psicologo, autorizada_en=self.ahora)
+        respuesta = self.client.get(self.url_ficha)
+        self.assertContains(respuesta, '<div class="alert alert--aviso admin-aviso-mp" role="status">')
+        self.assertContains(respuesta, "Las acciones de este panel no tocan Mercado Pago.")
+
+    def test_acciones_que_no_aplican_se_explican(self):
+        respuesta = self.client.get(self.url_ficha)
+        self.assertContains(respuesta, "No aplica: no tiene un Pro manual vigente.")
+        self.assertContains(respuesta, "No aplica: no tiene una prueba extendida vigente.")
+        self.assertContains(respuesta, "No aplica: ya tiene la comisión de su plan.")
+        AjustePlan.objects.create(
+            psicologo=self.psicologo, pro_regalado_hasta=self.ahora + timedelta(days=5),
+            prueba_extendida_hasta=self.ahora + timedelta(days=5), comision_porcentaje=Decimal("2"),
+        )
+        respuesta = self.client.get(self.url_ficha)
+        self.assertNotContains(respuesta, "No aplica")
+        self.assertContains(respuesta, 'class="btn btn-danger"', count=3)
+        self.assertContains(respuesta, "Volver a la lista")
+

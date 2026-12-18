@@ -1,41 +1,50 @@
-{% extends "base_panel.html" %}
+{% extends "administracion/base.html" %}
 
 {% block title %}{{ psicologo.first_name }} {{ psicologo.last_name }} · Administración · Psiquito{% endblock %}
 
-{% block role_badge %}
-  <span class="role-pill">Administración</span>
-{% endblock %}
-
-{% block logout_url %}{% url 'administracion:salir' %}{% endblock %}
-
 {% block content %}
-  <div class="page-header">
+  <p class="admin-volver"><a href="{{ volver }}"><span aria-hidden="true">←</span> Volver a la lista</a></p>
+
+  <div class="page-header admin-ficha-header">
     <div>
-      <p><a href="{% url 'administracion:usuarios' %}">← Profesionales</a></p>
       <h1>{{ psicologo.first_name }} {{ psicologo.last_name }}</h1>
-      <p class="page-subtitle">{{ psicologo.email }}. De sus pacientes solo se muestran cantidades.</p>
+      <p class="page-subtitle admin-ficha-header__email">{{ psicologo.email }}</p>
+      <div class="admin-ficha-header__estado">{% include "administracion/_estado.html" %}</div>
     </div>
   </div>
+
+  {% if suscripcion_vigente %}
+    <div class="alert alert--aviso admin-aviso-mp" role="status">
+      <span class="alert__icono" aria-hidden="true">ℹ</span>
+      <span>Tiene una suscripción en Mercado Pago ({{ suscripcion.get_estado_display|lower }}): sus cobros siguen igual aunque le des un beneficio. Las acciones de este panel no tocan Mercado Pago.</span>
+    </div>
+  {% endif %}
 
   <section class="card" aria-labelledby="titulo-plan">
     <div class="card__header">
       <h2 class="card__title" id="titulo-plan">Plan y comisión</h2>
     </div>
-    <dl class="datos-turno">
+    <p class="secondary-cell">De sus pacientes solo se muestran cantidades.</p>
+    <dl class="datos-turno admin-datos">
       <div>
         <dt>Estado</dt>
-        <dd>
-          {% include "administracion/_estado.html" %}
-        </dd>
-      </div>
-      <div><dt>Alta</dt><dd>{{ psicologo.date_joined|date:"d/m/Y" }}</dd></div>
-      <div>
-        <dt>Prueba extendida</dt>
-        <dd>{% if ajuste.prueba_extendida_hasta %}Hasta el {{ ajuste.prueba_extendida_hasta|date:"d/m/Y H:i" }} hs{% if ajuste.prueba_extendida_hasta <= ahora %} (vencida){% endif %}{% else %}—{% endif %}</dd>
+        <dd>{% include "administracion/_estado.html" %}</dd>
       </div>
       <div>
-        <dt>Pro manual</dt>
-        <dd>{% if ajuste.pro_regalado_hasta %}Hasta el {{ ajuste.pro_regalado_hasta|date:"d/m/Y H:i" }} hs{% if ajuste.pro_regalado_hasta <= ahora %} (vencido){% endif %}{% else %}—{% endif %}</dd>
+        <dt>Hasta</dt>
+        <dd>{% if estado.hasta %}{{ estado.hasta|date:"d/m/Y" }}{% elif estado.estado == "pro" %}Se renueva cada mes{% else %}—{% endif %}</dd>
+      </div>
+      <div>
+        <dt>Prueba extendida hasta</dt>
+        <dd>{% if ajuste.prueba_extendida_hasta %}{{ ajuste.prueba_extendida_hasta|date:"d/m/Y H:i" }} hs{% if ajuste.prueba_extendida_hasta <= ahora %} (vencida){% endif %}{% else %}—{% endif %}</dd>
+      </div>
+      <div>
+        <dt>Pro manual hasta</dt>
+        <dd>{% if ajuste.pro_regalado_hasta %}{{ ajuste.pro_regalado_hasta|date:"d/m/Y H:i" }} hs{% if ajuste.pro_regalado_hasta <= ahora %} (vencido){% endif %}{% else %}—{% endif %}</dd>
+      </div>
+      <div>
+        <dt>Comisión vigente</dt>
+        <dd>{{ estado.comision|floatformat:"-2" }}&nbsp;% <span class="estado-admin__detalle secondary-cell">{% if estado.comision_personalizada %}Personalizada{% else %}La del plan{% endif %}</span></dd>
       </div>
       <div>
         <dt>Suscripción en Mercado Pago</dt>
@@ -43,19 +52,16 @@
           {% if suscripcion %}
             {{ suscripcion.get_estado_display }}{% if suscripcion.estado == "cancelada" and suscripcion.cancelada_en %} el {{ suscripcion.cancelada_en|date:"d/m/Y" }}{% endif %}
             {% if suscripcion_vigente and suscripcion.proximo_cobro %}
-              <div class="secondary-cell">Próximo cobro: {{ suscripcion.proximo_cobro|date:"d/m/Y" }}</div>
+              <span class="estado-admin__detalle secondary-cell">Próximo cobro: {{ suscripcion.proximo_cobro|date:"d/m/Y" }}</span>
             {% endif %}
           {% else %}
             Nunca se suscribió
           {% endif %}
         </dd>
       </div>
-      <div>
-        <dt>Comisión</dt>
-        <dd>{{ estado.comision|floatformat:"-2" }}% <span class="secondary-cell">({% if estado.comision_personalizada %}personalizada{% else %}la del plan{% endif %})</span></dd>
-      </div>
-      <div><dt>Turnos</dt><dd>{{ psicologo.cantidad_turnos }}</dd></div>
-      <div><dt>Pacientes</dt><dd>{{ psicologo.cantidad_pacientes }}</dd></div>
+      <div><dt>Alta</dt><dd class="admin-numero">{{ psicologo.date_joined|date:"d/m/Y" }}</dd></div>
+      <div><dt>Turnos</dt><dd class="admin-numero">{{ psicologo.cantidad_turnos }}</dd></div>
+      <div><dt>Pacientes</dt><dd class="admin-numero">{{ psicologo.cantidad_pacientes }}</dd></div>
     </dl>
   </section>
 
@@ -63,120 +69,128 @@
     <div class="card__header">
       <h2 class="card__title" id="titulo-acciones">Acciones</h2>
     </div>
-    {% if suscripcion_vigente %}
-      <div class="alert alert--info" role="note">
-        <span class="alert__icono" aria-hidden="true">ℹ</span>
-        <span>Tiene una suscripción en Mercado Pago ({{ suscripcion.get_estado_display|lower }}): sus cobros siguen igual aunque le des un beneficio. Nada de lo que hagas acá toca Mercado Pago.</span>
-      </div>
-    {% endif %}
-    <p class="secondary-cell">Los cambios valen desde ahora: no tocan Mercado Pago ni la comisión de los cobros ya creados. Todas las acciones piden confirmación.</p>
+    <p class="secondary-cell">Valen desde ahora y no cambian la comisión de los cobros ya creados. Todas piden confirmación.</p>
 
-    <details class="create-panel">
-      <summary>Extender la prueba gratis</summary>
-      <div class="create-panel__body">
+    <div class="admin-acciones">
+      <section class="admin-accion" aria-labelledby="titulo-extender">
+        <h3 class="admin-accion__titulo" id="titulo-extender">Extender la prueba gratis</h3>
+        <p class="admin-accion__ayuda">Suma días o meses de prueba gratis.</p>
         <form method="post" action="{% url 'administracion:extender_prueba' psicologo.pk %}" novalidate>
           {% csrf_token %}
-          <div class="field">
-            <label for="extender-cantidad">{{ extender_form.cantidad.label }} (1 a 180 días o 1 a 6 meses)</label>
-            <input type="number" name="{{ extender_form.cantidad.html_name }}" id="extender-cantidad" min="1" max="180" required>
+          {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+          <div class="admin-accion__campos">
+            <div class="field">
+              <label for="extender-cantidad">{{ extender_form.cantidad.label }}</label>
+              <input type="number" name="{{ extender_form.cantidad.html_name }}" id="extender-cantidad" min="1" max="180" inputmode="numeric" required aria-describedby="extender-cantidad-ayuda">
+            </div>
+            <div class="field">
+              <label for="extender-unidad">{{ extender_form.unidad.label }}</label>
+              <select name="{{ extender_form.unidad.html_name }}" id="extender-unidad">
+                {% for valor, texto in extender_form.unidad.field.choices %}
+                  <option value="{{ valor }}"{% if valor == extender_form.unidad.initial %} selected{% endif %}>{{ texto }}</option>
+                {% endfor %}
+              </select>
+            </div>
           </div>
-          <div class="field">
-            <label for="extender-unidad">{{ extender_form.unidad.label }}</label>
-            <select name="{{ extender_form.unidad.html_name }}" id="extender-unidad">
-              {% for valor, texto in extender_form.unidad.field.choices %}
-                <option value="{{ valor }}"{% if valor == extender_form.unidad.initial %} selected{% endif %}>{{ texto }}</option>
-              {% endfor %}
-            </select>
-          </div>
-          <p class="secondary-cell">Se suman desde lo más tardío entre hoy, la prueba extendida actual y el fin de la prueba de Mercado Pago en curso. Los meses son calendario.</p>
+          <p class="secondary-cell" id="extender-cantidad-ayuda">De 1 a 180 días o de 1 a 6 meses, desde lo más tardío entre hoy, la prueba extendida y la de Mercado Pago.</p>
           {% include "administracion/_confirmar.html" with field=extender_form.confirmar id="extender-confirmar" %}
-          <div class="form-actions">
+          <div class="form-actions admin-accion__botones">
             <button type="submit" class="btn btn-primary">Extender la prueba</button>
           </div>
         </form>
-      </div>
-    </details>
+      </section>
 
-    <details class="create-panel">
-      <summary>Dar Pro manual</summary>
-      <div class="create-panel__body">
+      <section class="admin-accion" aria-labelledby="titulo-dar-pro">
+        <h3 class="admin-accion__titulo" id="titulo-dar-pro">Dar Pro manual</h3>
+        <p class="admin-accion__ayuda">Pro sin cargo; al vencer vuelve a su plan.</p>
         <form method="post" action="{% url 'administracion:dar_pro' psicologo.pk %}" novalidate>
           {% csrf_token %}
-          <div class="field">
-            <label for="dar-pro-meses">{{ dar_pro_form.meses.label }} (1 a 24)</label>
-            <input type="number" name="{{ dar_pro_form.meses.html_name }}" id="dar-pro-meses" min="1" max="24" required>
+          {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+          <div class="admin-accion__campos">
+            <div class="field">
+              <label for="dar-pro-meses">{{ dar_pro_form.meses.label }}</label>
+              <input type="number" name="{{ dar_pro_form.meses.html_name }}" id="dar-pro-meses" min="1" max="24" inputmode="numeric" required aria-describedby="dar-pro-meses-ayuda">
+              <p class="secondary-cell" id="dar-pro-meses-ayuda">De 1 a 24 meses calendario, desde hoy o desde el fin del Pro manual actual. Conserva sus pacientes al vencer.</p>
+            </div>
           </div>
-          <p class="secondary-cell">Pro sin cargo por meses calendario desde hoy o desde el fin del Pro manual actual, si es más tarde. Al vencer vuelve a su plan: conserva sus pacientes, pero en Gratis no puede sumar nuevos mientras tenga 15 o más.</p>
           {% include "administracion/_confirmar.html" with field=dar_pro_form.confirmar id="dar-pro-confirmar" %}
-          <div class="form-actions">
+          <div class="form-actions admin-accion__botones">
             <button type="submit" class="btn btn-primary">Dar Pro manual</button>
           </div>
         </form>
-      </div>
-    </details>
+      </section>
 
-    {% if tiene_pro_manual %}
-      <details class="create-panel">
-        <summary>Quitar el Pro manual</summary>
-        <div class="create-panel__body">
-          <form method="post" action="{% url 'administracion:quitar_pro_manual' psicologo.pk %}" novalidate>
-            {% csrf_token %}
-            {% include "administracion/_confirmar.html" with field=quitar_pro_manual_form.confirmar id="quitar-pro-manual-confirmar" %}
-            <div class="form-actions">
-              <button type="submit" class="btn btn-danger">Quitar el Pro manual</button>
-            </div>
-          </form>
-        </div>
-      </details>
-    {% endif %}
-
-    {% if tiene_prueba_extendida %}
-      <details class="create-panel">
-        <summary>Quitar la prueba extendida</summary>
-        <div class="create-panel__body">
-          <form method="post" action="{% url 'administracion:quitar_beneficio' psicologo.pk %}" novalidate>
-            {% csrf_token %}
-            {% include "administracion/_confirmar.html" with field=quitar_beneficio_form.confirmar id="quitar-beneficio-confirmar" %}
-            <div class="form-actions">
-              <button type="submit" class="btn btn-danger">Quitar la prueba extendida</button>
-            </div>
-          </form>
-        </div>
-      </details>
-    {% endif %}
-
-    <details class="create-panel">
-      <summary>Fijar una comisión</summary>
-      <div class="create-panel__body">
+      <section class="admin-accion" aria-labelledby="titulo-fijar-comision">
+        <h3 class="admin-accion__titulo" id="titulo-fijar-comision">Fijar una comisión</h3>
+        <p class="admin-accion__ayuda">Para los cobros que se creen desde ahora.</p>
         <form method="post" action="{% url 'administracion:fijar_comision' psicologo.pk %}" novalidate>
           {% csrf_token %}
-          <div class="field">
-            <label for="fijar-comision">{{ comision_form.porcentaje.label }}</label>
-            <input type="text" name="{{ comision_form.porcentaje.html_name }}" id="fijar-comision" inputmode="decimal" autocomplete="off" maxlength="10" required aria-describedby="fijar-comision-ayuda">
-            <p class="secondary-cell" id="fijar-comision-ayuda">Entre 0 y 50, hasta 2 decimales (por ejemplo 1,5). Vale para los cobros que se creen desde ahora.</p>
+          {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+          <div class="admin-accion__campos">
+            <div class="field">
+              <label for="fijar-comision">{{ comision_form.porcentaje.label }}</label>
+              <input type="text" name="{{ comision_form.porcentaje.html_name }}" id="fijar-comision" inputmode="decimal" autocomplete="off" maxlength="10" required aria-describedby="fijar-comision-ayuda">
+              <p class="secondary-cell" id="fijar-comision-ayuda">Entre 0 y 50, hasta 2 decimales (por ejemplo 1,5).</p>
+            </div>
           </div>
           {% include "administracion/_confirmar.html" with field=comision_form.confirmar id="fijar-comision-confirmar" %}
-          <div class="form-actions">
+          <div class="form-actions admin-accion__botones">
             <button type="submit" class="btn btn-primary">Fijar la comisión</button>
           </div>
         </form>
-      </div>
-    </details>
+      </section>
 
-    {% if estado.comision_personalizada %}
-      <details class="create-panel">
-        <summary>Quitar la comisión personalizada</summary>
-        <div class="create-panel__body">
+      <section class="admin-accion{% if tiene_pro_manual %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-pro-manual">
+        <h3 class="admin-accion__titulo" id="titulo-quitar-pro-manual">Quitar el Pro manual</h3>
+        {% if tiene_pro_manual %}
+          <p class="admin-accion__ayuda">Termina el Pro manual ahora.</p>
+          <form method="post" action="{% url 'administracion:quitar_pro_manual' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=quitar_pro_manual_form.confirmar id="quitar-pro-manual-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Quitar el Pro manual</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="admin-accion__ayuda">No aplica: no tiene un Pro manual vigente.</p>
+        {% endif %}
+      </section>
+
+      <section class="admin-accion{% if tiene_prueba_extendida %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-prueba">
+        <h3 class="admin-accion__titulo" id="titulo-quitar-prueba">Quitar la prueba extendida</h3>
+        {% if tiene_prueba_extendida %}
+          <p class="admin-accion__ayuda">Termina la prueba extendida ahora.</p>
+          <form method="post" action="{% url 'administracion:quitar_beneficio' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=quitar_beneficio_form.confirmar id="quitar-beneficio-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Quitar la prueba extendida</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="admin-accion__ayuda">No aplica: no tiene una prueba extendida vigente.</p>
+        {% endif %}
+      </section>
+
+      <section class="admin-accion{% if estado.comision_personalizada %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-comision">
+        <h3 class="admin-accion__titulo" id="titulo-quitar-comision">Quitar la comisión personalizada</h3>
+        {% if estado.comision_personalizada %}
+          <p class="admin-accion__ayuda">Vuelve a la comisión de su plan.</p>
           <form method="post" action="{% url 'administracion:quitar_comision' psicologo.pk %}" novalidate>
             {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
             {% include "administracion/_confirmar.html" with field=quitar_comision_form.confirmar id="quitar-comision-confirmar" %}
-            <div class="form-actions">
+            <div class="form-actions admin-accion__botones">
               <button type="submit" class="btn btn-danger">Quitar la comisión personalizada</button>
             </div>
           </form>
-        </div>
-      </details>
-    {% endif %}
+        {% else %}
+          <p class="admin-accion__ayuda">No aplica: ya tiene la comisión de su plan.</p>
+        {% endif %}
+      </section>
+    </div>
   </section>
 
   <section class="card" aria-labelledby="titulo-suscripciones">
@@ -184,8 +198,8 @@
       <h2 class="card__title" id="titulo-suscripciones">Historial de suscripción</h2>
     </div>
     {% if suscripciones %}
-      <div class="table-wrap" role="region" tabindex="0" aria-labelledby="caption-suscripciones">
-        <table class="tabla-admin">
+      <div class="table-wrap admin-tabla-wrap" role="region" tabindex="0" aria-labelledby="caption-suscripciones">
+        <table class="tabla-admin tabla-admin--apilable">
           <caption id="caption-suscripciones">Suscripciones de Mercado Pago de esta cuenta, las más nuevas primero.</caption>
           <thead>
             <tr>
@@ -201,20 +215,20 @@
           <tbody>
             {% for s in suscripciones %}
               <tr>
-                <td data-label="Creada">{{ s.creada_en|date:"d/m/Y" }}</td>
+                <td data-label="Creada" class="admin-numero">{{ s.creada_en|date:"d/m/Y" }}</td>
                 <td data-label="Estado">{{ s.get_estado_display }}</td>
                 <td data-label="Con prueba">{{ s.con_prueba_gratis|yesno:"Sí,No" }}</td>
-                <td data-label="Autorizada">{{ s.autorizada_en|date:"d/m/Y"|default:"—" }}</td>
-                <td data-label="Próximo cobro">{{ s.proximo_cobro|date:"d/m/Y"|default:"—" }}</td>
+                <td data-label="Autorizada" class="admin-numero">{{ s.autorizada_en|date:"d/m/Y"|default:"—" }}</td>
+                <td data-label="Próximo cobro" class="admin-numero">{{ s.proximo_cobro|date:"d/m/Y"|default:"—" }}</td>
                 <td data-label="Último cobro">{% if s.ultimo_cobro_estado %}{{ s.get_ultimo_cobro_estado_display }}{% if s.ultimo_cobro_en %} ({{ s.ultimo_cobro_en|date:"d/m/Y" }}){% endif %}{% else %}—{% endif %}</td>
-                <td data-label="Cancelada">{{ s.cancelada_en|date:"d/m/Y"|default:"—" }}</td>
+                <td data-label="Cancelada" class="admin-numero">{{ s.cancelada_en|date:"d/m/Y"|default:"—" }}</td>
               </tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
     {% else %}
-      <div class="empty-state" role="status">
+      <div class="empty-state">
         <strong>Nunca se suscribió.</strong>
       </div>
     {% endif %}
@@ -225,8 +239,8 @@
       <h2 class="card__title" id="titulo-eventos">Eventos del plan</h2>
     </div>
     {% if eventos %}
-      <div class="table-wrap" role="region" tabindex="0" aria-labelledby="caption-eventos">
-        <table class="tabla-admin">
+      <div class="table-wrap admin-tabla-wrap" role="region" tabindex="0" aria-labelledby="caption-eventos">
+        <table class="tabla-admin tabla-admin--apilable">
           <caption id="caption-eventos">Cambios de estado de sus suscripciones (hasta los últimos 50), los más nuevos primero.</caption>
           <thead>
             <tr>
@@ -239,7 +253,7 @@
           <tbody>
             {% for evento in eventos %}
               <tr>
-                <td data-label="Fecha">{{ evento.creado_en|date:"d/m/Y H:i" }} hs</td>
+                <td data-label="Fecha" class="admin-numero">{{ evento.creado_en|date:"d/m/Y H:i" }} hs</td>
                 <td data-label="Cambio">{{ evento.get_estado_anterior_display }} → {{ evento.get_estado_nuevo_display }}</td>
                 <td data-label="Origen">{{ evento.get_origen_display }}</td>
                 <td data-label="Detalle">{{ evento.detalle|default:"—" }}</td>
@@ -249,7 +263,7 @@
         </table>
       </div>
     {% else %}
-      <div class="empty-state" role="status">
+      <div class="empty-state">
         <strong>Todavía no hay eventos del plan.</strong>
       </div>
     {% endif %}
@@ -260,8 +274,8 @@
       <h2 class="card__title" id="titulo-historial">Historial de acciones</h2>
     </div>
     {% if historial %}
-      <div class="table-wrap" role="region" tabindex="0" aria-labelledby="caption-historial">
-        <table class="tabla-admin">
+      <div class="table-wrap admin-tabla-wrap" role="region" tabindex="0" aria-labelledby="caption-historial">
+        <table class="tabla-admin tabla-admin--apilable">
           <caption id="caption-historial">Acciones del administrador sobre esta cuenta (hasta las últimas 50), las más nuevas primero.</caption>
           <thead>
             <tr>
@@ -274,17 +288,17 @@
           <tbody>
             {% for accion in historial %}
               <tr>
-                <td data-label="Fecha">{{ accion.creado_en|date:"d/m/Y H:i" }} hs</td>
+                <td data-label="Fecha" class="admin-numero">{{ accion.creado_en|date:"d/m/Y H:i" }} hs</td>
                 <td data-label="Acción">{{ accion.get_accion_display }}</td>
                 <td data-label="Detalle">{{ accion.detalle|default:"—" }}</td>
-                <td data-label="Hecha por">{% if accion.admin %}{{ accion.admin.email }}{% else %}Cuenta borrada{% endif %}</td>
+                <td data-label="Hecha por" class="tabla-admin__email">{% if accion.admin %}{{ accion.admin.email }}{% else %}Cuenta borrada{% endif %}</td>
               </tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
     {% else %}
-      <div class="empty-state" role="status">
+      <div class="empty-state">
         <strong>Todavía no hay acciones sobre esta cuenta.</strong>
       </div>
     {% endif %}

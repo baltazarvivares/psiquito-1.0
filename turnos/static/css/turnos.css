@@ -40,6 +40,7 @@
   /* Tipografía */
   --fuente: system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --texto-xs: 15px;
+  --texto-sm: 16px;
   --texto-base: 17px;
   --texto-md: 20px;
   --texto-lg: 24px;
@@ -3575,7 +3576,94 @@ form fieldset.field legend {
   cursor: not-allowed;
 }
 
-/* ---------- Panel del administrador ---------- */
+/* ==========================================================================
+   Panel de administración (/panel-admin/)
+   ========================================================================== */
+
+/* Todo el texto del panel, de 16px para arriba: el texto chico del sistema
+   (--texto-xs) sube a --texto-sm dentro del panel y de su login. */
+.panel-admin {
+  --texto-xs: var(--texto-sm);
+}
+
+/* ---------- Estado del plan (ícono + texto, un color por estado) ---------- */
+
+.estado-admin {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--esp-1) var(--esp-2);
+}
+
+.estado-admin__etiqueta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-1);
+  padding: 2px var(--esp-3);
+  border-radius: 980px;
+  border: 1px solid currentColor;
+  font-size: var(--texto-sm);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.estado-admin__icono {
+  font-size: var(--texto-base);
+  line-height: 1;
+}
+
+.estado-admin--exito {
+  background: var(--estado-confirmado-fondo);
+  color: var(--estado-confirmado);
+}
+
+.estado-admin--aviso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+}
+
+.estado-admin--peligro {
+  background: var(--estado-cancelado-fondo);
+  color: var(--estado-cancelado);
+}
+
+.estado-admin--neutro {
+  background: var(--superficie-suave);
+  color: var(--texto);
+  border-color: var(--borde-campo);
+}
+
+/* Marca de cobro rechazado: además del color, borde más grueso. */
+.estado-admin--marca {
+  border-width: 2px;
+}
+
+.estado-admin__detalle {
+  display: block;
+  margin-top: var(--esp-1);
+}
+
+/* ---------- Lista ---------- */
+
+.admin-filtros {
+  margin-bottom: var(--esp-4);
+}
+
+.admin-resumen {
+  margin: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+}
+
+.admin-resumen strong {
+  color: var(--texto);
+}
+
+.tabla-admin caption {
+  text-align: left;
+  padding: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+  font-size: var(--texto-sm);
+}
 
 /* El nombre del profesional es el encabezado de cada fila: se ve como una
    celda destacada, no como un encabezado de columna. */
@@ -3590,4 +3678,265 @@ form fieldset.field legend {
 
 .tabla-admin tbody tr:last-child th {
   border-bottom: none;
+}
+
+/* El link del nombre: zona de toque de 44px. */
+.tabla-admin th[scope="row"] a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  margin: calc(-1 * var(--esp-3)) 0;
+  text-decoration: underline;
+}
+
+/* Corta el email solo si no entra (break-word no angosta la columna). */
+.tabla-admin__email {
+  overflow-wrap: break-word;
+}
+
+.tabla-admin__numero,
+.admin-numero {
+  font-variant-numeric: tabular-nums;
+}
+
+.tabla-admin .tabla-admin__numero {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Paginación: números con aria-current, cada link de 44px. */
+.paginacion-admin {
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
+.paginacion-admin .paginacion__actual {
+  margin: 0;
+}
+
+.paginacion-admin__lista {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--esp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.paginacion-admin__link,
+.paginacion-admin__elipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--esp-1);
+  min-width: var(--toque-min);
+  min-height: var(--toque-min);
+  padding: 0 var(--esp-3);
+  border-radius: var(--radio-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.paginacion-admin__link {
+  border: 1px solid var(--borde-campo);
+  background: var(--superficie);
+  color: var(--texto);
+  font-weight: 600;
+}
+
+.paginacion-admin__link:hover {
+  background: var(--superficie-suave);
+  color: var(--texto);
+  text-decoration: none;
+}
+
+.paginacion-admin__link[aria-current="page"] {
+  background: var(--primario);
+  border-color: var(--primario);
+  color: var(--superficie);
+}
+
+.paginacion-admin__elipsis {
+  color: var(--texto-secundario);
+}
+
+/* ---------- Ficha ---------- */
+
+.admin-volver {
+  margin: 0 0 var(--esp-3);
+}
+
+.admin-volver a {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  font-weight: 600;
+}
+
+.admin-ficha-header__email {
+  overflow-wrap: anywhere;
+}
+
+.admin-ficha-header__estado {
+  margin-top: var(--esp-3);
+}
+
+.admin-datos {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+}
+
+.alert--aviso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+  border-color: var(--estado-pendiente);
+}
+
+.admin-aviso-mp {
+  margin-bottom: var(--esp-5);
+}
+
+.admin-acciones {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: var(--esp-4);
+  margin-top: var(--esp-4);
+}
+
+.admin-accion {
+  display: flex;
+  flex-direction: column;
+  padding: var(--esp-4);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-md);
+  background: var(--superficie);
+}
+
+.admin-accion--quitar {
+  border-left: 5px solid var(--peligro);
+}
+
+/* No aplica: borde punteado y fondo suave (además del texto que lo explica). */
+.admin-accion--no-aplica {
+  border-style: dashed;
+  border-color: var(--borde-campo);
+  background: var(--superficie-suave);
+}
+
+.admin-accion__titulo {
+  margin: 0 0 var(--esp-1);
+  font-size: var(--texto-base);
+}
+
+.admin-accion__ayuda {
+  margin: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+}
+
+.admin-accion form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--esp-3);
+}
+
+.admin-accion__campos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+  gap: var(--esp-3);
+}
+
+.admin-accion form p {
+  margin: 0;
+}
+
+.admin-accion__botones {
+  margin-top: auto;
+}
+
+/* ---------- Celular: las tablas pasan a tarjetas ---------- */
+
+@media (max-width: 640px) {
+  .admin-tabla-wrap {
+    overflow: visible;
+  }
+
+  .tabla-admin--apilable thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .tabla-admin--apilable,
+  .tabla-admin--apilable caption,
+  .tabla-admin--apilable tbody,
+  .tabla-admin--apilable tr,
+  .tabla-admin--apilable th,
+  .tabla-admin--apilable td {
+    display: block;
+    width: 100%;
+  }
+
+  .tabla-admin--apilable tr {
+    margin-bottom: var(--esp-3);
+    padding: var(--esp-2) var(--esp-4);
+    border: 1px solid var(--borde);
+    border-radius: var(--radio-md);
+    background: var(--superficie);
+  }
+
+  .tabla-admin--apilable td,
+  .tabla-admin--apilable th[scope="row"],
+  .tabla-admin--apilable tbody tr:last-child td,
+  .tabla-admin--apilable tbody tr:last-child th {
+    padding: var(--esp-2) 0;
+    border-bottom: 1px solid var(--borde);
+  }
+
+  .tabla-admin--apilable td:last-child,
+  .tabla-admin--apilable tbody tr:last-child td:last-child {
+    border-bottom: none;
+  }
+
+  .tabla-admin--apilable .tabla-admin__numero {
+    text-align: left;
+  }
+
+  /* Lista: los datos numéricos de a dos por fila, para que la tarjeta sea corta. */
+  .tabla-admin--apilable tr:has(> .tabla-admin__numero) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    column-gap: var(--esp-4);
+  }
+
+  .tabla-admin--apilable tr > :not(.tabla-admin__numero) {
+    grid-column: 1 / -1;
+  }
+
+  .tabla-admin--apilable td.tabla-admin__numero,
+  .tabla-admin--apilable tbody tr:last-child td.tabla-admin__numero {
+    border-bottom: none;
+  }
+
+  .tabla-admin--apilable th[scope="row"] a {
+    margin: 0;
+  }
+
+  /* Nombre de la columna arriba de cada dato (el nombre de la fila no lo
+     necesita: es el título de la tarjeta). */
+  .tabla-admin--apilable td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 2px;
+    font-size: var(--texto-sm);
+    font-weight: 600;
+    color: var(--texto-secundario);
+  }
+
+  .admin-filtros .form-actions .btn {
+    flex: 1 1 auto;
+  }
 }

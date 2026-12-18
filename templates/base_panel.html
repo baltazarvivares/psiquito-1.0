@@ -7,13 +7,13 @@
   <title>{% block title %}Psiquito{% endblock %}</title>
   <link rel="stylesheet" href="{% static 'css/turnos.css' %}">
 </head>
-<body>
+<body{% block body_class %}{% endblock %}>
   <a href="#contenido" class="skip-link">Saltar al contenido</a>
 
   <header class="topbar">
     <div class="topbar__inner">
       <div class="brand-group">
-        <a href="{% url 'turnos:agenda' %}" class="brand">Psiquito</a>
+        <a href="{% block brand_url %}{% url 'turnos:agenda' %}{% endblock %}" class="brand">Psiquito</a>
         {% block role_badge %}{% endblock %}
       </div>
 
@@ -24,7 +24,7 @@
         {% if request.user.is_authenticated %}
           <form method="post" action="{% block logout_url %}{% url 'usuarios:logout' %}{% endblock %}" class="inline-form">
             {% csrf_token %}
-            <button type="submit" class="btn btn-secondary">Cerrar sesión</button>
+            <button type="submit" class="btn btn-secondary">{% block logout_label %}Cerrar sesión{% endblock %}</button>
           </form>
         {% else %}
           <a href="{% url 'usuarios:login' %}" class="btn btn-secondary">Ingresar</a>
@@ -46,7 +46,7 @@
           </div>
         {% endif %}
       {% endfor %}
-      <div class="messages" aria-live="polite">
+      <div class="messages" role="status" aria-live="polite">
         {% for message in messages %}
           {% if 'error' not in message.tags %}
             <div class="alert {% if 'success' in message.tags %}alert--success{% else %}alert--info{% endif %}">

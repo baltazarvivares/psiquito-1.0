@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="{% static 'css/turnos.css' %}">
   <link rel="stylesheet" href="{% static 'css/login.css' %}">
 </head>
-<body class="cuenta">
+<body class="cuenta{% block body_class %}{% endblock %}">
   <a href="#contenido" class="skip-link">Saltar al contenido</a>
 
   <header class="cuenta__cabecera">

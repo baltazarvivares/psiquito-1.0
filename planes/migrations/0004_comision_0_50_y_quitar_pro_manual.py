@@ -5,6 +5,13 @@ from decimal import Decimal
 from django.db import migrations, models
 
 
+def limitar_comision_a_50(apps, schema_editor):
+    """La 0003 permitía hasta 100: lleva a 50 lo que se pase, para que el constraint nuevo no falle."""
+    AjustePlan = apps.get_model('planes', 'AjustePlan')
+    AjustePlan.objects.filter(comision_porcentaje__gt=Decimal('50')).update(
+        comision_porcentaje=Decimal('50')
+    )
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -27,6 +34,7 @@ class Migration(migrations.Migration):
             name='comision_porcentaje',
             field=models.DecimalField(blank=True, decimal_places=2, max_digits=5, null=True, validators=[django.core.validators.MinValueValidator(Decimal('0')), django.core.validators.MaxValueValidator(Decimal('50'))]),
         ),
+        migrations.RunPython(limitar_comision_a_50, migrations.RunPython.noop),
         migrations.AddConstraint(
             model_name='ajusteplan',
             constraint=models.CheckConstraint(condition=models.Q(('comision_porcentaje__isnull', True), models.Q(('comision_porcentaje__gte', 0), ('comision_porcentaje__lte', 50)), _connector='OR'), name='ajuste_plan_comision_0_50'),
