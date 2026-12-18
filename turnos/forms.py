@@ -3,9 +3,13 @@
 import re
 import unicodedata
 from datetime import date, datetime, time, timedelta
+from decimal import InvalidOperation
 
 from django import forms
 from django.utils import timezone
+
+from pagos.models import ConfiguracionCobro
+from pagos.services import ESTADOS_PAGO_INICIABLES
 
 from .calendario import FECHA_MAXIMA, FECHA_MINIMA
 from .models import (
@@ -22,7 +26,15 @@ from .models import (
     normalizar_matricula,
 )
 from .services import (
+    ESTADOS_PAGO_COBRO_CERRADO,
     MAX_SESIONES_SERIE,
+    MENSAJE_COBRO_LINK_ACTIVO,
+    MENSAJE_COBRO_PRECIO_CERO,
+    MENSAJE_COBRO_SOLO_SIN_CONFIRMAR,
+    cobro_para_confirmar,
+    config_y_cuenta_de_cobro,
+    estado_cobro_turno,
+    tiene_link_de_pago_activo,
     TERMINA_FECHA,
     TERMINA_NUNCA,
     TERMINA_SESIONES,
@@ -50,6 +62,7 @@ from .services import (
     validar_nombre_obra_social,
 )
 from .models import SLUG_MAX_LENGTH
+from .templatetags.formato import formato_pesos_ui
 
 
 ESTADO_LABELS = {
@@ -203,13 +216,56 @@ class DatosPacienteForm(forms.Form):
         return cleaned_data
 
 
+class RadioConOpcionesDeshabilitadas(forms.RadioSelect):
+    """Radio group where some options are disabled (with extra attributes).
+
+    ``atributos_por_opcion``: ``{valor: {"disabled": True, ...}}``.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.atributos_por_opcion = {}
+
+    def create_option(self, name, value, label, selected, index, subindex=None, attrs=None):
+        opcion = super().create_option(name, value, label, selected, index, subindex, attrs)
+        opcion["attrs"].update(self.atributos_por_opcion.get(str(value), {}))
+        return opcion
+
+
+COBRO_NO = "no"
+COBRO_SI = "si"
+
+
 class DatosTurnoForm(forms.Form):
     """Date, time, modality, status and price of a staff appointment.
 
     Validates past times, overlaps with other appointments and blocks. Used
     as is to edit an appointment (its patient cannot be changed) and as the
     base of ``TurnoForm`` to create one.
+
+    "Cobro" ("Sin cobrar" / "Cobrar para confirmar ($X)"): only with a
+    ``psicologo``. Its initial value is the configuration's
+    ``cobrar_turnos_del_profesional`` (or the appointment's, when editing).
+    The "cobrar" option is disabled, with the reason (``cobro_motivo``),
+    when it cannot be charged (``services.cobro_para_confirmar``), except
+    when the only reason is a price of 0 (the price sent decides). When the
+    amount depends on the price the label says "según el precio del turno"
+    and ``cobro_calculo`` lets turnos.js recalculate it. With a status other
+    than "Sin confirmar" "cobrar" is never the default and
+    ``cobro_solo_sin_confirmar`` shows a hint. An
+    appointment that already has an approved or in-process payment shows
+    it as text (``cobro_bloqueado``) and the field is removed. Everything
+    is validated again here (never trusting the POST) and once more under
+    the lock (``guardar_turno_con_paciente``). ``cleaned_data`` gets
+    ``cobro_para_confirmar`` (absent when the field is not there).
     """
+
+    cobro = forms.ChoiceField(
+        label="Cobro",
+        choices=((COBRO_NO, "Sin cobrar"), (COBRO_SI, "Cobrar para confirmar")),
+        widget=RadioConOpcionesDeshabilitadas,
+        required=False,
+    )
 
     fecha = forms.DateField(
         label="Fecha",
@@ -260,6 +316,121 @@ class DatosTurnoForm(forms.Form):
             initial.setdefault("estado", instancia.estado)
             initial.setdefault("precio", instancia.precio)
         super().__init__(*args, **kwargs)
+        self._configurar_cobro()
+
+    def _configurar_cobro(self):
+        """Labels, initial value and availability of "Cobro" (see the class docstring)."""
+        self.cobro_monto = None
+        self.cobro_motivo = None
+        self.cobro_bloqueado = None
+        self.cobro_calculo = None
+        self.cobro_solo_sin_confirmar = False
+        if self.psicologo is None:
+            del self.fields["cobro"]
+            return
+        if self.instancia is not None:
+            estado_cobro = estado_cobro_turno(self.instancia)
+            if estado_cobro in ESTADOS_PAGO_COBRO_CERRADO:
+                self.cobro_bloqueado = estado_cobro
+                del self.fields["cobro"]
+                return
+        datos_cobro = config_y_cuenta_de_cobro(self.psicologo)
+        configuracion = datos_cobro[0]
+        # "Sin confirmar" is the only status that can charge: with another one
+        # the hint is shown and "cobrar" is never the default (turnos.js also
+        # switches to "Sin cobrar" when the status changes).
+        estado = self["estado"].value()
+        self.cobro_solo_sin_confirmar = bool(estado) and estado != Turno.ESTADO_PENDIENTE
+        if self.instancia is not None:
+            precio = self.instancia.precio
+            ya_cobra = self.instancia.cobro_para_confirmar
+            inicial = COBRO_SI if ya_cobra else COBRO_NO
+        else:
+            precio = self.initial.get("precio", self.psicologo.precio_turno)
+            ya_cobra = False
+        if self.is_bound:
+            # Re-rendered with errors: the label shows the amount of the
+            # price that was sent, only if it is a valid price (same field
+            # validation: digits, decimals, >= 0). Otherwise the initial one;
+            # the field shows its own error.
+            try:
+                enviado = self.fields["precio"].clean(self["precio"].value())
+            except forms.ValidationError:
+                enviado = None
+            if enviado is not None:
+                precio = enviado
+        if self.instancia is None:
+            inicial = (
+                COBRO_SI
+                if configuracion.cobrar_turnos_del_profesional
+                and not self.cobro_solo_sin_confirmar
+                else COBRO_NO
+            )
+        try:
+            self.cobro_monto, self.cobro_motivo = cobro_para_confirmar(
+                self.psicologo, precio, datos_cobro
+            )
+        except (InvalidOperation, ValueError, TypeError):
+            # An initial price out of range (should not happen): as price 0.
+            self.cobro_monto, self.cobro_motivo = None, MENSAJE_COBRO_PRECIO_CERO
+        # A price of 0 does not disable the option: the price typed in the
+        # form decides (``_clean_cobro``). An incomplete configuration does
+        # (``MENSAJE_COBRO_CONFIG_INCOMPLETA``).
+        solo_por_precio = self.cobro_motivo == MENSAJE_COBRO_PRECIO_CERO
+        if solo_por_precio:
+            self.cobro_motivo = None
+        # The amount of a payment already created (the patient opened the
+        # link) is fixed: shown as is, never recalculated.
+        monto_fijado = None
+        if ya_cobra:
+            monto_fijado = (
+                self.instancia.pagos.filter(
+                    estado__in=ESTADOS_PAGO_INICIABLES, es_adicional=False
+                )
+                .order_by("-creado_en", "-pk")
+                .values_list("monto", flat=True)
+                .first()
+            )
+        if monto_fijado is not None:
+            self.cobro_monto, self.cobro_motivo, solo_por_precio = monto_fijado, None, False
+        # The amount depends on the price typed (percentage, total, or a
+        # fixed deposit capped at the price): the label says so and
+        # turnos.js recalculates it (``cobro_calculo``) when the price changes.
+        segun_precio = monto_fijado is None and (
+            configuracion.modo in (
+                ConfiguracionCobro.MODO_SENA_PORCENTAJE, ConfiguracionCobro.MODO_TOTAL,
+            ) or (
+                configuracion.modo == ConfiguracionCobro.MODO_SENA_FIJA
+                and self.cobro_monto != configuracion.monto_fijo
+            )
+        )
+        self.cobro_calculo = None
+        if monto_fijado is None and (self.cobro_monto is not None or solo_por_precio):
+            self.cobro_calculo = {
+                "modo": configuracion.modo,
+                "fijo": "" if configuracion.monto_fijo is None else str(configuracion.monto_fijo),
+                "porcentaje": (
+                    "" if configuracion.porcentaje is None else str(configuracion.porcentaje)
+                ),
+            }
+        campo = self.fields["cobro"]
+        etiqueta = "Cobrar para confirmar"
+        if self.cobro_monto is not None:
+            sufijo = ", según el precio del turno" if segun_precio else ""
+            etiqueta += f" ({formato_pesos_ui(self.cobro_monto)}{sufijo})"
+        elif solo_por_precio:
+            etiqueta += " (según el precio del turno)"
+        campo.choices = ((COBRO_NO, "Sin cobrar"), (COBRO_SI, etiqueta))
+        if self.cobro_monto is None and not solo_por_precio and not ya_cobra:
+            # Not available: the option is shown disabled with the reason.
+            inicial = COBRO_NO
+            campo.widget.atributos_por_opcion = {
+                COBRO_SI: {
+                    "disabled": True,
+                    "aria-describedby": f"{self['cobro'].auto_id}-motivo",
+                },
+            }
+        self.initial["cobro"] = inicial
 
     @property
     def meses_selector(self):
@@ -328,7 +499,42 @@ class DatosTurnoForm(forms.Form):
                 if bloqueo is not None:
                     self.add_error("hora", mensaje_horario_bloqueado(bloqueo))
 
+        self._clean_cobro(cleaned_data)
         return cleaned_data
+
+    def _clean_cobro(self, cleaned_data):
+        """Validate "Cobro" on the server: status "Sin confirmar" and availability."""
+        if "cobro" not in self.fields:
+            cleaned_data.pop("cobro_para_confirmar", None)
+            return
+        cobra = cleaned_data.get("cobro") == COBRO_SI
+        cleaned_data["cobro_para_confirmar"] = cobra
+        ya_cobra = self.instancia is not None and self.instancia.cobro_para_confirmar
+        estado = cleaned_data.get("estado")
+        if not cobra:
+            # Moving it discards its stored link (``guardar_turno_con_paciente``).
+            mismo_horario = ya_cobra and (
+                cleaned_data.get("fecha"), cleaned_data.get("hora")
+            ) == (self.instancia.fecha, self.instancia.hora)
+            if (
+                mismo_horario
+                and estado == Turno.ESTADO_PENDIENTE
+                and tiene_link_de_pago_activo(self.instancia)
+            ):
+                self.add_error("cobro", MENSAJE_COBRO_LINK_ACTIVO)
+            return
+        cancela_uno_con_cobro = ya_cobra and estado == Turno.ESTADO_CANCELADO
+        if estado and estado != Turno.ESTADO_PENDIENTE and not cancela_uno_con_cobro:
+            self.add_error("cobro", MENSAJE_COBRO_SOLO_SIN_CONFIRMAR)
+            return
+        if ya_cobra:
+            return
+        precio = cleaned_data.get("precio")
+        if precio is None:
+            return
+        _monto, motivo = cobro_para_confirmar(self.psicologo, precio)
+        if motivo:
+            self.add_error("cobro", motivo)
 
 
 class EditarTurnoForm(DatosTurnoForm):
@@ -477,6 +683,11 @@ class TurnoForm(DatosPacienteForm, DatosTurnoForm):
                 self._errors.pop(campo, None)
                 cleaned_data.pop(campo, None)
             return
+        # "Cobrar para confirmar" no aplica a las series (en esta versión):
+        # el campo se ignora.
+        self._errors.pop("cobro", None)
+        cleaned_data["cobro"] = COBRO_NO
+        cleaned_data["cobro_para_confirmar"] = False
         if cleaned_data.get("estado") not in (
             Turno.ESTADO_PENDIENTE, Turno.ESTADO_CONFIRMADO,
         ):

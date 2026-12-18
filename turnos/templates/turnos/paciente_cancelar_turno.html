@@ -25,6 +25,18 @@
         <div><dt>Estado</dt><dd>{% include "turnos/_estado_badge.html" with estado=turno.estado %}</dd></div>
       </dl>
 
+      {% if pendiente_pago %}
+      <p><strong>¿Querés cancelar esta reserva?</strong></p>
+      <p class="secondary-cell">Todavía no la pagaste: si la cancelás, el horario queda libre y no se te cobra nada.</p>
+
+      <form method="post" action="{% url 'turnos:cancelar_turno_paciente' turno.pk %}">
+        {% csrf_token %}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-danger">Sí, cancelar la reserva</button>
+          <a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">No, volver sin cancelar</a>
+        </div>
+      </form>
+      {% else %}
       <p><strong>¿Querés cancelar este turno?</strong></p>
       {% if turno.serie %}
         <p class="secondary-cell">Es una sesión de una serie ({{ turno.serie.etiqueta_sesion|lower }}): se cancela solo esta sesión, las demás siguen agendadas.</p>
@@ -39,6 +51,7 @@
           <a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">No, volver sin cancelar</a>
         </div>
       </form>
+      {% endif %}
     </section>
   </div>
 {% endblock %}

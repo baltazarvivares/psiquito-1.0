@@ -114,9 +114,17 @@ class RegisterForm(UserCreationForm):
         self.fields["dni"].required = True
 
     def clean_email(self):
-        """Normalize the email and reject one already used (case-insensitive)."""
+        """Normalize the email and reject one already used (case-insensitive).
+
+        The site administrator's email (``ADMIN_EMAIL``) is rejected
+        too, with the same message (nothing is revealed): registration does
+        not verify emails, so nobody else may sign up with it.
+        """
         email = normalizar_email(self.cleaned_data["email"])
-        if self._meta.model.objects.filter(email__iexact=email).exists():
+        email_admin = (settings.ADMIN_EMAIL or "").strip().lower()
+        if (email_admin and email.lower() == email_admin) or (
+            self._meta.model.objects.filter(email__iexact=email).exists()
+        ):
             raise forms.ValidationError("Ese correo ya está registrado.")
         return email
 

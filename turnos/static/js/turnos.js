@@ -544,6 +544,8 @@ document.querySelectorAll("[data-serie-campos]").forEach((root) => {
   const opciones = Array.from(root.querySelectorAll("[data-serie-termina]"));
   const form = root.closest("form");
   const boton = form && form.querySelector("[data-serie-submit]");
+  // "Cobro" no aplica a las series: se oculta (el servidor igual lo ignora).
+  const cobro = form && form.querySelector("[data-cobro-campos]");
   const textoOriginal = boton ? boton.textContent : "";
   if (!repetir || !fin) {
     return;
@@ -551,6 +553,9 @@ document.querySelectorAll("[data-serie-campos]").forEach((root) => {
   const aplicar = () => {
     const repite = repetir.value !== "no";
     fin.hidden = !repite;
+    if (cobro) {
+      cobro.hidden = repite;
+    }
     const elegido = radios.find((radio) => radio.checked);
     opciones.forEach((opcion) => {
       const activo = repite && elegido && opcion.dataset.serieTermina === elegido.value;
@@ -566,6 +571,131 @@ document.querySelectorAll("[data-serie-campos]").forEach((root) => {
   repetir.addEventListener("change", aplicar);
   radios.forEach((radio) => radio.addEventListener("change", aplicar));
   aplicar();
+});
+
+// ---------------------------------------------------------------------------
+// "Cobro" del alta/edición de un turno ("Cobrar para confirmar"):
+// - recalcula el monto de la etiqueta al cambiar el precio (misma regla que
+//   ConfiguracionCobro.monto_a_cobrar; sin JS la etiqueta dice "según el
+//   precio del turno");
+// - si el estado deja de ser "Sin confirmar", pasa a "Sin cobrar" y muestra
+//   la aclaración. El servidor valida todo igual.
+// ---------------------------------------------------------------------------
+document.querySelectorAll("[data-cobro-campos]").forEach((cobro) => {
+  const form = cobro.closest("form");
+  if (!form) {
+    return;
+  }
+  const radioSi = cobro.querySelector('input[type="radio"][value="si"]');
+  const radioNo = cobro.querySelector('input[type="radio"][value="no"]');
+  const aviso = cobro.querySelector("[data-cobro-solo-sin-confirmar]");
+  const estado = form.querySelector('select[name$="estado"]');
+  const precio = form.querySelector('input[name$="precio"]');
+  const etiqueta = radioSi && radioSi.parentElement.querySelector("span");
+  // Región viva (visually-hidden): anuncia el nuevo monto y el cambio
+  // automático a "Sin cobrar" a los lectores de pantalla.
+  const anuncio = cobro.querySelector("[data-cobro-anuncio]");
+  let esperaAnuncio = null;
+  const anunciar = (texto, demora) => {
+    if (!anuncio) {
+      return;
+    }
+    window.clearTimeout(esperaAnuncio);
+    esperaAnuncio = window.setTimeout(() => {
+      anuncio.textContent = texto;
+    }, demora || 0);
+  };
+
+  const formatoPesos = (monto) => {
+    const centavos = Math.round(monto * 100);
+    const entero = Math.floor(centavos / 100);
+    const resto = centavos % 100;
+    const miles = String(entero).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+    return "$ " + miles + (resto ? "," + String(resto).padStart(2, "0") : "");
+  };
+
+  const montoACobrar = (valor) => {
+    const p = Number.isFinite(valor) && valor > 0 ? valor : 0;
+    const fijo = parseFloat(cobro.dataset.cobroFijo);
+    const porcentaje = parseFloat(cobro.dataset.cobroPorcentaje);
+    let monto = null;
+    switch (cobro.dataset.cobroModo) {
+      case "sena_fija":
+        if (Number.isFinite(fijo)) {
+          monto = p > 0 ? Math.min(fijo, p) : fijo;
+        }
+        break;
+      case "sena_porcentaje":
+        if (Number.isFinite(porcentaje)) {
+          monto = (p * porcentaje) / 100;
+        }
+        break;
+      case "total":
+        monto = p;
+        break;
+      default:
+        return undefined;
+    }
+    if (monto === null) {
+      return null;
+    }
+    monto = Math.round(monto * 100) / 100;
+    // Fuera de rango (el servidor rechaza más de 10 dígitos): sin monto.
+    return monto > 0 && monto < 1e10 ? monto : null;
+  };
+
+  // Sin data-cobro-modo (el turno ya tiene un pago con el monto fijado, o
+  // no se puede cobrar) la etiqueta del servidor no se toca.
+  const actualizarMonto = (alTipear) => {
+    if (!etiqueta || !precio || !cobro.dataset.cobroModo) {
+      return;
+    }
+    const monto = montoACobrar(parseFloat(precio.value));
+    if (monto === undefined) {
+      return;
+    }
+    const texto =
+      monto === null
+        ? "Cobrar para confirmar (según el precio del turno)"
+        : "Cobrar para confirmar (" + formatoPesos(monto) + ")";
+    if (texto === etiqueta.textContent) {
+      return;
+    }
+    etiqueta.textContent = texto;
+    if (alTipear) {
+      anunciar(
+        monto === null
+          ? "Cobrar para confirmar: el monto depende del precio del turno."
+          : "Cobrar para confirmar: " + formatoPesos(monto) + ".",
+        800
+      );
+    }
+  };
+
+  const actualizarEstado = (alCambiar) => {
+    if (!estado) {
+      return;
+    }
+    const sinConfirmar = estado.value === "pendiente";
+    if (aviso) {
+      aviso.hidden = sinConfirmar;
+    }
+    if (alCambiar && !sinConfirmar && radioSi && radioSi.checked && radioNo) {
+      radioNo.checked = true;
+      anunciar(
+        'Cobro: se cambió a "Sin cobrar". El cobro para confirmar solo aplica a turnos "Sin confirmar".'
+      );
+    }
+  };
+
+  if (precio) {
+    precio.addEventListener("input", () => actualizarMonto(true));
+  }
+  if (estado) {
+    estado.addEventListener("change", () => actualizarEstado(true));
+  }
+  actualizarMonto(false);
+  actualizarEstado(false);
 });
 
 // ---------------------------------------------------------------------------

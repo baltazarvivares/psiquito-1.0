@@ -39,6 +39,33 @@
     </section>
   {% endif %}
 
+  {% if pendientes_pago %}
+    <section class="card" aria-labelledby="titulo-pendientes-pago">
+      <div class="card__header">
+        <h2 class="card__title" id="titulo-pendientes-pago">Reservas pendientes de pago</h2>
+      </div>
+      <ul class="lista-pendientes-pago">
+        {% for turno in pendientes_pago %}
+          {% with fecha_texto=turno.fecha|date:"d/m/Y" hora_texto=turno.hora|time:"H:i" %}
+          <li class="lista-pendientes-pago__item">
+            <p>
+              <strong>{{ turno.fecha|date:"l"|capfirst }} {{ fecha_texto }} a las {{ hora_texto }} hs</strong>
+              con {{ turno.psicologo }} · {{ turno.get_modalidad_display }}
+              {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+            </p>
+            {% include "turnos/_aviso_pendiente_pago.html" with turno=turno %}
+            {% if turno.puede_cancelar %}
+              <div class="actions-group">
+                <a href="{% url 'turnos:cancelar_turno_paciente' turno.pk %}" class="btn btn-danger">Cancelar reserva<span class="visually-hidden"> del {{ fecha_texto }} a las {{ hora_texto }} hs</span></a>
+              </div>
+            {% endif %}
+          </li>
+          {% endwith %}
+        {% endfor %}
+      </ul>
+    </section>
+  {% endif %}
+
   <section class="card" aria-labelledby="titulo-todos">
     <div class="card__header">
       <h2 class="card__title" id="titulo-todos">Todos mis turnos</h2>
@@ -99,8 +126,17 @@
                 </td>
                 <td data-label="Estado">
                   {% include "turnos/_estado_badge.html" with estado=turno.estado %}
+                  {% if turno.cobro_pendiente and not turno.cobro_pendiente.pago_en_proceso %}<span class="badge badge-cobro badge-cobro--pendiente"><span aria-hidden="true">$</span> Pago pendiente</span>{% endif %}
                 </td>
                 <td data-label="Acciones">
+                  {% if turno.cobro_pendiente %}
+                    {% if turno.cobro_pendiente.pago_en_proceso %}
+                      <p class="secondary-cell">Mercado Pago está procesando tu pago. Cuando se acredite, el turno queda confirmado.</p>
+                    {% elif not turno.cobro_pendiente.motivo %}
+                      <p class="secondary-cell">Pagalo para confirmar el turno.</p>
+                      {% include "pagos/_boton_mercadopago.html" with monto=turno.cobro_pendiente.monto turno=turno href=turno.url_pagar_para_confirmar %}
+                    {% endif %}
+                  {% endif %}
                   {% if turno.puede_cambiar %}
                     <div class="actions-group">
                       <a href="{% url 'turnos:reprogramar_turno_paciente' turno.pk %}" class="btn btn-secondary">Cambiar horario<span class="visually-hidden"> del turno del {{ fecha_texto }} a las {{ hora_texto }} hs</span></a>

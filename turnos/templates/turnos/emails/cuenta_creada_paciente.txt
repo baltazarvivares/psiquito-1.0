@@ -1,0 +1,17 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+Creamos tu cuenta en Psiquito con este email ({{ paciente.email }}).
+
+Para entrar y ver tus reservas en "Mis turnos", creá tu contraseña:
+{{ url_definir_contrasena }}
+
+Si el link ya no funciona, pedí uno nuevo desde "Olvidé mi contraseña":
+{{ url_recuperar }}
+
+Mis turnos (una vez creada tu contraseña):
+{{ url_mis_turnos }}
+
+Si no fuiste vos, ignorá este mail.
+
+Psiquito
+{% endautoescape %}

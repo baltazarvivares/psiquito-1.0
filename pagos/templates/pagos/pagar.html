@@ -1,0 +1,70 @@
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Pagar la reserva · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Pago de la reserva</span>
+{% endblock %}
+
+{% block user_info %}{% if request.user.is_authenticated %}{{ request.user }}{% endif %}{% endblock %}
+
+{% block content %}
+  <div class="edit-container">
+    <div class="page-header">
+      <div>
+        <h1>Pagar la reserva</h1>
+        <p class="page-subtitle">El pago se hace en Mercado Pago. Cuando se acredite, el turno queda reservado.</p>
+      </div>
+    </div>
+
+    {% if error %}
+      <div class="alert alert--error" role="alert">
+        <span class="alert__icono" aria-hidden="true">⚠</span>
+        <span>{{ error }}</span>
+      </div>
+    {% endif %}
+
+    <section class="card" aria-labelledby="titulo-pago">
+      <h2 class="card__title" id="titulo-pago">Tu turno con {{ turno.psicologo }}</h2>
+      <dl class="datos-turno">
+        <div><dt>Día</dt><dd>{{ turno.fecha|date:"l d/m/Y"|capfirst }}</dd></div>
+        <div><dt>Hora</dt><dd>{{ turno.hora|time:"H:i" }} hs</dd></div>
+        <div><dt>{% if es_sena %}Seña a pagar{% else %}Pago total del turno{% endif %}</dt><dd>{{ pago.monto|pesos }}</dd></div>
+        {% if pagable and turno.retenido_hasta %}
+          <div><dt>Plazo para pagar</dt><dd>Tenés hasta las {{ turno.retenido_hasta|time:"H:i" }} hs</dd></div>
+        {% endif %}
+      </dl>
+
+      {% if pagable %}
+        {% if es_sena %}
+          <p class="secondary-cell">Es una seña: el resto del valor del turno lo arreglás con el profesional.</p>
+        {% endif %}
+
+        <form method="post" novalidate>
+          {% csrf_token %}
+          {% include "pagos/_aceptar_politica.html" %}
+          {% include "pagos/_boton_mercadopago.html" with monto=pago.monto turno=turno %}
+          {% if paciente_logueado %}
+            <div class="form-actions">
+              <a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">Volver a Mis turnos</a>
+            </div>
+          {% endif %}
+        </form>
+      {% else %}
+        <div class="alert alert--info" role="status">
+          <span class="alert__icono" aria-hidden="true">ℹ</span>
+          <span>{{ motivo }}</span>
+        </div>
+        <div class="form-actions">
+          {% if url_agenda %}
+            <a href="{{ url_agenda }}" class="btn btn-primary">Ver la agenda del profesional</a>
+          {% endif %}
+          {% if paciente_logueado %}
+            <a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">Ir a Mis turnos</a>
+          {% endif %}
+        </div>
+      {% endif %}
+    </section>
+  </div>
+{% endblock %}

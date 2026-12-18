@@ -20,7 +20,9 @@ from django.utils import timezone
 
 from .models import Horario, Turno
 from .services import (
+    anotar_cobro_pagado,
     bloqueos_del_rango,
+    ESTADOS_RETENCION,
     q_ocupa_horario,
     fecha_hora_esta_en_pasado,
     tramos_diarios,
@@ -138,16 +140,19 @@ def _marcar_conflictos(turnos, bloqueos):
 def turnos_en_rango(psicologo, desde, hasta, mostrar_cancelados=True):
     """Return ``(turnos, retenciones)`` between two dates (inclusive).
 
-    One query. ``retenciones``: current email-verification holds of public
-    bookings (expired ones are free and are not shown). They are not
-    appointments yet, so they never appear among ``turnos``.
+    One query. ``retenciones``: current holds of public bookings (waiting
+    for the email verification or for the payment; expired ones are free
+    and are not shown). They are not appointments yet, so they never appear
+    among ``turnos``; neither do released payment holds (cancelled, see
+    ``Turno.retencion_liberada``).
     """
-    filas = (
+    filas = anotar_cobro_pagado(
         Turno.objects.filter(
             Q(estado__in=Turno.ESTADOS_TURNO) | q_ocupa_horario(),
             psicologo=psicologo,
             fecha__range=(desde, hasta),
         )
+        .exclude(retencion_liberada=True)
         .select_related("paciente", "serie")
         .order_by("fecha", "hora", "idTurno")
     )
@@ -155,7 +160,7 @@ def turnos_en_rango(psicologo, desde, hasta, mostrar_cancelados=True):
         filas = filas.exclude(estado=Turno.ESTADO_CANCELADO)
     turnos, retenciones = [], []
     for fila in filas:
-        if fila.estado == Turno.ESTADO_POR_VERIFICAR:
+        if fila.estado in ESTADOS_RETENCION:
             retenciones.append(fila)
         else:
             turnos.append(fila)

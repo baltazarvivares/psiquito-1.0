@@ -1,0 +1,211 @@
+{% extends "base_panel.html" %}
+{% load formato %}
+
+{% block title %}Tu plan · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  {% with s=resumen.suscripcion %}
+  <div class="page-header">
+    <div>
+      <h1>Tu plan</h1>
+      <p class="page-subtitle">Con el plan Gratis tenés hasta {{ resumen.max_pacientes_gratis }} pacientes y Psiquito cobra una comisión del {{ resumen.comision_gratis|floatformat:"-2" }}% sobre los cobros online. Con Pro, pacientes ilimitados y sin comisión.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  {% if esperando_confirmacion %}
+    <div class="alert alert--info" role="status">
+      <span class="alert__icono" aria-hidden="true">⏳</span>
+      <span><strong>Estamos esperando la confirmación de Mercado Pago.</strong> Si ya autorizaste la suscripción, tu plan pasa a Pro en unos minutos: volvé a cargar esta página para ver si ya se activó.</span>
+    </div>
+  {% endif %}
+
+  {% if resumen.cobro_rechazado %}
+    <div class="alert alert--error" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span><strong>No pudimos cobrar la última cuota de tu plan Pro.</strong> Mercado Pago lo vuelve a intentar en los próximos días y, mientras tanto, seguís en Pro. Revisá tu medio de pago en tu cuenta de Mercado Pago (que tenga fondos o límite disponible y no esté vencido). Si no se logra cobrar, la suscripción se pausa o se cancela y tu cuenta vuelve al plan Gratis.</span>
+    </div>
+  {% endif %}
+
+  {# ---------------- Plan actual ---------------- #}
+  <section class="card highlight-card" aria-labelledby="titulo-plan-actual">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-plan-actual">Tu plan actual: {% if resumen.es_pro %}Pro{% else %}Gratis{% endif %}</h2>
+      {% if resumen.es_pro %}
+        <span class="badge badge--confirmado"><span aria-hidden="true">★</span> Pro</span>
+      {% else %}
+        <span class="badge badge--modalidad">Gratis</span>
+      {% endif %}
+    </div>
+
+    <dl class="datos-turno">
+      <div>
+        <dt>Pacientes</dt>
+        <dd>{% if resumen.max_pacientes %}{{ resumen.pacientes }} de {{ resumen.max_pacientes }}{% else %}{{ resumen.pacientes }} (ilimitados){% endif %}</dd>
+      </div>
+      {% if resumen.beneficio %}
+        <div>
+          <dt>{% if resumen.beneficio.es_prueba %}Prueba gratis{% else %}Pro sin cargo{% endif %}</dt>
+          <dd><span aria-hidden="true">★</span> {% if resumen.beneficio.es_prueba %}Prueba gratis extendida hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }}{% else %}Tenés Pro sin cargo hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }}{% endif %}</dd>
+        </div>
+      {% endif %}
+      <div>
+        <dt>Comisión de Psiquito</dt>
+        <dd>{{ resumen.comision|floatformat:"-2" }}% de cada cobro online{% if resumen.comision_personalizada %} (comisión especial para tu cuenta){% endif %}</dd>
+      </div>
+      {% if s %}
+        <div>
+          <dt>Suscripción Pro</dt>
+          <dd>
+            {% if s.estado == "autorizada" %}
+              {% if resumen.en_prueba %}<span aria-hidden="true">✓</span> En prueba gratis hasta el {{ s.proximo_cobro|date:"d/m/Y" }}{% else %}<span aria-hidden="true">✓</span> Activa{% endif %}
+            {% elif s.estado == "pendiente" %}
+              <span aria-hidden="true">⏳</span> Pendiente de confirmar en Mercado Pago
+            {% elif s.estado == "pausada" %}
+              <span aria-hidden="true">⏸</span> Pausada
+            {% else %}
+              <span aria-hidden="true">✕</span> Cancelada{% if s.cancelada_en %} el {{ s.cancelada_en|date:"d/m/Y" }}{% endif %}
+            {% endif %}
+          </dd>
+        </div>
+        {% if s.estado == "autorizada" and s.proximo_cobro %}
+          <div>
+            <dt>Próximo cobro</dt>
+            <dd>{{ s.proximo_cobro|date:"d/m/Y" }} · {{ s.monto_ars|pesos }}</dd>
+          </div>
+        {% endif %}
+        {% if resumen.vigente and s.ultimo_cobro_estado %}
+          <div>
+            <dt>Último cobro</dt>
+            <dd>
+              {% if s.ultimo_cobro_estado == "aprobado" %}<span aria-hidden="true">✓</span>{% elif s.ultimo_cobro_estado == "rechazado" %}<span aria-hidden="true">⚠</span>{% else %}<span aria-hidden="true">ℹ</span>{% endif %}
+              {{ s.get_ultimo_cobro_estado_display }}{% if s.ultimo_cobro_en %} el {{ s.ultimo_cobro_en|date:"d/m/Y" }}{% endif %}
+            </dd>
+          </div>
+        {% endif %}
+      {% endif %}
+    </dl>
+
+    {% if s.estado == "pausada" %}
+      <p class="secondary-cell">Mercado Pago pausó tu suscripción (por ejemplo, porque no pudo cobrar), así que tu cuenta está en el plan Gratis. Para volver a Pro, tocá "Pasarme a Pro" y autorizá una suscripción nueva en Mercado Pago.</p>
+    {% elif pendiente %}
+      <p class="secondary-cell" id="ayuda-continuar">Empezaste la suscripción pero todavía falta que la autorices en Mercado Pago. Hasta entonces seguís en el plan Gratis.</p>
+      {% if resumen.mp_habilitado %}
+        <form method="post" action="{% url 'planes:pasarme_a_pro' %}" class="form-actions">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-primary" aria-describedby="ayuda-continuar">Continuar en Mercado Pago</button>
+        </form>
+      {% endif %}
+    {% endif %}
+  </section>
+
+  {# ---------------- Comparación ---------------- #}
+  <section aria-labelledby="titulo-comparar">
+    <h2 class="seccion-inicio__titulo" id="titulo-comparar">Compará los planes</h2>
+    <div class="planes-grid">
+      <article class="card plan-tarjeta{% if not resumen.es_pro %} plan-tarjeta--actual{% endif %}" aria-labelledby="titulo-gratis">
+        <div class="card__header">
+          <h3 class="card__title" id="titulo-gratis">Gratis</h3>
+          {% if not resumen.es_pro %}<span class="badge badge--confirmado"><span aria-hidden="true">✓</span> Tu plan</span>{% endif %}
+        </div>
+        <p class="plan-tarjeta__precio">$ 0 <span class="plan-tarjeta__periodo">sin costo mensual</span></p>
+        <ul class="plan-tarjeta__lista">
+          <li>Hasta {{ resumen.max_pacientes_gratis }} pacientes</li>
+          <li>Comisión del {{ resumen.comision_gratis|floatformat:"-2" }}% sobre los cobros online de tus reservas</li>
+          <li>Agenda, calendario y reservas online</li>
+        </ul>
+      </article>
+
+      <article class="card plan-tarjeta{% if resumen.es_pro %} plan-tarjeta--actual{% endif %}" aria-labelledby="titulo-pro">
+        <div class="card__header">
+          <h3 class="card__title" id="titulo-pro">Pro</h3>
+          {% if resumen.es_pro %}<span class="badge badge--confirmado"><span aria-hidden="true">✓</span> Tu plan</span>{% elif resumen.prueba_disponible %}<span class="badge badge--realizado">1 mes de prueba gratis</span>{% endif %}
+        </div>
+        <p class="plan-tarjeta__precio">USD {{ resumen.precio_pro_usd|floatformat:"-2" }} <span class="plan-tarjeta__periodo">por mes</span></p>
+        {% if resumen.precio_pro_ars %}
+          <p class="plan-tarjeta__pesos">≈ {{ resumen.precio_pro_ars|pesos }} por mes</p>
+          <p class="secondary-cell">Dólar {{ resumen.cotizacion.casa }}, venta ({{ resumen.cotizacion.valor_venta|pesos }}), actualizado el {{ resumen.cotizacion.fecha|date:"d/m/Y" }}. Se cobra en pesos y el monto se actualiza cada mes con la cotización del día.</p>
+        {% else %}
+          <p class="secondary-cell">El precio en pesos no está disponible en este momento: no pudimos obtener la cotización del dólar.</p>
+        {% endif %}
+        <ul class="plan-tarjeta__lista">
+          <li>Pacientes ilimitados</li>
+          <li>Sin comisión ({{ resumen.comision_pro|floatformat:"-2" }}%) sobre los cobros online</li>
+          {% if resumen.prueba_disponible %}<li>El primer mes es gratis</li>{% endif %}
+          <li>Se paga con Mercado Pago y cancelás cuando quieras</li>
+        </ul>
+        {% if resumen.pro_por_suscripcion %}
+          <p class="secondary-cell">Es tu plan actual.</p>
+        {% elif not pendiente %}
+          {% if resumen.beneficio %}
+            <p class="secondary-cell">Tenés Pro sin cargo hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }}. Si querés seguir en Pro después, podés suscribirte: la suscripción de Mercado Pago corre por separado desde que la autorizás.</p>
+          {% endif %}
+          {% if not resumen.mp_habilitado %}
+            <p class="secondary-cell" id="pro-no-disponible">La suscripción al plan Pro todavía no está disponible en este sitio.</p>
+            <div class="form-actions">
+              <button type="button" class="btn btn-primary btn-lg" disabled aria-describedby="pro-no-disponible">Pasarme a Pro</button>
+            </div>
+          {% elif not resumen.precio_pro_ars %}
+            <p class="secondary-cell" id="pro-no-disponible">Por ahora no podés pasarte a Pro: probá de nuevo más tarde.</p>
+            <div class="form-actions">
+              <button type="button" class="btn btn-primary btn-lg" disabled aria-describedby="pro-no-disponible">Pasarme a Pro</button>
+            </div>
+          {% else %}
+            <form method="post" action="{% url 'planes:pasarme_a_pro' %}" class="form-actions">
+              {% csrf_token %}
+              <button type="submit" class="btn btn-primary btn-lg" aria-describedby="ayuda-pasarme">Pasarme a Pro</button>
+            </form>
+            <p class="secondary-cell" id="ayuda-pasarme">Te llevamos a Mercado Pago para que cargues tu medio de pago y autorices la suscripción; después volvés acá.{% if resumen.prueba_disponible %} No se cobra nada durante el mes de prueba.{% endif %}</p>
+          {% endif %}
+        {% endif %}
+      </article>
+    </div>
+  </section>
+
+  {# ---------------- Cancelar ---------------- #}
+  {% if resumen.vigente %}
+    <section class="card zona-peligro" aria-labelledby="titulo-cancelar">
+      <h2 class="card__title" id="titulo-cancelar">{% if resumen.pro_por_suscripcion %}Cancelar Pro{% else %}Cancelar la suscripción{% endif %}</h2>
+      {% if resumen.pro_por_suscripcion %}
+        {% if resumen.beneficio %}
+          <p>Si cancelás, seguís con Pro sin cargo hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }} y después tu cuenta pasa al plan Gratis:</p>
+        {% else %}
+          <p>Si cancelás, tu cuenta vuelve al plan Gratis en el momento{% if resumen.en_prueba %} (también se termina el mes de prueba){% endif %}:</p>
+        {% endif %}
+        <ul>
+          <li>Conservás todos tus pacientes y tus turnos.</li>
+          <li>Psiquito cobra una comisión del {{ resumen.comision_gratis|floatformat:"-2" }}% sobre los cobros online.</li>
+          <li>Si tenés {{ resumen.max_pacientes_gratis }} pacientes o más, no vas a poder agregar pacientes nuevos hasta tener menos de {{ resumen.max_pacientes_gratis }} (podés quitar a los que ya no atendés).</li>
+          <li>Mercado Pago no te cobra más cuotas.</li>
+        </ul>
+      {% else %}
+        <p>{% if resumen.beneficio %}Tu suscripción no está activa (tenés Pro sin cargo hasta el {{ resumen.beneficio.hasta|date:"d/m/Y" }}).{% else %}Tu cuenta ya está en el plan Gratis.{% endif %} Cancelando la suscripción, Mercado Pago no la va a poder activar ni cobrar.</p>
+      {% endif %}
+      <details class="create-panel">
+        <summary>{% if resumen.pro_por_suscripcion %}Cancelar mi plan Pro{% else %}Cancelar la suscripción{% endif %}</summary>
+        <div class="create-panel__body">
+          <form method="post" action="{% url 'planes:cancelar_pro' %}" novalidate>
+            {% csrf_token %}
+            {% with field=cancelar_form.confirmar %}
+              <div class="field">
+                <label class="aceptar-politica" for="{{ field.id_for_label }}">
+                  <input type="checkbox" name="{{ field.html_name }}" id="{{ field.id_for_label }}" required>
+                  <span>{{ field.label }}</span>
+                </label>
+              </div>
+            {% endwith %}
+            <div class="form-actions">
+              <button type="submit" class="btn btn-danger">{% if resumen.pro_por_suscripcion %}Cancelar Pro{% else %}Cancelar la suscripción{% endif %}</button>
+            </div>
+          </form>
+        </div>
+      </details>
+    </section>
+  {% endif %}
+  {% endwith %}
+{% endblock %}

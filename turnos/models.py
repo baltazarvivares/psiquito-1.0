@@ -1,6 +1,7 @@
 """Database models for users, professional schedules, and appointments."""
 
 import re
+import uuid
 from datetime import timedelta
 
 from django.contrib.auth.models import AbstractUser
@@ -620,6 +621,11 @@ class Turno(models.Model):
     # resumen, "Mis turnos" ni las reconfirmaciones. Con un email sin cuenta
     # no tiene paciente (la cuenta se crea al confirmar, con ``reserva_*``).
     ESTADO_POR_VERIFICAR = "por_verificar"
+    # Reserva online esperando el pago en Mercado Pago. Como "por_verificar",
+    # es una retención: ocupa el horario hasta ``retenido_hasta`` y todavía no
+    # es un turno real (no va en ESTADOS_TURNO). A diferencia de aquella,
+    # siempre tiene paciente (el pago se pide después de verificar el email).
+    ESTADO_PENDIENTE_PAGO = "pendiente_pago"
     ESTADO_CHOICES = (
         (ESTADO_PENDIENTE, "Pendiente"),
         (ESTADO_CONFIRMADO, "Confirmado"),
@@ -627,8 +633,10 @@ class Turno(models.Model):
         (ESTADO_REALIZADO, "Realizado"),
         (ESTADO_AUSENTE, "Ausente"),
         (ESTADO_POR_VERIFICAR, "Por verificar"),
+        (ESTADO_PENDIENTE_PAGO, "Pendiente de pago"),
     )
-    # Estados de un turno real (todos menos la retención por verificar).
+    # Estados de un turno real (todos menos las retenciones por verificar y
+    # pendiente de pago).
     ESTADOS_TURNO = (
         ESTADO_PENDIENTE,
         ESTADO_CONFIRMADO,
@@ -640,6 +648,9 @@ class Turno(models.Model):
     ESTADOS_CERRADOS = (ESTADO_REALIZADO, ESTADO_AUSENTE)
 
     idTurno = models.AutoField(primary_key=True)
+    # Identificador público y no adivinable del turno: es lo que viaja a
+    # Mercado Pago como ``external_reference`` (nunca el id correlativo).
+    uuid = models.UUIDField(unique=True, default=uuid.uuid4, editable=False)
     fecha = models.DateField()
     hora = models.TimeField()
     duracion_minutos = models.PositiveSmallIntegerField(
@@ -667,8 +678,11 @@ class Turno(models.Model):
     # Solo en reservas que pasaron por verificación por email: hasta cuándo se
     # retiene el horario. Una retención vencida cuenta como libre sin
     # necesitar un job (la disponibilidad la compara con la hora actual) y se
-    # borra bajo el lock del psicólogo antes de insertar otro turno. Se
+    # borra (por verificar) o se cancela (pendiente de pago, porque tiene un
+    # Pago) bajo el lock del psicólogo antes de insertar otro turno. Se
     # conserva al confirmarse (marca que la reserva pasó por verificación).
+    # Al pasar a "pendiente_pago" se renueva con los minutos de retención de
+    # la configuración de cobro.
     retenido_hasta = models.DateTimeField(null=True, blank=True)
     # Datos de la reserva pública mientras está por verificar: el email al
     # que se mandó el link (todas las retenciones; los límites anti-abuso
@@ -682,6 +696,19 @@ class Turno(models.Model):
     # Clave del límite por IP (services.clave_ip_reserva): la IPv4 tal cual
     # o la red /64 de una IPv6 ("2001:db8:1:2::/64").
     reserva_ip = models.CharField(max_length=45, null=True, blank=True)
+    # Una reserva pendiente de pago que nunca llegó a ser turno: venció sin
+    # pago o la canceló el paciente antes de pagar. Queda "cancelado" (libera
+    # el horario) pero no se puede borrar porque tiene pagos (PROTECT), así
+    # que esta marca la saca de ``services.turnos_reales``: no aparece en las
+    # listas, el resumen, el análisis ni "Mis turnos".
+    retencion_liberada = models.BooleanField(default=False)
+    # "Cobrar para confirmar": turno que agendó el profesional y que queda
+    # "pendiente" (sin confirmar) hasta que el paciente lo paga por Mercado
+    # Pago; al aprobarse el pago pasa a "confirmado". No retiene ni libera el
+    # horario (es un turno real desde el principio): si no se paga, sigue
+    # sin confirmar. Nunca en series ni en reservas públicas (ver
+    # docs/PAGOS.md, "Cobrar para confirmar").
+    cobro_para_confirmar = models.BooleanField(default=False)
     # Sesión generada por una serie recurrente. Editar el turno lo cambia
     # solo a él (queda como excepción, sigue perteneciendo a la serie).
     serie = models.ForeignKey(
@@ -690,9 +717,10 @@ class Turno(models.Model):
     )
 
     class Meta:
-        # La retención por verificar también ocupa el UNIQUE del horario: dos
-        # reservas simultáneas no pueden retener el mismo turno. Las vencidas
-        # se borran antes de insertar (services.borrar_retenciones_vencidas).
+        # Las retenciones (por verificar y pendiente de pago) también ocupan el
+        # UNIQUE del horario: dos reservas simultáneas no pueden retener el
+        # mismo turno. Las vencidas se borran o se cancelan antes de insertar
+        # (services.borrar_retenciones_vencidas).
         constraints = [
             models.UniqueConstraint(
                 fields=("psicologo", "fecha", "hora"),
@@ -755,8 +783,9 @@ class Turno(models.Model):
         (editing never re-adds them).
         """
         super().clean()
-        if self.estado == self.ESTADO_POR_VERIFICAR:
-            # Retention: the patient joins the roster only when confirming.
+        if self.estado in (self.ESTADO_POR_VERIFICAR, self.ESTADO_PENDIENTE_PAGO):
+            # Holds: the patient joins the roster only when confirming (by
+            # email, or once the payment is approved).
             return
         if self._paciente_sin_cambios():
             return

@@ -1,0 +1,222 @@
+{% extends "base_panel.html" %}
+{% load formato pagos_panel %}
+
+{% block title %}Pago del turno del {{ turno.fecha|date:"d/m/Y" }} · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Pago del turno del {{ turno.fecha|date:"d/m/Y" }}</h1>
+      <p class="page-subtitle">{{ turno.paciente }} · {{ turno.hora|time:"H:i" }} hs</p>
+    </div>
+    <a href="{% url 'pagos:panel' %}" class="btn btn-secondary">← Volver a Pagos</a>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  {% if ofrecer_cancelar_turno %}
+    <div class="alert alert--info" role="status">
+      <span class="alert__icono" aria-hidden="true">ℹ</span>
+      <span>
+        <strong>El turno sigue vigente.</strong> Devolver el pago no cancela el turno. Si también querés cancelarlo, el paciente recibe el aviso por mail.
+        <form method="post" action="{% url 'turnos:cambiar_estado_turno' turno.idTurno %}" class="inline-form">
+          {% csrf_token %}
+          <input type="hidden" name="estado" value="cancelado">
+          <input type="hidden" name="next" value="{{ request.path }}">
+          <button type="submit" class="btn btn-sm btn-danger">Cancelar el turno</button>
+        </form>
+      </span>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-datos-pago">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-datos-pago">Datos del pago</h2>
+    </div>
+    <dl class="datos-turno">
+      <div><dt>Estado</dt><dd>{% estado_pago pago.estado pago.get_estado_display %}{% if pago.es_adicional %} <span class="badge badge--modalidad">Adicional</span>{% endif %}</dd></div>
+      <div><dt>Monto</dt><dd>{{ pago.monto|pesos }} {{ pago.moneda }}</dd></div>
+      <div><dt>Devuelto</dt><dd>{{ pago.monto_devuelto|pesos }}</dd></div>
+      <div><dt>Queda por devolver</dt><dd>{{ saldo|pesos }}</dd></div>
+      <div><dt>Creado</dt><dd>{{ pago.creado_en|date:"d/m/Y H:i" }} hs</dd></div>
+      <div><dt>Aprobado</dt><dd>{% if pago.aprobado_en %}{{ pago.aprobado_en|date:"d/m/Y H:i" }} hs{% else %}—{% endif %}</dd></div>
+      <div><dt>Id de pago de Mercado Pago</dt><dd>{{ pago.mp_payment_id|default:"—" }}</dd></div>
+      <div><dt>Detalle de Mercado Pago</dt><dd>{{ pago.detalle_estado|default:"—" }}</dd></div>
+    </dl>
+    {% if pago.es_adicional %}
+      <p class="secondary-cell">Es un cobro de Mercado Pago del turno que no es su pago principal (por ejemplo, un segundo pago de la misma reserva o un pago por otro monto).</p>
+    {% endif %}
+    {% if motivo_revision %}
+      <p class="secondary-cell"><span aria-hidden="true">⚠</span> {{ motivo_revision }}: revisalo en tu cuenta de Mercado Pago.</p>
+      <details class="create-panel"{% if revisado_form.errors %} open{% endif %}>
+        <summary>Ya lo revisé</summary>
+        <div class="create-panel__body">
+          <p class="secondary-cell">Saca el aviso de la lista "A devolver" sin cambiar el estado del pago. Si Mercado Pago informa una disputa o un contracargo nuevos, el aviso vuelve a aparecer.</p>
+          <form method="post" action="{% url 'pagos:marcar_revisado' pago.pk %}" novalidate>
+            {% csrf_token %}
+            {% with field=revisado_form.detalle %}
+              <div class="field">
+                <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                {{ field }}
+                <div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>
+                {% if field.errors %}
+                  <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+            {% with field=revisado_form.confirmar %}
+              <div class="field">
+                <label class="aceptar-politica" for="{{ field.id_for_label }}">
+                  <input type="checkbox" name="{{ field.html_name }}" id="{{ field.id_for_label }}" required{% if field.value %} checked{% endif %}>
+                  <span>{{ field.label }}</span>
+                </label>
+                {% if field.errors %}
+                  <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+            <div class="form-actions">
+              <button type="submit" class="btn btn-secondary">Marcar como revisado</button>
+            </div>
+          </form>
+        </div>
+      </details>
+    {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="titulo-turno">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-turno">Turno</h2>
+    </div>
+    <dl class="datos-turno">
+      <div><dt>Paciente</dt><dd>{{ turno.paciente }}</dd></div>
+      <div><dt>Día y hora</dt><dd>{{ turno.fecha|date:"l d/m/Y"|capfirst }}, {{ turno.hora|time:"H:i" }} hs</dd></div>
+      <div><dt>Estado del turno</dt><dd>{% if turno.retencion_liberada %}<span class="badge badge--cancelado"><span aria-hidden="true">⊘</span> Reserva vencida (horario liberado)</span>{% else %}{% include "turnos/_estado_badge.html" with estado=turno.estado %}{% endif %}</dd></div>
+      <div><dt>Precio del turno</dt><dd>{{ turno.precio|pesos }}</dd></div>
+    </dl>
+    {% if es_turno_real %}
+      <a href="{% url 'turnos:editar_turno' turno.idTurno %}?next={{ request.path|urlencode }}" class="btn btn-secondary">Ver el turno</a>
+    {% else %}
+      <p class="secondary-cell">Esta reserva no llegó a ser un turno de tu agenda (la retención venció o sigue esperando el pago).</p>
+    {% endif %}
+  </section>
+
+  {% if puede_devolver or puede_marcar or es_devolvible %}
+  <section class="card" aria-labelledby="titulo-devolver">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-devolver">Devolver el pago</h2>
+    </div>
+
+    {% if puede_devolver %}
+      {% if not mp_habilitado %}
+        <p class="secondary-cell" id="devolver-deshabilitado">Los cobros con Mercado Pago están deshabilitados en este sitio, así que no se puede devolver por Mercado Pago desde acá.{% if puede_marcar %} Si lo devolviste por otro medio, registralo abajo.{% endif %}</p>
+        <button type="button" class="btn btn-danger" disabled aria-describedby="devolver-deshabilitado">Devolver por Mercado Pago</button>
+      {% else %}
+        <p>Se devuelve a quien pagó, por Mercado Pago. Podés devolver todo lo que queda ({{ saldo|pesos }}) o una parte. Devolver no cancela el turno.</p>
+        <form method="post" action="{% url 'pagos:devolver' pago.pk %}" novalidate>
+          {% csrf_token %}
+          {{ devolucion_form.monto_devuelto_esperado }}
+          {% if devolucion_form.non_field_errors or devolucion_form.monto_devuelto_esperado.errors %}
+            <div class="form-errors" role="alert">{{ devolucion_form.non_field_errors }}{% if devolucion_form.monto_devuelto_esperado.errors %}<p>No se pudo leer el formulario: recargá la página y volvé a intentar.</p>{% endif %}</div>
+          {% endif %}
+          {% with field=devolucion_form.monto %}
+            <div class="field campo-angosto">
+              <label for="{{ field.id_for_label }}">{{ field.label }} <span class="secondary-cell">(opcional)</span></label>
+              {{ field }}
+              <div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>
+              {% if field.errors %}
+                <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+              {% endif %}
+            </div>
+          {% endwith %}
+          {% with field=devolucion_form.confirmar %}
+            <div class="field">
+              <label class="aceptar-politica" for="{{ field.id_for_label }}">
+                <input type="checkbox" name="{{ field.html_name }}" id="{{ field.id_for_label }}" required{% if field.value %} checked{% endif %}>
+                <span>{{ field.label }}</span>
+              </label>
+              {% if field.errors %}
+                <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+              {% endif %}
+            </div>
+          {% endwith %}
+          <div class="form-actions">
+            <button type="submit" class="btn btn-danger">Devolver por Mercado Pago</button>
+          </div>
+        </form>
+      {% endif %}
+    {% elif motivo_no_devolvible %}
+      <p class="secondary-cell">{{ motivo_no_devolvible }}</p>
+    {% endif %}
+
+    {% if puede_marcar %}
+      <details class="create-panel"{% if marcar_form.errors %} open{% endif %}>
+        <summary>Ya lo devolví por otro medio (por ejemplo, transferencia)</summary>
+        <div class="create-panel__body">
+          <p class="secondary-cell">Registra el pago como devuelto en su totalidad sin pasar por Mercado Pago.</p>
+          <form method="post" action="{% url 'pagos:marcar_devuelto' pago.pk %}" novalidate>
+            {% csrf_token %}
+            {{ marcar_form.monto_devuelto_esperado }}
+            {% if marcar_form.monto_devuelto_esperado.errors %}
+              <div class="form-errors" role="alert"><p>No se pudo leer el formulario: recargá la página y volvé a intentar.</p></div>
+            {% endif %}
+            {% with field=marcar_form.detalle %}
+              <div class="field">
+                <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+                {{ field }}
+                <div class="secondary-cell field-help" id="{{ field.auto_id }}-ayuda" data-para="{{ field.auto_id }}">{{ field.help_text }}</div>
+                {% if field.errors %}
+                  <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+            {% with field=marcar_form.confirmar %}
+              <div class="field">
+                <label class="aceptar-politica" for="{{ field.id_for_label }}">
+                  <input type="checkbox" name="{{ field.html_name }}" id="{{ field.id_for_label }}" required{% if field.value %} checked{% endif %}>
+                  <span>{{ field.label }}</span>
+                </label>
+                {% if field.errors %}
+                  <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+            <div class="form-actions">
+              <button type="submit" class="btn btn-secondary">Marcar como devuelto</button>
+            </div>
+          </form>
+        </div>
+      </details>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-historial">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-historial">Historial del pago</h2>
+    </div>
+    {% if eventos %}
+      <ol class="linea-tiempo">
+        {% for evento in eventos %}
+          <li class="linea-tiempo__item">
+            <p class="linea-tiempo__fecha"><time datetime="{{ evento.creado_en|date:'c' }}">{{ evento.creado_en|date:"d/m/Y H:i" }} hs</time> · {{ evento.get_origen_display }}{% if evento.actor %} ({{ evento.actor }}){% endif %}</p>
+            <p class="linea-tiempo__estados">
+              {% if evento.estado_anterior == evento.estado_nuevo %}
+                {% estado_pago evento.estado_nuevo evento.get_estado_nuevo_display %} <span class="secondary-cell">sin cambio de estado</span>
+              {% else %}
+                {% estado_pago evento.estado_anterior evento.get_estado_anterior_display %} <span aria-hidden="true">→</span><span class="visually-hidden">pasó a</span> {% estado_pago evento.estado_nuevo evento.get_estado_nuevo_display %}
+              {% endif %}
+            </p>
+            {% if evento.detalle %}<p class="linea-tiempo__detalle">{{ evento.detalle }}</p>{% endif %}
+          </li>
+        {% endfor %}
+      </ol>
+    {% else %}
+      <p class="empty-state">Este pago todavía no tiene movimientos.</p>
+    {% endif %}
+  </section>
+{% endblock %}

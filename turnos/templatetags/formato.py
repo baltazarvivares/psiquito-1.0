@@ -27,9 +27,13 @@ def formato_pesos_ui(valor, vacio=SIN_PRECIO):
         return vacio
     if not numero.is_finite():
         return vacio
-    numero = numero.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    decimales = 0 if numero == numero.to_integral_value() else 2
-    texto = formato_numero(numero, decimales)
+    try:
+        # Too many digits to round to cents (p. ej. 1e30): no se formatea.
+        numero = numero.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        decimales = 0 if numero == numero.to_integral_value() else 2
+        texto = formato_numero(numero, decimales)
+    except (InvalidOperation, ValueError, OverflowError):
+        return vacio
     if texto.startswith("-"):
         return f"-$ {texto[1:]}"
     return f"$ {texto}"
@@ -43,10 +47,17 @@ def pesos(valor):
 
 @register.filter
 def etiqueta_estado(estado):
-    """``"realizado"`` → ``"Asistió"`` (texto visible de ``forms.ESTADO_LABELS``)."""
-    from ..forms import ESTADO_LABELS
+    """``"realizado"`` → ``"Asistió"`` (texto visible de ``forms.ESTADO_LABELS``).
 
-    return ESTADO_LABELS.get(estado, str(estado).capitalize())
+    Las retenciones (fuera de ESTADO_LABELS) usan la etiqueta del modelo:
+    ``"pendiente_pago"`` → ``"Pendiente de pago"``.
+    """
+    from ..forms import ESTADO_LABELS
+    from ..models import Turno
+
+    if estado in ESTADO_LABELS:
+        return ESTADO_LABELS[estado]
+    return dict(Turno.ESTADO_CHOICES).get(estado, str(estado).capitalize())
 
 
 @register.simple_tag(takes_context=True)

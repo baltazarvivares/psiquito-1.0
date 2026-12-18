@@ -1,4 +1,4 @@
-{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+{% load formato %}{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
 
 Mañana tenés turno:
 
@@ -6,12 +6,21 @@ Profesional: {{ psicologo }}
 Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
 Hora: {{ turno.hora|time:"H:i" }} hs
 Modalidad: {{ turno.get_modalidad_display }}
+{% if pago_en_proceso %}
+Tu pago se está procesando en Mercado Pago. Cuando se acredite, el turno queda confirmado y te avisamos por mail: no tenés que hacer nada más.
 
+Si no vas a poder ir, avisanos con este link.
+{% elif pagar_para_confirmar %}
+Tu turno todavía no está confirmado: {% if monto_a_pagar %}pagá {{ monto_a_pagar|pesos }} para confirmarlo{% else %}pagalo para confirmarlo{% endif %}.
+
+Pagar para confirmar (vas a pagar en el sitio seguro de Mercado Pago):
+{{ url_confirmar }}
+{% else %}
 ¿Vas a asistir? Respondé con uno de estos links:
 
 Confirmo asistencia:
 {{ url_confirmar }}
-
+{% endif %}
 No puedo ir (cancela el turno):
 {{ url_cancelar }}
 

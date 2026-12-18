@@ -1,0 +1,127 @@
+{% extends "base_panel.html" %}
+{% load formato pagos_panel %}
+
+{% block title %}Pagos · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Pagos</h1>
+      <p class="page-subtitle">Los cobros de Mercado Pago de tus reservas online y sus devoluciones. Solo vos ves estos datos.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  {% if not cobra_online and not resumen.total %}
+    <div class="alert alert--info" role="status">
+      <span class="alert__icono" aria-hidden="true">ℹ</span>
+      <span>Todavía no cobrás las reservas online. Si querés pedir una seña o el pago del turno al reservar, configuralo en <a href="{% url 'pagos:configuracion_cobro' %}">Cobro online</a>.</span>
+    </div>
+  {% endif %}
+
+  {% if cantidad_a_devolver %}
+    <div class="alert alert--error" role="status">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span><strong>{% if cantidad_a_devolver == 1 %}1 pago necesita{% else %}{{ cantidad_a_devolver }} pagos necesitan{% endif %} una devolución o una revisión.</strong>{% if estado_filtro != filtro_a_devolver %} <a href="?estado={{ filtro_a_devolver }}">Ver solo esos</a>{% endif %}</span>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-pagos">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-pagos">Tus pagos</h2>
+    </div>
+
+    <ul class="chips-estado" aria-label="Filtros rápidos">
+      <li><a href="{{ request.path }}{% if parametros_fechas %}?{{ parametros_fechas }}{% endif %}" class="chip-estado{% if not estado_filtro %} chip-estado--activo{% endif %}"{% if not estado_filtro %} aria-current="true"{% endif %}>Todos <span class="chip-estado__numero">{{ resumen.total }}</span></a></li>
+      <li><a href="{{ request.path }}?{% if parametros_fechas %}{{ parametros_fechas }}&amp;{% endif %}estado={{ filtro_a_devolver }}" class="chip-estado chip-estado--alerta{% if estado_filtro == filtro_a_devolver %} chip-estado--activo{% endif %}"{% if estado_filtro == filtro_a_devolver %} aria-current="true"{% endif %}><span aria-hidden="true">⚠</span> A devolver <span class="chip-estado__numero">{{ cantidad_a_devolver }}</span></a></li>
+      <li><a href="{{ request.path }}?{% if parametros_fechas %}{{ parametros_fechas }}&amp;{% endif %}estado=aprobado" class="chip-estado{% if estado_filtro == 'aprobado' %} chip-estado--activo{% endif %}"{% if estado_filtro == 'aprobado' %} aria-current="true"{% endif %}>Aprobados <span class="chip-estado__numero">{{ resumen.aprobado|default:0 }}</span></a></li>
+    </ul>
+
+    <form method="get" action="{{ request.path }}" class="filters-bar filtros-turnos" aria-label="Filtrar pagos" novalidate>
+      {% for field in filtros %}
+        <div class="field">
+          <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+          {{ field }}
+          {% if field.errors %}
+            <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+          {% endif %}
+        </div>
+      {% endfor %}
+      <div class="form-actions form-actions--en-linea">
+        <button type="submit" class="btn btn-primary">Filtrar</button>
+        {% if hay_filtros %}
+          <a href="{{ request.path }}" class="btn btn-secondary">Limpiar filtros</a>
+        {% endif %}
+      </div>
+    </form>
+
+    {% if pagina.object_list %}
+      <div class="table-wrap" role="region" tabindex="0" aria-labelledby="caption-pagos">
+        <table class="tabla-pagos">
+          <caption id="caption-pagos">
+            Pagos{% if estado_filtro == filtro_a_devolver %} a devolver o revisar{% endif %}: {{ pagina.paginator.count }} en total{% if pagina.paginator.num_pages > 1 %}, página {{ pagina.number }} de {{ pagina.paginator.num_pages }}{% endif %}.
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Turno</th>
+              <th scope="col">Paciente</th>
+              <th scope="col" class="tabla-pagos__numero">Monto</th>
+              <th scope="col" class="tabla-pagos__numero">Devuelto</th>
+              <th scope="col">Estado</th>
+              <th scope="col">Id de Mercado Pago</th>
+              <th scope="col"><span class="visually-hidden">Acciones</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for pago in pagina %}
+              <tr>
+                <td data-label="Turno">
+                  <div class="primary-cell">{{ pago.turno.fecha|date:"d/m/Y" }}</div>
+                  <div class="secondary-cell">{{ pago.turno.hora|time:"H:i" }} hs</div>
+                </td>
+                <td data-label="Paciente">{{ pago.turno.paciente }}</td>
+                <td data-label="Monto" class="tabla-pagos__numero">{{ pago.monto|pesos }}{% if pago.moneda != 'ARS' %} <span class="secondary-cell">{{ pago.moneda }}</span>{% endif %}</td>
+                <td data-label="Devuelto" class="tabla-pagos__numero">{% if pago.monto_devuelto %}{{ pago.monto_devuelto|pesos }}{% else %}—{% endif %}</td>
+                <td data-label="Estado">
+                  {% estado_pago pago.estado pago.get_estado_display %}
+                  {% if pago.es_adicional %}<span class="badge badge--modalidad" title="Cobro de Mercado Pago que no es el pago principal del turno">Adicional</span>{% endif %}
+                  {% if pago.motivo_revision %}<div class="secondary-cell"><span aria-hidden="true">⚠</span> {{ pago.motivo_revision }}</div>{% endif %}
+                </td>
+                <td data-label="Id de Mercado Pago" class="tabla-pagos__id">{{ pago.mp_payment_id|default:"—" }}</td>
+                <td data-label="Acciones">
+                  <a href="{% url 'pagos:detalle' pago.pk %}" class="btn btn-sm btn-secondary">Ver detalle<span class="visually-hidden"> del pago del turno del {{ pago.turno.fecha|date:"d/m/Y" }} de {{ pago.turno.paciente }}</span></a>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      {% if pagina.paginator.num_pages > 1 %}
+        <nav class="paginacion" aria-label="Páginas de pagos">
+          {% if pagina.has_previous %}
+            <a class="btn btn-secondary" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ pagina.previous_page_number }}" rel="prev">← Anterior</a>
+          {% endif %}
+          <span class="paginacion__actual" aria-current="page">Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}</span>
+          {% if pagina.has_next %}
+            <a class="btn btn-secondary" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ pagina.next_page_number }}" rel="next">Siguiente →</a>
+          {% endif %}
+        </nav>
+      {% endif %}
+    {% else %}
+      <div class="empty-state" role="status">
+        {% if hay_filtros %}
+          <strong>No hay pagos con esos filtros.</strong>
+        {% else %}
+          <strong>Todavía no hay pagos.</strong>
+          <p>Cuando un paciente pague una reserva online, el pago aparece acá.</p>
+        {% endif %}
+      </div>
+    {% endif %}
+  </section>
+{% endblock %}

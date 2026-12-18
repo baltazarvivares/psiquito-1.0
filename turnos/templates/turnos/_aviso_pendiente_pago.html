@@ -1,0 +1,12 @@
+{# Aviso de una reserva pendiente de pago. Recibe `turno` (con `pago_en_proceso` y `monto_a_pagar` opcionales) y, opcional, `url_pagar` (link con token para quien no tiene sesión; sin él, el link sin token para el paciente logueado). #}
+{% if turno.pago_en_proceso %}
+  <p>Mercado Pago está procesando tu pago. Cuando se acredite, el turno queda reservado y te avisamos por mail.</p>
+{% else %}
+  <p>Completá el pago antes de las {{ turno.retenido_hasta|time:"H:i" }} o el horario se libera.</p>
+  {% if url_pagar %}
+    {% include "pagos/_boton_mercadopago.html" with monto=turno.monto_a_pagar turno=turno href=url_pagar %}
+  {% else %}
+    {% url 'pagos:pagar' turno.uuid as url_pagar_sesion %}
+    {% include "pagos/_boton_mercadopago.html" with monto=turno.monto_a_pagar turno=turno href=url_pagar_sesion %}
+  {% endif %}
+{% endif %}

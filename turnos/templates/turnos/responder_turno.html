@@ -1,4 +1,5 @@
 {% extends "base_panel.html" %}
+{% load formato %}
 
 {% block title %}Tu turno · Psiquito{% endblock %}
 
@@ -15,6 +16,40 @@
         <h1 id="titulo-turno"><span aria-hidden="true">⚠</span> No pudimos procesar el link</h1>
         <p>{{ error }}</p>
         <p>Si necesitás cambiar tu turno, comunicate directamente con tu profesional.</p>
+      {% elif pagar_para_confirmar %}
+        <h1 id="titulo-turno">Pagá para confirmar tu turno</h1>
+        {% if error_pago %}
+          <div class="alert alert--error" role="alert">
+            <span class="alert__icono" aria-hidden="true">⚠</span>
+            <span>{{ error_pago }}</span>
+          </div>
+        {% endif %}
+        <dl class="datos-turno">
+          <div><dt>Profesional</dt><dd>{{ turno.psicologo }}</dd></div>
+          <div><dt>Día</dt><dd>{{ turno.fecha|date:"l d/m/Y"|capfirst }}</dd></div>
+          <div><dt>Hora</dt><dd>{{ turno.hora|time:"H:i" }} hs</dd></div>
+          <div><dt>Modalidad</dt><dd>{{ turno.get_modalidad_display }}</dd></div>
+        </dl>
+        <p>{% include "turnos/_estado_badge.html" with estado=turno.estado %}</p>
+        {% if monto %}
+          <p class="monto-a-pagar"><span class="monto-a-pagar__etiqueta">{% if es_sena %}Seña a pagar{% else %}Pago total del turno{% endif %}</span>{{ monto|pesos }}</p>
+        {% endif %}
+        <p><strong>Al aprobarse el pago tu turno queda confirmado.</strong>{% if es_sena and monto %} Es una seña: el resto del valor del turno lo arreglás con el profesional.{% endif %}</p>
+        {% if motivo %}
+          <div class="alert alert--info" role="status">
+            <span class="alert__icono" aria-hidden="true">ℹ</span>
+            <span>{{ motivo }}</span>
+          </div>
+        {% else %}
+          <form method="post" novalidate>
+            {% csrf_token %}
+            {% include "pagos/_aceptar_politica.html" %}
+            {% include "pagos/_boton_mercadopago.html" with monto=monto turno=turno %}
+          </form>
+        {% endif %}
+        {% if not pagado and not pago_en_proceso %}
+          <p><a href="{{ url_cancelar }}">No puedo ir: cancelar el turno<span class="visually-hidden"> del {{ turno.fecha|date:"d/m/Y" }} a las {{ turno.hora|time:"H:i" }} hs</span></a></p>
+        {% endif %}
       {% else %}
         <h1 id="titulo-turno">Tu turno</h1>
         <p>

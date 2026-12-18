@@ -30,6 +30,12 @@
             <p>Tocá el botón para que el turno quede a tu nombre. El horario se guarda {{ minutos }} minutos desde que lo pediste.</p>
             <button type="submit" class="btn btn-primary btn-lg">Confirmar reserva</button>
           </form>
+        {% elif pendiente_pago %}
+          <div class="alert alert--info">
+            <span class="alert__icono" aria-hidden="true">ℹ</span>
+            <span>{{ mensaje }}</span>
+          </div>
+          {% include "turnos/_aviso_pendiente_pago.html" with turno=turno %}
         {% else %}
           <div class="alert {% if exito %}alert--success{% else %}alert--info{% endif %}">
             <span class="alert__icono" aria-hidden="true">{% if exito %}✓{% else %}ℹ{% endif %}</span>
@@ -38,7 +44,7 @@
         {% endif %}
       {% endif %}
 
-      {% if url_agenda and not pendiente and not exito %}
+      {% if url_agenda and not pendiente and not pendiente_pago and not exito %}
         <p><a href="{{ url_agenda }}" class="btn btn-primary">Elegir otro horario</a></p>
       {% endif %}
     </div>

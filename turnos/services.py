@@ -7,9 +7,11 @@ from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
+from django.conf import settings
 from django.core import signing
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Exists, F, OuterRef, Q, Subquery
+from django.urls import reverse
 from django.utils.crypto import get_random_string
 from django.utils.text import slugify
 from django.utils import timezone
@@ -37,32 +39,86 @@ from .models import (
     normalizar_nombre_obra_social,
     slug_disponible,
 )
+from pagos.models import (
+    ConfiguracionCobro,
+    CuentaMercadoPago,
+    EventoPago,
+    Pago,
+    configuracion_de,
+    cuenta_utilizable_de,
+)
+from pagos.services import (
+    ESTADOS_PAGO_INICIABLES,
+    MENSAJE_PAGO_APROBADO,
+    MENSAJE_PROFESIONAL_SIN_COBRO,
+    TransicionPagoInvalida,
+    cambiar_estado_pago,
+    crear_pago,
+    descartar_preferencias_del_turno,
+    elegir_pago_principal,
+)
+from planes.services import (
+    MENSAJE_SIN_CUPO_PACIENTE,
+    exigir_cupo_paciente,
+    puede_agregar_paciente,
+)
 
 
 logger = logging.getLogger(__name__)
+logger_pagos = logging.getLogger("pagos")
 
 
-# Turnos reales que ocupan su horario. Las retenciones por verificar lo
-# ocupan solo mientras están vigentes (ver ``q_ocupa_horario``).
+# Turnos reales que ocupan su horario. Las retenciones (por verificar y
+# pendientes de pago) lo ocupan solo mientras están vigentes (ver
+# ``q_ocupa_horario``).
 ESTADOS_QUE_RESERVAN_CUPO = tuple(
     estado for estado in Turno.ESTADOS_TURNO if estado != Turno.ESTADO_CANCELADO
 )
+# Estados de retención: todavía no son turnos para el profesional.
+ESTADOS_RETENCION = (Turno.ESTADO_POR_VERIFICAR, Turno.ESTADO_PENDIENTE_PAGO)
+# Pagos que retienen el horario de un turno pendiente de pago aunque su
+# retención haya vencido: Mercado Pago lo está procesando, o ya lo aprobó y
+# falta confirmar el turno. Esos turnos no se liberan al vencer (decide la
+# notificación de MP, ver ``confirmar_turno_pagado``).
+ESTADOS_PAGO_QUE_RETIENEN = (Pago.ESTADO_EN_PROCESO, Pago.ESTADO_APROBADO)
+
+
+def _turnos_con_pago_que_retiene():
+    """Subquery: ids of appointments with a payment in process or approved."""
+    return Pago.objects.filter(estado__in=ESTADOS_PAGO_QUE_RETIENEN).values("turno_id")
+
+
+def q_pendiente_pago_vigente(ahora=None):
+    """Payment holds that still take their slot.
+
+    Not expired yet, or (even if expired) with a payment Mercado Pago is
+    processing or already approved.
+    """
+    ahora = ahora or timezone.now()
+    return Q(estado=Turno.ESTADO_PENDIENTE_PAGO) & (
+        Q(retenido_hasta__gt=ahora) | Q(pk__in=_turnos_con_pago_que_retiene())
+    )
 
 
 def q_ocupa_horario(ahora=None):
     """Filter of the rows that take their slot right now.
 
-    Active appointments, plus email-verification holds not yet expired.
+    Active appointments, plus email-verification holds not yet expired and
+    current payment holds (``q_pendiente_pago_vigente``).
     """
     ahora = ahora or timezone.now()
-    return Q(estado__in=ESTADOS_QUE_RESERVAN_CUPO) | Q(
-        estado=Turno.ESTADO_POR_VERIFICAR, retenido_hasta__gt=ahora
+    return (
+        Q(estado__in=ESTADOS_QUE_RESERVAN_CUPO)
+        | Q(estado=Turno.ESTADO_POR_VERIFICAR, retenido_hasta__gt=ahora)
+        | q_pendiente_pago_vigente(ahora)
     )
 
 
 def turnos_reales():
-    """Appointments without the pending email-verification holds."""
-    return Turno.objects.exclude(estado=Turno.ESTADO_POR_VERIFICAR)
+    """Appointments without holds (by verify, pending payment, or released)."""
+    return Turno.objects.exclude(estado__in=ESTADOS_RETENCION).exclude(
+        retencion_liberada=True
+    )
 
 
 class PacienteEmailAmbiguo(Exception):
@@ -153,8 +209,9 @@ def filtrar_turnos_psicologo(psicologo, estado="", fecha="", busqueda=""):
             | Q(paciente__email__icontains=busqueda)
         )
 
-    # Etiqueta que el propio profesional le puso al paciente (sin N+1).
-    turnos = turnos.annotate(
+    # Etiqueta que el propio profesional le puso al paciente (sin N+1) y si
+    # un turno "cobrar para confirmar" ya está pagado.
+    turnos = anotar_cobro_pagado(turnos).annotate(
         obra_social_paciente=Subquery(
             FichaPaciente.objects.filter(
                 psicologo_id=psicologo.pk, paciente_id=OuterRef("paciente_id")
@@ -200,19 +257,89 @@ def datos_agenda_paciente(paciente, estado="", busqueda=""):
             | Q(psicologo__matricula__icontains=busqueda)
         )
 
-    # Each appointment says whether the patient can cancel/move it online.
+    # Each appointment says whether the patient can cancel/move it online,
+    # and the "cobrar para confirmar" ones still unpaid carry their payment
+    # data and the signed link to pay them (``cobro_pendiente``).
+    # Their payments and each professional's configuration are read once
+    # (not one query per appointment).
     ahora = timezone.now()
     turnos = list(turnos)
+    con_cobro = [
+        turno for turno in turnos
+        if requiere_pago_para_confirmar(turno) and turno_futuro_activo(turno, ahora)
+    ]
+    pagos_por_turno = defaultdict(list)
+    if con_cobro:
+        for pago in Pago.objects.filter(
+            turno_id__in=[turno.pk for turno in con_cobro]
+        ).order_by("-creado_en", "-pk"):
+            pagos_por_turno[pago.turno_id].append(pago)
+    datos_cobro_por_psicologo = {}
     for turno in turnos:
         anotar_cambios_paciente(turno, ahora)
+        turno.cobro_pendiente = None
+    for turno in con_cobro:
+        if turno.psicologo_id not in datos_cobro_por_psicologo:
+            datos_cobro_por_psicologo[turno.psicologo_id] = config_y_cuenta_de_cobro(
+                turno.psicologo
+            )
+        turno.cobro_pendiente = datos_pago_para_confirmar(
+            turno, ahora,
+            pagos=pagos_por_turno[turno.pk],
+            datos_cobro=datos_cobro_por_psicologo[turno.psicologo_id],
+        )
+        turno.url_pagar_para_confirmar = reverse(
+            "turnos:responder_turno",
+            args=[turno.pk, generar_token_accion(turno, ACCION_CONFIRMAR)],
+        )
 
     return {
         "turnos": turnos,
+        "pendientes_pago": pendientes_pago_del_paciente(paciente, ahora),
         "resumen": resumen_estados(base_qs),
         "proximo_turno": proximo_turno,
         "estado_filtro": estado,
         "busqueda": busqueda,
     }
+
+
+def anotar_pago_en_proceso(turno):
+    """Set ``turno.pago_en_proceso`` (a payment in process or approved).
+
+    Also ``turno.monto_a_pagar``: the amount of its main payment (for the
+    "Pagar $X con Mercado Pago" button), or ``None``.
+    """
+    turno.pago_en_proceso = turno.pagos.filter(
+        estado__in=ESTADOS_PAGO_QUE_RETIENEN
+    ).exists()
+    pago = elegir_pago_principal(list(turno.pagos.order_by("-creado_en", "-pk")))
+    turno.monto_a_pagar = pago.monto if pago is not None else None
+    return turno
+
+
+def pendientes_pago_del_paciente(paciente, ahora=None):
+    """The patient's current payment holds, for "Mis turnos".
+
+    Each one carries ``pago_en_proceso`` (Mercado Pago is processing a
+    payment, or approved it and the appointment is being confirmed: it
+    cannot be cancelled now) and ``puede_cancelar``.
+    """
+    ahora = ahora or timezone.now()
+    en_proceso = Pago.objects.filter(
+        turno_id=OuterRef("pk"), estado__in=ESTADOS_PAGO_QUE_RETIENEN
+    )
+    a_pagar = Pago.objects.filter(
+        turno_id=OuterRef("pk"), es_adicional=False
+    ).order_by("-creado_en", "-pk").values("monto")[:1]
+    turnos = list(
+        Turno.objects.filter(q_pendiente_pago_vigente(ahora), paciente=paciente)
+        .annotate(pago_en_proceso=Exists(en_proceso), monto_a_pagar=Subquery(a_pagar))
+        .select_related("psicologo")
+        .order_by("fecha", "hora")
+    )
+    for turno in turnos:
+        turno.puede_cancelar = not turno.pago_en_proceso
+    return turnos
 
 
 # Días hacia adelante (incluido hoy) que muestra la agenda pública.
@@ -670,6 +797,7 @@ def guardar_turno_con_paciente(
     validar_horario=False,
     paciente=None,
     paciente_de_cartera=False,
+    reserva_online=False,
 ):
     """Create the patient if needed and atomically save their appointment.
 
@@ -686,6 +814,27 @@ def guardar_turno_con_paciente(
     An edited appointment is returned with ``estado_anterior``: its status
     read under the lock, right before saving (it may differ from the one the
     form was opened with, e.g. the patient cancelled it meanwhile).
+
+    ``reserva_online``: a logged-in patient booking from the public agenda.
+    Only then (never for the professional's appointments nor when editing)
+    the booking may require a payment (``cobro_online``): the appointment is
+    saved "pendiente_pago" with its "pendiente" ``Pago``, and the patient
+    joins the roster only when the payment is approved.
+
+    A patient not yet in the roster (a new account, or a logged-in patient
+    booking online) needs room in the plan (``planes.services``): otherwise
+    ``LimitePacientesAlcanzado``, with the message for the professional, or
+    for the patient (``MENSAJE_SIN_CUPO_PACIENTE``) when ``reserva_online``.
+
+    ``datos_turno["cobro_para_confirmar"]`` ("Cobrar para confirmar", staff
+    only; absent = unchanged when editing, off when creating) is checked
+    again under the lock (``CobroParaConfirmarNoDisponible``): only with the
+    status "pendiente" (an appointment that already had it may also be
+    cancelled), turning it on needs ``cobro_para_confirmar`` to give an
+    amount, and it cannot change once the appointment has an approved or
+    in-process payment. The returned appointment carries ``pedir_pago``:
+    the patient must get the payment email now (it was just turned on, or
+    an unpaid one moved to another date/time, which voids the old link).
     """
     if paciente is None and datos_paciente is None and instancia is None:
         raise ValueError("Se requiere un paciente o sus datos.")
@@ -746,6 +895,26 @@ def guardar_turno_con_paciente(
             elif paciente is None:
                 paciente = _crear_paciente_nuevo(psicologo, datos_paciente)
 
+            precio = datos_turno.get(
+                "precio",
+                psicologo.precio_turno or Decimal("0.00"),
+            )
+            cobro = None
+            if reserva_online and instancia is None and estado != Turno.ESTADO_CANCELADO:
+                cobro = cobro_online(psicologo, precio)
+
+            tenia_cobro = instancia is not None and instancia.cobro_para_confirmar
+            if reserva_online:
+                cobro_confirmar = False
+            elif "cobro_para_confirmar" in datos_turno:
+                cobro_confirmar = bool(datos_turno["cobro_para_confirmar"])
+            else:
+                cobro_confirmar = tenia_cobro
+            _validar_cobro_para_confirmar(
+                psicologo, instancia, estado, precio, cobro_confirmar, tenia_cobro,
+                horario_igual=horario_igual,
+            )
+
             if (
                 not paciente_de_instancia
                 and not psicologo.pacientes.filter(pk=paciente.pk).exists()
@@ -753,7 +922,17 @@ def guardar_turno_con_paciente(
                 if paciente_de_cartera:
                     # Removed from the roster after the form was validated.
                     raise PacienteFueraDeCartera(MENSAJE_PACIENTE_YA_NO_EN_CARTERA)
-                psicologo.pacientes.add(paciente)
+                # A new patient: the plan's limit, under the lock. Checked
+                # also for an online booking that must be paid (it joins the
+                # roster when the payment is approved, and that is never
+                # blocked: see ``confirmar_turno_pagado``).
+                exigir_cupo_paciente(
+                    psicologo,
+                    paciente,
+                    mensaje=MENSAJE_SIN_CUPO_PACIENTE if reserva_online else None,
+                )
+                if cobro is None:
+                    psicologo.pacientes.add(paciente)
 
             if estado != Turno.ESTADO_CANCELADO and hay_conflicto_horario(
                 psicologo,
@@ -778,10 +957,10 @@ def guardar_turno_con_paciente(
             turno.duracion_minutos = duracion
             turno.modalidad = datos_turno["modalidad"]
             turno.estado = estado
-            turno.precio = datos_turno.get(
-                "precio",
-                psicologo.precio_turno or Decimal("0.00"),
-            )
+            turno.precio = precio
+            turno.cobro_para_confirmar = cobro_confirmar
+            if cobro is not None:
+                _pasar_a_pendiente_pago(turno, cobro)
             try:
                 with transaction.atomic():
                     turno.save()
@@ -789,9 +968,19 @@ def guardar_turno_con_paciente(
                 raise TurnoNoDisponible(
                     "Ese horario acaba de ser reservado. Elegí otro horario disponible."
                 ) from exc
+            if cobro is not None:
+                _crear_pago_de_reserva(turno, cobro)
+            if tenia_cobro and not horario_igual:
+                # Its payment link expired at the old start time.
+                descartar_preferencias_del_turno(turno)
 
             if instancia is not None:
                 turno.estado_anterior = estado_anterior
+            turno.pedir_pago = (
+                cobro_confirmar
+                and estado == Turno.ESTADO_PENDIENTE
+                and (not tenia_cobro or not horario_igual)
+            )
             return turno
     except IntegrityError as exc:
         if estado != Turno.ESTADO_CANCELADO and hay_conflicto_horario(
@@ -806,6 +995,44 @@ def guardar_turno_con_paciente(
                 "Ese horario acaba de ser reservado. Elegí otro horario disponible."
             ) from exc
         raise
+
+
+def _validar_cobro_para_confirmar(
+    psicologo, instancia, estado, precio, cobro, tenia_cobro, horario_igual=True
+):
+    """Re-check "Cobrar para confirmar" under the lock (see ``guardar_turno_con_paciente``).
+
+    An appointment with an approved or in-process payment keeps its value
+    (and any status: it is paid). One that stays "Sin confirmar" at the
+    same date/time cannot drop the charge while the patient has a live
+    Mercado Pago link (``tiene_link_de_pago_activo``): paying it would leave
+    a paid appointment still unconfirmed. Cancelling it, confirming it by
+    hand or moving it (its stored link is discarded) is allowed; a payment
+    arriving later is then "a devolver", approved with an email to the
+    professional, or confirms it (``confirmar_turno_pagado``).
+    """
+    if instancia is not None and instancia.pagos.filter(
+        estado__in=ESTADOS_PAGO_COBRO_CERRADO
+    ).exists():
+        if cobro != tenia_cobro:
+            raise CobroParaConfirmarNoDisponible(MENSAJE_COBRO_YA_PAGADO)
+        return
+    if not cobro:
+        if (
+            tenia_cobro
+            and horario_igual
+            and estado == Turno.ESTADO_PENDIENTE
+            and tiene_link_de_pago_activo(instancia)
+        ):
+            raise CobroParaConfirmarNoDisponible(MENSAJE_COBRO_LINK_ACTIVO)
+        return
+    cancela_uno_con_cobro = tenia_cobro and estado == Turno.ESTADO_CANCELADO
+    if estado != Turno.ESTADO_PENDIENTE and not cancela_uno_con_cobro:
+        raise CobroParaConfirmarNoDisponible(MENSAJE_COBRO_SOLO_SIN_CONFIRMAR)
+    if not tenia_cobro:
+        _monto, motivo = cobro_para_confirmar(psicologo, precio)
+        if motivo:
+            raise CobroParaConfirmarNoDisponible(motivo)
 
 
 def actualizar_estado_turno(turno, nuevo_estado):
@@ -1142,15 +1369,46 @@ def generar_token_accion(turno, accion):
 
     Date and time are included so a link stops working if the appointment is
     rescheduled (the patient would be answering for a time they never saw).
+
+    The links of a "cobrar para confirmar" appointment ("pay to confirm"
+    and its "No puedo ir") are sent when it is booked, maybe months ahead:
+    they also sign ``"v"`` (the appointment's date), and are accepted past
+    ``MAX_EDAD_TOKEN_SEGUNDOS`` until that day while the appointment still
+    has the charge (they stop anyway when it starts or is rescheduled, see
+    ``validar_token_accion``).
     """
     if accion not in ACCIONES_TURNO:
         raise ValueError(f"Acción desconocida: {accion}")
     fecha, hora = fecha_hora_firmada(turno)
-    return signing.dumps(
-        {"t": turno.pk, "a": accion, "f": fecha, "h": hora},
-        salt=SALT_ACCION_TURNO,
-        compress=True,
-    )
+    datos = {"t": turno.pk, "a": accion, "f": fecha, "h": hora}
+    if turno.cobro_para_confirmar:
+        datos["v"] = fecha
+    return signing.dumps(datos, salt=SALT_ACCION_TURNO, compress=True)
+
+
+def _datos_token_accion(token):
+    """``(datos, extendido)`` of an action link (``signing`` errors propagate).
+
+    Older than ``MAX_EDAD_TOKEN_SEGUNDOS`` it is still accepted when it
+    signs a ``"v"`` date that has not passed (local time): then
+    ``extendido`` is True and the caller must check the appointment still
+    has the charge that justified it (``validar_token_accion``).
+    """
+    try:
+        return (
+            signing.loads(token, salt=SALT_ACCION_TURNO, max_age=MAX_EDAD_TOKEN_SEGUNDOS),
+            False,
+        )
+    except signing.SignatureExpired:
+        datos = signing.loads(token, salt=SALT_ACCION_TURNO)
+        vence = datos.get("v") if isinstance(datos, dict) else None
+        try:
+            vigente = vence is not None and date.fromisoformat(vence) >= timezone.localdate()
+        except (TypeError, ValueError):
+            vigente = False
+        if not vigente:
+            raise
+        return datos, True
 
 
 def validar_token_accion(token, id_turno):
@@ -1160,11 +1418,12 @@ def validar_token_accion(token, id_turno):
     ``id_turno`` and match the appointment's current date/time. ``fecha_hora``
     is the signed ``(fecha ISO, "HH:MM")`` pair: pass it to
     ``responder_reconfirmacion`` so it is checked again under the row lock.
+    A link older than the absolute limit, accepted only for the extended
+    validity of a "cobrar para confirmar" appointment, has expired if the
+    appointment no longer has that charge.
     """
     try:
-        datos = signing.loads(
-            token, salt=SALT_ACCION_TURNO, max_age=MAX_EDAD_TOKEN_SEGUNDOS
-        )
+        datos, extendido = _datos_token_accion(token)
     except signing.SignatureExpired as exc:
         raise TokenAccionInvalido("El link venció.") from exc
     except signing.BadSignature as exc:
@@ -1182,6 +1441,8 @@ def validar_token_accion(token, id_turno):
     )
     if turno is None:
         raise TokenAccionInvalido("El turno ya no existe.")
+    if extendido and not turno.cobro_para_confirmar:
+        raise TokenAccionInvalido("El link venció.")
     fecha_hora = (datos.get("f"), datos.get("h"))
     if fecha_hora_firmada(turno) != fecha_hora:
         raise TokenAccionInvalido(MENSAJE_TURNO_REPROGRAMADO)
@@ -1195,18 +1456,26 @@ RESPUESTA_CANCELADO = "cancelado"
 RESPUESTA_YA_CANCELADO = "ya_cancelado"
 RESPUESTA_VENCIDO = "vencido"
 RESPUESTA_NO_APLICA = "no_aplica"
+# "Cobrar para confirmar": se confirma pagando, nunca con el link solo.
+RESPUESTA_REQUIERE_PAGO = "requiere_pago"
 
 
 def estado_respuesta_posible(turno, accion):
-    """Return None if ``accion`` can be applied now, else the result code."""
+    """Return None if ``accion`` can be applied now, else the result code.
+
+    Confirming a "cobrar para confirmar" appointment that is still pending
+    is ``RESPUESTA_REQUIERE_PAGO``: it is confirmed only by its payment.
+    """
     if turno.estado == Turno.ESTADO_CANCELADO:
         return RESPUESTA_YA_CANCELADO
     if fecha_hora_esta_en_pasado(turno.fecha, turno.hora):
         return RESPUESTA_VENCIDO
-    if turno.estado in (*Turno.ESTADOS_CERRADOS, Turno.ESTADO_POR_VERIFICAR):
+    if turno.estado in (*Turno.ESTADOS_CERRADOS, *ESTADOS_RETENCION):
         return RESPUESTA_NO_APLICA
     if accion == ACCION_CONFIRMAR and turno.estado == Turno.ESTADO_CONFIRMADO:
         return RESPUESTA_YA_CONFIRMADO
+    if accion == ACCION_CONFIRMAR and requiere_pago_para_confirmar(turno):
+        return RESPUESTA_REQUIERE_PAGO
     return None
 
 
@@ -1223,7 +1492,7 @@ def responder_reconfirmacion(turno, accion, fecha_hora):
     """
     with transaction.atomic():
         turno = (
-            Turno.objects.select_for_update()
+            Turno.objects.select_for_update(of=("self",))
             .select_related("paciente", "psicologo")
             .filter(pk=turno.pk)
             .first()
@@ -1303,8 +1572,13 @@ def desmarcar_reconfirmacion_enviada(turno, momento):
 # - Email de un paciente activo: la retención es suya; sus datos no se tocan.
 # - Cualquier otra cuenta (profesional, inactiva, sin perfil...): se retiene
 #   igual y su dueño recibe un mail neutro, sin link para confirmar.
+# - Email nuevo o de un paciente que no está en la cartera, con la cartera
+#   llena para el plan del profesional (``planes.services``): se retiene
+#   igual y se manda un mail sin link que dice que el profesional no está
+#   tomando pacientes nuevos. NO se rechaza en pantalla: eso revelaría si
+#   el email es de un paciente de ese profesional.
 #
-# Las tres ramas son indistinguibles para quien reserva: mismos límites,
+# Las cuatro ramas son indistinguibles para quien reserva: mismos límites,
 # misma pantalla y un mail en cada una (enviado tras el commit, así la
 # latencia del SMTP tampoco las diferencia).
 
@@ -1347,10 +1621,11 @@ MENSAJE_HORARIO_NO_DISPONIBLE = (
 )
 
 # Tipo de email de una retención (decide qué mail se manda; la respuesta
-# de la reserva es la misma para los tres).
+# de la reserva es la misma para los cuatro).
 RETENCION_EMAIL_NUEVO = "email_nuevo"
 RETENCION_PACIENTE = "paciente"
 RETENCION_EMAIL_NO_UTILIZABLE = "no_utilizable"
+RETENCION_SIN_CUPO = "sin_cupo"
 
 # Estados de una verificación por link (la vista elige el mensaje).
 VERIFICACION_PENDIENTE = "pendiente"
@@ -1361,6 +1636,18 @@ VERIFICACION_VENCIDA = "vencida"
 VERIFICACION_NO_DISPONIBLE = "no_disponible"
 VERIFICACION_EMAIL_NO_UTILIZABLE = "email_no_utilizable"
 VERIFICACION_PROFESIONAL_INACTIVO = "profesional_inactivo"
+# La cartera del profesional se llenó entre la reserva y la confirmación.
+VERIFICACION_SIN_CUPO = "sin_cupo"
+# Email verificado, pero el profesional cobra la reserva online: el turno
+# queda "pendiente_pago" hasta que se apruebe el pago. "_cuenta_nueva": además
+# se creó la cuenta ahora (sin contraseña): se le manda solo el link para
+# crearla (``notificaciones.avisar_cuenta_creada``), sin "turno reservado".
+VERIFICACION_PENDIENTE_PAGO = "pendiente_pago"
+VERIFICACION_PENDIENTE_PAGO_CUENTA_NUEVA = "pendiente_pago_cuenta_nueva"
+VERIFICACIONES_PENDIENTE_PAGO = (
+    VERIFICACION_PENDIENTE_PAGO,
+    VERIFICACION_PENDIENTE_PAGO_CUENTA_NUEVA,
+)
 VERIFICACIONES_EXITOSAS = (
     VERIFICACION_CONFIRMADA,
     VERIFICACION_CONFIRMADA_CUENTA_NUEVA,
@@ -1437,13 +1724,117 @@ def retenciones_vencidas(ahora=None):
 def borrar_retenciones_vencidas(psicologo, ahora=None):
     """Delete the psychologist's expired email-verification holds.
 
-    Called under the psychologist's row lock before inserting an
-    appointment: an expired hold already counts as free for availability,
-    and must not keep the slot's UNIQUE taken either. Other psychologists'
-    expired holds are left to ``limpiar_datos_de_reservas`` (hourly
-    command): a booking only writes inside its own agenda.
+    Called under the psychologist's row lock before inserting (or moving)
+    an appointment: an expired hold already counts as free for
+    availability, and must not keep the slot's UNIQUE taken either. Expired
+    payment holds cannot be deleted (they have a ``Pago``): they are
+    cancelled instead (``liberar_pagos_vencidos``). Other psychologists'
+    expired holds are left to the ``limpiar_retenciones`` command: a booking
+    only writes inside its own agenda.
     """
     retenciones_vencidas(ahora).filter(psicologo=psicologo).delete()
+    liberar_pagos_vencidos(psicologo, ahora)
+
+
+def pendientes_pago_vencidos(ahora=None):
+    """Expired payment holds that can be released (all psychologists).
+
+    Holds with a payment in process or approved are excluded: Mercado Pago
+    decides those (see ``ESTADOS_PAGO_QUE_RETIENEN``).
+    """
+    ahora = ahora or timezone.now()
+    return Turno.objects.filter(
+        Q(retenido_hasta__lte=ahora) | Q(retenido_hasta__isnull=True),
+        estado=Turno.ESTADO_PENDIENTE_PAGO,
+    ).exclude(pk__in=_turnos_con_pago_que_retiene())
+
+
+DETALLE_PAGO_VENCIDO = "La retención del horario venció sin que se acreditara el pago."
+
+
+# Orden de locks OBLIGATORIO en todo lo que toca turnos con pagos (reserva,
+# barrido de vencidos, cancelación del paciente, confirmar_turno_pagado y el
+# webhook de Mercado Pago): primero el psicólogo, después el turno, después
+# sus pagos (``select_for_update`` en ese orden, dentro de una transacción).
+# Tomarlos en otro orden puede trabar dos transacciones entre sí.
+
+
+def _liberar_pendiente_pago(turno, estado_pago, origen, actor=None, detalle=""):
+    """Cancel a payment hold (frees the slot) and move its pending payments.
+
+    The caller holds the psychologist's and the appointment's locks; here
+    the appointment's payments are locked (third in the lock order) and
+    re-evaluated. If any is "en_proceso" or "aprobado" (it changed since
+    the hold was selected) nothing is done and ``False`` is returned.
+    Otherwise the appointment is cancelled and flagged as a released hold
+    (never a real appointment), its "pendiente" payments go to
+    ``estado_pago`` (others are left as they are) and ``True`` is returned.
+    ``TransicionPagoInvalida`` propagates: callers run this in a savepoint.
+    """
+    pagos = list(turno.pagos.select_for_update().order_by("pk"))
+    if any(pago.estado in ESTADOS_PAGO_QUE_RETIENEN for pago in pagos):
+        return False
+    turno.estado = Turno.ESTADO_CANCELADO
+    turno.retencion_liberada = True
+    turno.save(update_fields=["estado", "retencion_liberada"])
+    for pago in pagos:
+        if pago.estado == Pago.ESTADO_PENDIENTE:
+            cambiar_estado_pago(pago, estado_pago, origen, actor=actor, detalle=detalle)
+    return True
+
+
+def liberar_pagos_vencidos(psicologo=None, ahora=None, dry_run=False):
+    """Release expired payment holds: appointment cancelled, payment "vencido".
+
+    A hold with a ``Pago`` is never deleted (PROTECT): it is cancelled
+    (frees the slot's UNIQUE, which skips cancelled rows) and flagged with
+    ``retencion_liberada``; its "pendiente" payments become "vencido"
+    (origin "vencimiento", with an audit event). Holds with a payment "en
+    proceso" or "aprobado" are not touched (``pendientes_pago_vencidos``).
+
+    ``psicologo=None``: every psychologist (the ``limpiar_retenciones``
+    command). Each psychologist is processed in its own transaction under
+    their row lock (re-entrant when the caller already holds it); the holds
+    and then their payments are re-read locked there (lock order:
+    psychologist, appointment, payment). A hold whose payment moved to "en
+    proceso"/"aprobado" meanwhile is skipped. Each hold runs in its own
+    savepoint: a ``TransicionPagoInvalida`` only skips that hold (logged to
+    "pagos" with ids only) and never breaks the sweep nor the booking of
+    someone else that triggered it. Returns how many holds were released
+    (or would be, with ``dry_run``).
+    """
+    ahora = ahora or timezone.now()
+    candidatos = pendientes_pago_vencidos(ahora)
+    if psicologo is not None:
+        candidatos = candidatos.filter(psicologo_id=psicologo.pk)
+    if dry_run:
+        return candidatos.count()
+    liberados = 0
+    for psicologo_id in sorted(set(candidatos.values_list("psicologo_id", flat=True))):
+        with transaction.atomic():
+            Psicologo.objects.select_for_update().filter(pk=psicologo_id).first()
+            turnos = list(
+                pendientes_pago_vencidos(ahora)
+                .filter(psicologo_id=psicologo_id)
+                .select_for_update()
+                .order_by("pk")
+            )
+            for turno in turnos:
+                try:
+                    with transaction.atomic():
+                        liberado = _liberar_pendiente_pago(
+                            turno, Pago.ESTADO_VENCIDO, EventoPago.ORIGEN_VENCIMIENTO,
+                            detalle=DETALLE_PAGO_VENCIDO,
+                        )
+                except TransicionPagoInvalida as exc:
+                    logger_pagos.warning(
+                        "No se liberó el turno %s: transición de pago inválida (%s -> %s).",
+                        turno.pk, exc.estado_anterior, exc.estado_nuevo,
+                    )
+                    continue
+                if liberado:
+                    liberados += 1
+    return liberados
 
 
 def envios_verificacion_viejos(ahora=None):
@@ -1553,6 +1944,9 @@ def reservar_turno_publico(psicologo, datos_turno, datos_paciente, ip=None):
     be free (``TurnoNoDisponible``) and the email is resolved (see the
     section comment). No account is created nor modified, and nobody joins
     the roster here: that happens when confirming (``confirmar_retencion``).
+    A new email or a patient outside the roster when the plan has no room
+    for them (``planes.services.puede_agregar_paciente``) is held the same
+    way, as ``RETENCION_SIN_CUPO``: never rejected on screen.
 
     Returns ``(retencion, tipo)``; ``tipo`` (``RETENCION_*``) only picks the
     email to send and must never change the response.
@@ -1577,6 +1971,12 @@ def reservar_turno_publico(psicologo, datos_turno, datos_paciente, ip=None):
             # Only decides which email is sent: an account created after
             # this point is resolved again when confirming.
             tipo, paciente = clasificar_email_reserva(email)
+            if tipo != RETENCION_EMAIL_NO_UTILIZABLE and not puede_agregar_paciente(
+                psicologo, paciente
+            ):
+                # Full roster for a new patient: held anyway (same response)
+                # and its email says so; checked again when confirming.
+                tipo = RETENCION_SIN_CUPO
             turno = Turno(
                 psicologo=psicologo,
                 paciente=paciente,
@@ -1672,7 +2072,351 @@ MENSAJES_VERIFICACION = {
         "El profesional no está tomando reservas online en este momento, así que "
         "la reserva no se pudo confirmar."
     ),
+    VERIFICACION_SIN_CUPO: (
+        f"{MENSAJE_SIN_CUPO_PACIENTE} La reserva no se pudo confirmar y el "
+        "horario se liberó."
+    ),
+    VERIFICACION_PENDIENTE_PAGO: (
+        "Verificamos tu email. Para que el turno quede reservado falta el pago."
+    ),
+    VERIFICACION_PENDIENTE_PAGO_CUENTA_NUEVA: (
+        "Verificamos tu email. Para que el turno quede reservado falta el pago. "
+        "Te enviamos un mail con un link para crear tu contraseña."
+    ),
 }
+
+
+def cobro_online(psicologo, precio):
+    """``(configuracion, monto)`` if an online booking must be paid, else ``None``.
+
+    Only public bookings of patients ask for a payment (never appointments
+    made by the professional). The amount comes from the psychologist's
+    ``ConfiguracionCobro``. When the configuration asks for a payment but
+    Mercado Pago is not configured (``MP_HABILITADO`` off) or the
+    psychologist has no usable linked Mercado Pago account
+    (``cuenta_utilizable_de``: the money would have nowhere to go), the
+    booking goes on without payment (it is never blocked for this) and a
+    warning is logged (only the psychologist's id).
+    """
+    configuracion = configuracion_de(psicologo)
+    monto = configuracion.monto_a_cobrar(precio)
+    if monto is None:
+        return None
+    if not settings.MP_HABILITADO:
+        logger_pagos.warning(
+            "El psicólogo %s cobra las reservas online pero Mercado Pago no está "
+            "habilitado: la reserva sigue sin pago.",
+            psicologo.pk,
+        )
+        return None
+    if cuenta_utilizable_de(psicologo) is None:
+        logger_pagos.warning(
+            "El psicólogo %s cobra las reservas online pero no tiene una cuenta de "
+            "Mercado Pago utilizable: la reserva sigue sin pago.",
+            psicologo.pk,
+        )
+        return None
+    return configuracion, monto
+
+
+def _pasar_a_pendiente_pago(turno, cobro, ahora=None):
+    """Set a booking as a payment hold (not saved) for ``cobro_online``'s result.
+
+    The hold lasts the configuration's ``minutos_retencion`` from now.
+    """
+    configuracion, _monto = cobro
+    turno.estado = Turno.ESTADO_PENDIENTE_PAGO
+    turno.retenido_hasta = (ahora or timezone.now()) + timedelta(
+        minutes=configuracion.minutos_retencion
+    )
+
+
+def _crear_pago_de_reserva(turno, cobro):
+    """Create the "pendiente" payment of a payment hold (amount fixed now)."""
+    configuracion, monto = cobro
+    return crear_pago(turno, monto, configuracion.moneda)
+
+
+# --- "Cobrar para confirmar": turnos que agenda el profesional ---
+#
+# Un turno agendado a mano con ``Turno.cobro_para_confirmar`` queda
+# "pendiente" (sin confirmar) como cualquier otro: ocupa su horario y no
+# tiene retención ni vencimiento. El paciente recibe un link firmado (el de
+# "Confirmo" de ``responder_turno``) que, en vez de confirmar, lleva a pagar;
+# el ``Pago`` "pendiente" se crea recién cuando toca pagar
+# (``preparar_pago_para_confirmar``, monto de la configuración vigente) y,
+# cuando Mercado Pago lo aprueba, ``confirmar_turno_pagado`` pasa el turno a
+# "confirmado". Si nunca se paga, el turno sigue sin confirmar (no se cancela
+# solo). Las series y las reservas públicas no usan esto.
+
+MENSAJE_COBRO_MP_DESHABILITADO = (
+    "Los cobros con Mercado Pago están deshabilitados en este sitio."
+)
+MENSAJE_COBRO_SIN_CUENTA_MP = (
+    "Para cobrar, vinculá tu cuenta de Mercado Pago en \"Cobro online\"."
+)
+MENSAJE_COBRO_CUENTA_REVINCULAR = (
+    "Tu cuenta de Mercado Pago necesita volver a vincularse (en \"Cobro online\") "
+    "para cobrar."
+)
+MENSAJE_COBRO_SIN_PAGO = (
+    "Tu cobro online está en \"Sin pago\": elegí una seña o el pago total en "
+    "\"Cobro online\" para poder cobrar."
+)
+MENSAJE_COBRO_CONFIG_INCOMPLETA = (
+    "Completá la configuración de cobro en \"Cobro online\": falta el monto o el "
+    "porcentaje de la seña."
+)
+MENSAJE_COBRO_PRECIO_CERO = (
+    "Con este precio no hay nada para cobrar: poné un precio mayor que $ 0."
+)
+MENSAJE_COBRO_SOLO_SIN_CONFIRMAR = (
+    "\"Cobrar para confirmar\" solo se puede usar con el estado \"Sin confirmar\": "
+    "el turno se confirma solo cuando el paciente paga. Elegí \"Sin confirmar\" "
+    "o \"Sin cobrar\"."
+)
+MENSAJE_COBRO_YA_PAGADO = (
+    "Este turno ya tiene un pago acreditado o en proceso: el cobro no se puede cambiar."
+)
+MENSAJE_COBRO_LINK_ACTIVO = (
+    "El paciente ya tiene un link de pago de Mercado Pago activo para este turno: "
+    "no se puede quitar el cobro mientras siga \"Sin confirmar\". Podés confirmarlo "
+    "o cancelarlo, o esperar a que pase el turno."
+)
+# Para el paciente (link del mail y "Mis turnos").
+MENSAJE_COBRO_TURNO_NO_PENDIENTE = "Este turno ya no está esperando un pago."
+MENSAJE_COBRO_TURNO_PASADO = "Este turno ya pasó: no se puede pagar."
+MENSAJE_COBRO_PAGO_EN_PROCESO = (
+    "Mercado Pago está procesando tu pago. Cuando se acredite, el turno queda "
+    "confirmado y te avisamos por mail."
+)
+
+# Pagos con los que el cobro de un turno ya no se puede cambiar (ni pedir otro).
+ESTADOS_PAGO_COBRO_CERRADO = (Pago.ESTADO_APROBADO, Pago.ESTADO_EN_PROCESO)
+
+
+class CobroParaConfirmarNoDisponible(Exception):
+    """The "cobrar para confirmar" action cannot be done; ``str(exc)`` is for the user."""
+
+
+def config_y_cuenta_de_cobro(psicologo):
+    """``(ConfiguracionCobro, CuentaMercadoPago or None)`` of ``psicologo``, in one query.
+
+    Without a saved configuration, an unsaved "sin_pago" one (like
+    ``configuracion_de``).
+    """
+    fila = (
+        Psicologo.objects.select_related("configuracion_cobro", "cuenta_mercadopago")
+        .filter(pk=psicologo.pk)
+        .first()
+    )
+    try:
+        configuracion = fila.configuracion_cobro
+    except (AttributeError, ConfiguracionCobro.DoesNotExist):
+        configuracion = ConfiguracionCobro(
+            psicologo_id=psicologo.pk, modo=ConfiguracionCobro.MODO_SIN_PAGO
+        )
+    try:
+        cuenta = fila.cuenta_mercadopago
+    except (AttributeError, CuentaMercadoPago.DoesNotExist):
+        cuenta = None
+    return configuracion, cuenta
+
+
+def _configuracion_incompleta(configuracion):
+    """A deposit mode without its amount / percentage (it can never charge anything)."""
+    if configuracion.modo == ConfiguracionCobro.MODO_SENA_FIJA:
+        return configuracion.monto_fijo is None or configuracion.monto_fijo <= 0
+    if configuracion.modo == ConfiguracionCobro.MODO_SENA_PORCENTAJE:
+        return configuracion.porcentaje is None or configuracion.porcentaje <= 0
+    return False
+
+
+def cobro_para_confirmar(psicologo, precio, datos_cobro=None):
+    """``(monto, motivo)`` of charging a staff appointment to confirm it.
+
+    Exactly one of both is ``None``: ``monto`` (from the psychologist's
+    ``ConfiguracionCobro``: deposit or total, never chosen per appointment)
+    when it can be charged; otherwise ``motivo``, a message for the
+    professional (Mercado Pago disabled, no usable linked account, mode
+    "sin_pago", or nothing to charge for that price). ``datos_cobro``: the
+    result of ``config_y_cuenta_de_cobro`` if the caller already has it.
+    Never logs: it runs on every render of the appointment form.
+    """
+    if not settings.MP_HABILITADO:
+        return None, MENSAJE_COBRO_MP_DESHABILITADO
+    configuracion, cuenta = datos_cobro or config_y_cuenta_de_cobro(psicologo)
+    if cuenta is None:
+        return None, MENSAJE_COBRO_SIN_CUENTA_MP
+    if not cuenta.utilizable:
+        return None, MENSAJE_COBRO_CUENTA_REVINCULAR
+    if configuracion.modo == ConfiguracionCobro.MODO_SIN_PAGO:
+        return None, MENSAJE_COBRO_SIN_PAGO
+    if _configuracion_incompleta(configuracion):
+        return None, MENSAJE_COBRO_CONFIG_INCOMPLETA
+    monto = configuracion.monto_a_cobrar(precio)
+    if monto is None:
+        return None, MENSAJE_COBRO_PRECIO_CERO
+    return monto, None
+
+
+def cobro_para_confirmar_disponible(psicologo, precio):
+    """The amount to charge to confirm a staff appointment of ``precio``, or ``None``."""
+    monto, _motivo = cobro_para_confirmar(psicologo, precio)
+    return monto
+
+
+def estado_cobro_turno(turno):
+    """Payment state of a "cobrar para confirmar" appointment, for the UI.
+
+    ``None`` (it does not ask for a payment), ``Pago.ESTADO_APROBADO``
+    (paid), ``Pago.ESTADO_EN_PROCESO`` (Mercado Pago is processing it) or
+    ``Pago.ESTADO_PENDIENTE`` (not paid yet, whatever its attempts).
+    """
+    if not turno.cobro_para_confirmar or turno.pk is None:
+        return None
+    estados = set(turno.pagos.values_list("estado", flat=True))
+    for estado in ESTADOS_PAGO_COBRO_CERRADO:
+        if estado in estados:
+            return estado
+    return Pago.ESTADO_PENDIENTE
+
+
+def anotar_cobro_pagado(turnos):
+    """Annotate ``cobro_pagado`` (an approved payment) on an appointments queryset.
+
+    For the "Pago pendiente" / "Pagado" labels of the professional's lists
+    and calendar, without one query per appointment.
+    """
+    return turnos.annotate(
+        cobro_pagado=Exists(
+            Pago.objects.filter(turno_id=OuterRef("pk"), estado=Pago.ESTADO_APROBADO)
+        )
+    )
+
+
+def tiene_link_de_pago_activo(turno, ahora=None):
+    """Whether the patient may still pay ``turno`` with a Mercado Pago link already made.
+
+    A payment that can still be paid ("pendiente", "rechazado", "cancelado")
+    with a Checkout Pro preference, and the appointment not started (its
+    preference expires at the start).
+    """
+    if turno is None or turno.pk is None:
+        return False
+    if inicio_turno(turno) <= (ahora or timezone.now()):
+        return False
+    return (
+        turno.pagos.filter(estado__in=ESTADOS_PAGO_INICIABLES)
+        .filter(~Q(mp_preference_id="") | ~Q(mp_init_point=""))
+        .exists()
+    )
+
+
+def requiere_pago_para_confirmar(turno):
+    """Whether confirming ``turno`` means paying it now (pending + "cobrar para confirmar")."""
+    return turno.cobro_para_confirmar and turno.estado == Turno.ESTADO_PENDIENTE
+
+
+def datos_pago_para_confirmar(turno, ahora=None, pagos=None, datos_cobro=None):
+    """What the patient's payment page of a "cobrar para confirmar" appointment shows.
+
+    A dict with ``monto`` (of the pending payment if there is one, else of
+    the current configuration), ``es_sena``, ``pago_en_proceso``,
+    ``pagado`` and ``motivo`` (why it cannot be paid now, for the patient;
+    ``None`` if it can). No writes. For lists, ``pagos`` (the appointment's
+    payments, newest first) and ``datos_cobro`` (``config_y_cuenta_de_cobro``
+    of its professional) avoid the queries.
+    """
+    ahora = ahora or timezone.now()
+    if pagos is None:
+        pagos = list(turno.pagos.order_by("-creado_en", "-pk"))
+    pago = elegir_pago_principal(pagos)
+    datos = {
+        "monto": None,
+        "es_sena": False,
+        "pago_en_proceso": pago is not None and pago.estado == Pago.ESTADO_EN_PROCESO,
+        "pagado": pago is not None and pago.estado == Pago.ESTADO_APROBADO,
+        "motivo": None,
+    }
+    if pago is not None and pago.estado in (
+        *ESTADOS_PAGO_INICIABLES, *ESTADOS_PAGO_COBRO_CERRADO
+    ):
+        datos["monto"] = pago.monto
+    else:
+        datos["monto"], _motivo = cobro_para_confirmar(
+            turno.psicologo, turno.precio, datos_cobro
+        )
+    if datos["monto"] is not None:
+        datos["es_sena"] = not (turno.precio and datos["monto"] >= turno.precio)
+    if datos["pagado"]:
+        datos["motivo"] = MENSAJE_PAGO_APROBADO
+    elif datos["pago_en_proceso"]:
+        datos["motivo"] = MENSAJE_COBRO_PAGO_EN_PROCESO
+    elif not requiere_pago_para_confirmar(turno):
+        datos["motivo"] = MENSAJE_COBRO_TURNO_NO_PENDIENTE
+    elif inicio_turno(turno) <= ahora:
+        datos["motivo"] = MENSAJE_COBRO_TURNO_PASADO
+    elif datos["monto"] is None or not settings.MP_HABILITADO:
+        datos["motivo"] = MENSAJE_PROFESIONAL_SIN_COBRO
+    return datos
+
+
+def preparar_pago_para_confirmar(turno, fecha_hora=None, ahora=None):
+    """The "pendiente" ``Pago`` to start for a "cobrar para confirmar" appointment.
+
+    Under the locks (psychologist -> appointment -> its payments): the
+    appointment must still be "pendiente" with ``cobro_para_confirmar``, not
+    started, and (with ``fecha_hora``, the pair signed in the link) at the
+    same date and time, else ``TokenAccionInvalido``. An approved or
+    in-process payment -> ``CobroParaConfirmarNoDisponible``. The main
+    payment is reused while it can be started again ("pendiente",
+    "rechazado", "cancelado"); otherwise a new one is created with the
+    amount and currency of the current configuration (fixed from now on).
+    If the professional cannot charge now (``cobro_para_confirmar``) ->
+    ``CobroParaConfirmarNoDisponible`` with ``MENSAJE_PROFESIONAL_SIN_COBRO``.
+    Does not call Mercado Pago (``pagos.services.iniciar_pago`` does).
+    """
+    ahora = ahora or timezone.now()
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=turno.psicologo_id)
+        turno = (
+            Turno.objects.select_for_update(of=("self",))
+            .select_related("paciente")
+            .filter(pk=turno.pk)
+            .first()
+        )
+        if turno is None:
+            raise TokenAccionInvalido("El turno ya no existe.")
+        turno.psicologo = psicologo
+        if fecha_hora is not None and fecha_hora_firmada(turno) != tuple(fecha_hora):
+            raise TokenAccionInvalido(MENSAJE_TURNO_REPROGRAMADO)
+        pagos = list(
+            Pago.objects.select_for_update()
+            .filter(turno_id=turno.pk)
+            .order_by("-creado_en", "-pk")
+        )
+        principal = elegir_pago_principal(pagos)
+        if principal is not None and principal.estado == Pago.ESTADO_APROBADO:
+            raise CobroParaConfirmarNoDisponible(MENSAJE_PAGO_APROBADO)
+        if principal is not None and principal.estado == Pago.ESTADO_EN_PROCESO:
+            raise CobroParaConfirmarNoDisponible(MENSAJE_COBRO_PAGO_EN_PROCESO)
+        if not requiere_pago_para_confirmar(turno):
+            raise CobroParaConfirmarNoDisponible(MENSAJE_COBRO_TURNO_NO_PENDIENTE)
+        if inicio_turno(turno) <= ahora:
+            raise CobroParaConfirmarNoDisponible(MENSAJE_COBRO_TURNO_PASADO)
+        if principal is not None and principal.estado in ESTADOS_PAGO_INICIABLES:
+            return principal
+        configuracion, cuenta = config_y_cuenta_de_cobro(psicologo)
+        monto, motivo = cobro_para_confirmar(psicologo, turno.precio, (configuracion, cuenta))
+        if monto is None:
+            logger_pagos.info(
+                "El turno %s pide pago para confirmar pero su profesional %s no puede "
+                "cobrar ahora.",
+                turno.pk, psicologo.pk,
+            )
+            raise CobroParaConfirmarNoDisponible(MENSAJE_PROFESIONAL_SIN_COBRO)
+        return crear_pago(turno, monto, configuracion.moneda)
 
 
 def estado_verificacion(turno, ahora=None):
@@ -1689,6 +2433,12 @@ def estado_verificacion(turno, ahora=None):
         Turno.ESTADO_PENDIENTE, Turno.ESTADO_CONFIRMADO, *Turno.ESTADOS_CERRADOS
     ):
         return VERIFICACION_YA_CONFIRMADA
+    if turno.estado == Turno.ESTADO_PENDIENTE_PAGO:
+        # Already verified: waiting for the payment (or expired without it).
+        vigente = Turno.objects.filter(
+            q_pendiente_pago_vigente(ahora), pk=turno.pk
+        ).exists()
+        return VERIFICACION_PENDIENTE_PAGO if vigente else VERIFICACION_VENCIDA
     if turno.estado != Turno.ESTADO_POR_VERIFICAR:
         return VERIFICACION_NO_DISPONIBLE
     if not turno.psicologo.is_active:
@@ -1708,7 +2458,27 @@ def estado_verificacion(turno, ahora=None):
         # The account was deactivated or its email changed since the hold:
         # the GET page already shows the generic message (no button).
         return VERIFICACION_EMAIL_NO_UTILIZABLE
+    if not _hay_cupo_para_retencion(turno):
+        return VERIFICACION_SIN_CUPO
     return VERIFICACION_PENDIENTE
+
+
+def _hay_cupo_para_retencion(turno):
+    """Whether the hold's patient could join the roster now (plan's limit).
+
+    The hold's patient, or (email without account at booking time) the
+    patient account that email resolves to now, if any (``None`` = a new
+    account). An email that is no longer usable is left to
+    ``_paciente_al_confirmar``. Under the psychologist's lock when called
+    from ``confirmar_retencion``.
+    """
+    if turno.paciente_id is not None:
+        candidato = turno.paciente
+    else:
+        tipo, candidato = clasificar_email_reserva(turno.reserva_email)
+        if tipo == RETENCION_EMAIL_NO_UTILIZABLE:
+            return True
+    return puede_agregar_paciente(turno.psicologo, candidato)
 
 
 def _paciente_al_confirmar(turno):
@@ -1761,13 +2531,25 @@ def confirmar_retencion(turno, fecha_hora):
 
     Under the psychologist's and the row's locks, re-checks the signed
     date/time, the psychologist, the expiration and the availability. A
-    hold that cannot be confirmed is deleted (frees the slot right away).
-    A hold without patient gets it now (``_paciente_al_confirmar``); one
-    with patient must still match its email (``_paciente_sigue_siendo_del_email``,
-    checked by ``estado_verificacion``), otherwise it is deleted with the
-    generic not-usable message. On
-    success the patient joins the roster and the typed booking data is
+    hold that cannot be confirmed is deleted (frees the slot right away),
+    also when the psychologist's plan no longer has room for a new patient
+    (``VERIFICACION_SIN_CUPO``, from ``estado_verificacion``: checked before
+    any account is created). A hold without patient gets it now
+    (``_paciente_al_confirmar``); one with patient must still match its
+    email (``_paciente_sigue_siendo_del_email``, checked by
+    ``estado_verificacion``), otherwise it is deleted with the generic
+    not-usable message. On success the patient joins the roster and the typed booking data is
     cleared. Idempotent: a second POST returns ``VERIFICACION_YA_CONFIRMADA``.
+
+    If the psychologist charges online bookings (``cobro_online``), the
+    appointment becomes "pendiente_pago" instead, held for the
+    configuration's minutes, and its "pendiente" ``Pago`` (amount and
+    currency fixed now) is created in the same transaction. The account is
+    created/linked the same way, but the patient joins the roster only when
+    the payment is approved (``confirmar_turno_pagado``). Then the result is
+    ``VERIFICACION_PENDIENTE_PAGO`` (also for a second POST while the hold
+    is current), or ``VERIFICACION_PENDIENTE_PAGO_CUENTA_NUEVA`` when the
+    account was created now (the view emails only the password link).
 
     Returns ``(resultado, turno or None)``; ``VERIFICACION_CONFIRMADA_CUENTA_NUEVA``
     when the account was created now (its email carries the password link).
@@ -1775,7 +2557,7 @@ def confirmar_retencion(turno, fecha_hora):
     with transaction.atomic():
         Psicologo.objects.select_for_update().get(pk=turno.psicologo_id)
         turno = (
-            Turno.objects.select_for_update()
+            Turno.objects.select_for_update(of=("self",))
             .select_related("paciente", "psicologo")
             .filter(pk=turno.pk)
             .first()
@@ -1798,8 +2580,18 @@ def confirmar_retencion(turno, fecha_hora):
             turno.paciente = paciente
             if cuenta_nueva:
                 resultado = VERIFICACION_CONFIRMADA_CUENTA_NUEVA
-        turno.psicologo.pacientes.add(turno.paciente)
-        turno.estado = Turno.ESTADO_PENDIENTE
+        cobro = cobro_online(turno.psicologo, turno.precio)
+        if cobro is None:
+            turno.psicologo.pacientes.add(turno.paciente)
+            turno.estado = Turno.ESTADO_PENDIENTE
+        else:
+            # The roster gets the patient when the payment is approved.
+            _pasar_a_pendiente_pago(turno, cobro)
+            resultado = (
+                VERIFICACION_PENDIENTE_PAGO_CUENTA_NUEVA
+                if resultado == VERIFICACION_CONFIRMADA_CUENTA_NUEVA
+                else VERIFICACION_PENDIENTE_PAGO
+            )
         turno.reserva_email = ""
         turno.reserva_nombre = ""
         turno.reserva_apellido = ""
@@ -1807,11 +2599,123 @@ def confirmar_retencion(turno, fecha_hora):
         turno.reserva_ip = None
         turno.save(
             update_fields=[
-                "estado", "paciente", "reserva_email", "reserva_nombre",
-                "reserva_apellido", "reserva_telefono", "reserva_ip",
+                "estado", "paciente", "retenido_hasta", "reserva_email",
+                "reserva_nombre", "reserva_apellido", "reserva_telefono",
+                "reserva_ip",
             ]
         )
+        if cobro is not None:
+            _crear_pago_de_reserva(turno, cobro)
     return resultado, turno
+
+
+# Resultados de confirmar_turno_pagado.
+PAGO_TURNO_CONFIRMADO = "confirmado"
+PAGO_TURNO_YA_CONFIRMADO = "ya_confirmado"
+PAGO_TURNO_NO_DISPONIBLE = "no_disponible"
+PAGO_TURNO_EXITOSOS = (PAGO_TURNO_CONFIRMADO, PAGO_TURNO_YA_CONFIRMADO)
+
+
+def confirmar_turno_pagado(turno, pago=None, ahora=None):
+    """Turn a payment hold into a confirmed appointment once its payment is approved.
+
+    For the Mercado Pago notification (it never raises for a hold that
+    cannot be confirmed). Locks in the mandatory order: psychologist, then
+    the appointment, then ``pago`` if given (the webhook passes the payment
+    it is processing; it is only locked here, its status is not checked nor
+    changed). A ``pago`` of another appointment -> ``PAGO_TURNO_NO_DISPONIBLE``.
+    Then:
+
+    - "pendiente_pago" with the hold current, or expired but its slot still
+      free (no other appointment or current hold overlaps it, no block, not
+      in the past): it becomes "confirmado" (the payment already shows the
+      patient will attend, so it is not asked to reconfirm the day before:
+      ``turnos_para_reconfirmar`` only takes "pendiente") and the patient
+      joins the roster -> ``PAGO_TURNO_CONFIRMADO``. No other field changes:
+      confirming by the reconfirmation link only sets ``estado`` too;
+    - "pendiente" with ``cobro_para_confirmar`` (a staff appointment that
+      asked for the payment to confirm it): it becomes "confirmado" ->
+      ``PAGO_TURNO_CONFIRMADO``. It never had a hold, so its slot is its
+      own; the patient is not (re)added to the roster (they were in it when
+      it was booked: if the professional removed them since, that stays);
+    - already a real appointment (pending, confirmed, done, absent) ->
+      ``PAGO_TURNO_YA_CONFIRMADO`` (idempotent, nothing changes);
+    - anything else (cancelled / released, expired with the slot taken, the
+      appointment no longer exists) -> ``PAGO_TURNO_NO_DISPONIBLE``: the
+      caller must handle the payment (e.g. "a_devolver").
+
+    Returns ``(resultado, turno or None)``. The payment itself is not
+    touched here.
+
+    After ``PAGO_TURNO_CONFIRMADO`` the caller (P4 webhook) sends
+    ``notificaciones.avisar_reserva_publica(turno, cuenta_nueva=not
+    turno.paciente.has_usable_password())``: an account created by the
+    booking still has no password unless the patient already used the link
+    sent when verifying (then the normal booking email is enough).
+    """
+    ahora = ahora or timezone.now()
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().filter(pk=turno.psicologo_id).first()
+        turno = (
+            Turno.objects.select_for_update(of=("self",))
+            .select_related("paciente")
+            .filter(pk=turno.pk)
+            .first()
+        )
+        if psicologo is None or turno is None:
+            return PAGO_TURNO_NO_DISPONIBLE, turno
+        pago_bloqueado = None
+        if pago is not None:
+            pago_bloqueado = (
+                Pago.objects.select_for_update().filter(pk=pago.pk, turno_id=turno.pk).first()
+            )
+            if pago_bloqueado is None:
+                return PAGO_TURNO_NO_DISPONIBLE, turno
+        turno.psicologo = psicologo
+        if requiere_pago_para_confirmar(turno) and turno.paciente_id is not None:
+            turno.estado = Turno.ESTADO_CONFIRMADO
+            turno.save(update_fields=["estado"])
+            return PAGO_TURNO_CONFIRMADO, turno
+        if (
+            turno.estado == Turno.ESTADO_PENDIENTE
+            and turno.paciente_id is not None
+            and pago_bloqueado is not None
+            and not pago_bloqueado.es_adicional
+        ):
+            # Defensa: el cobro se quitó mientras el paciente tenía un link de
+            # pago vivo (p. ej. uno descartado al mover el turno). Pagó el
+            # cobro de este turno: queda confirmado y vuelve a ser "cobrar
+            # para confirmar" (así el profesional recibe el aviso de pago).
+            logger_pagos.warning(
+                "Pago %s del turno %s sin cobro para confirmar: se confirma igual.",
+                pago_bloqueado.pk, turno.pk,
+            )
+            turno.estado = Turno.ESTADO_CONFIRMADO
+            turno.cobro_para_confirmar = True
+            turno.save(update_fields=["estado", "cobro_para_confirmar"])
+            return PAGO_TURNO_CONFIRMADO, turno
+        if turno.estado in (*ESTADOS_ACTIVOS, *Turno.ESTADOS_CERRADOS):
+            return PAGO_TURNO_YA_CONFIRMADO, turno
+        if turno.estado != Turno.ESTADO_PENDIENTE_PAGO or turno.paciente_id is None:
+            return PAGO_TURNO_NO_DISPONIBLE, turno
+        vigente = turno.retenido_hasta is not None and turno.retenido_hasta > ahora
+        if not vigente and (
+            fecha_hora_esta_en_pasado(turno.fecha, turno.hora)
+            or bloqueo_en_horario(psicologo, turno.fecha, turno.hora, turno.duracion_minutos)
+            or hay_conflicto_horario(
+                psicologo, turno.fecha, turno.hora,
+                excluir_turno_id=turno.pk,
+                duracion_minutos=turno.duracion_minutos,
+            )
+        ):
+            return PAGO_TURNO_NO_DISPONIBLE, turno
+        # Never blocked by the plan's patient limit: the money already came
+        # in (the limit was checked when the booking started and when the
+        # email was verified). It may leave a Free roster above the limit.
+        psicologo.pacientes.add(turno.paciente)
+        turno.estado = Turno.ESTADO_CONFIRMADO
+        turno.save(update_fields=["estado"])
+    return PAGO_TURNO_CONFIRMADO, turno
 
 
 # --- Series de sesiones recurrentes ---
@@ -1989,8 +2893,8 @@ class AgendaEnMemoria:
     (``evaluar``). Same rules as single bookings: appointments overlap on
     the same date with half-open ``[inicio, fin)`` minutes (like
     ``hay_conflicto_horario``), blocks are compared as aware datetimes
-    (like ``bloqueo_en_horario``), current email-verification holds take
-    their slot. ``ocupar`` adds a session just planned, so the next ones (of
+    (like ``bloqueo_en_horario``), current holds (email verification or
+    pending payment) take their slot. ``ocupar`` adds a session just planned, so the next ones (of
     the same or another series) see it.
     """
 
@@ -2004,7 +2908,7 @@ class AgendaEnMemoria:
         ).values_list("fecha", "hora", "duracion_minutos", "estado"):
             inicio = _minutos(hora)
             self.ocupados[fecha].append(
-                (inicio, inicio + duracion, estado == Turno.ESTADO_POR_VERIFICAR)
+                (inicio, inicio + duracion, estado in ESTADOS_RETENCION)
             )
         # Sessions may cross midnight: blocks of the following day count too.
         self.bloqueos = list(
@@ -2122,8 +3026,10 @@ def crear_serie(
     free is skipped and reported in ``ResultadoSerie.cambiaron``. Past dates
     are never generated. If no date is left, nothing is created and
     ``TurnoNoDisponible`` is raised. Dates that cannot be planned
-    (``planificar_serie``'s ``ValueError``) raise ``SerieInvalida``. No
-    email is sent here (see ``notificaciones.avisar_serie_agendada``).
+    (``planificar_serie``'s ``ValueError``) raise ``SerieInvalida``. A
+    patient not yet in the roster needs room in the plan
+    (``LimitePacientesAlcanzado``). No email is sent here (see
+    ``notificaciones.avisar_serie_agendada``).
     """
     if paciente is None and datos_paciente is None:
         raise ValueError("Se requiere un paciente o sus datos.")
@@ -2153,10 +3059,13 @@ def crear_serie(
         paciente_nuevo = paciente is None
         if paciente_nuevo:
             paciente = _crear_paciente_nuevo(psicologo, datos_paciente)
+            # The plan's limit (the new account is rolled back with it).
+            exigir_cupo_paciente(psicologo, paciente)
             psicologo.pacientes.add(paciente)
         elif not psicologo.pacientes.filter(pk=paciente.pk).exists():
             if paciente_de_cartera:
                 raise PacienteFueraDeCartera(MENSAJE_PACIENTE_YA_NO_EN_CARTERA)
+            exigir_cupo_paciente(psicologo, paciente)
             psicologo.pacientes.add(paciente)
 
         duracion = psicologo.duracion_turno_minutos
@@ -2555,6 +3464,55 @@ def cancelar_turno_paciente(turno, paciente, ahora=None):
     return turno
 
 
+MENSAJE_PAGO_EN_PROCESO = (
+    "Mercado Pago está procesando tu pago: esperá a que termine antes de "
+    "cancelar la reserva."
+)
+MENSAJE_RESERVA_YA_NO_PENDIENTE_PAGO = "Esta reserva ya no está pendiente de pago."
+MENSAJE_PAGO_CAMBIO_DE_ESTADO = (
+    "El estado de tu pago acaba de cambiar y no pudimos cancelar la reserva. "
+    "Revisá \"Mis turnos\" en unos minutos."
+)
+DETALLE_PAGO_CANCELADO_PACIENTE = "El paciente canceló la reserva antes de pagar."
+
+
+def cancelar_pendiente_pago_paciente(turno, paciente):
+    """The patient cancels a booking still waiting for the payment.
+
+    Under the psychologist's, the row's and its payments' locks (in that
+    order): the appointment must still be the patient's "pendiente_pago"
+    and without a payment in process or approved; otherwise, or if a
+    payment transition is not allowed, ``CambioNoPermitido``. It is
+    cancelled and flagged as a released hold (frees the slot, it never was
+    an appointment for the professional) and its "pendiente" payments
+    become "cancelado" (origin "sistema", actor: the patient). Returns the
+    cancelled appointment. ``Turno.DoesNotExist`` if it is not theirs.
+    """
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=turno.psicologo_id)
+        turno = Turno.objects.select_for_update().get(
+            pk=turno.pk, paciente=paciente, psicologo=psicologo
+        )
+        turno.psicologo = psicologo
+        if turno.estado != Turno.ESTADO_PENDIENTE_PAGO:
+            raise CambioNoPermitido(MENSAJE_RESERVA_YA_NO_PENDIENTE_PAGO)
+        try:
+            with transaction.atomic():
+                liberado = _liberar_pendiente_pago(
+                    turno, Pago.ESTADO_CANCELADO, EventoPago.ORIGEN_SISTEMA,
+                    actor=paciente, detalle=DETALLE_PAGO_CANCELADO_PACIENTE,
+                )
+        except TransicionPagoInvalida as exc:
+            logger_pagos.warning(
+                "No se canceló el turno %s: transición de pago inválida (%s -> %s).",
+                turno.pk, exc.estado_anterior, exc.estado_nuevo,
+            )
+            raise CambioNoPermitido(MENSAJE_PAGO_CAMBIO_DE_ESTADO) from exc
+        if not liberado:
+            raise CambioNoPermitido(MENSAJE_PAGO_EN_PROCESO)
+    return turno
+
+
 def ventana_reprogramacion():
     """Dates the patient can move an appointment to (same as the public agenda)."""
     return ventana_agenda_publica()
@@ -2627,10 +3585,17 @@ def reprogramar_turno_paciente(turno, paciente, fecha, hora, modalidad, ahora=No
                 raise TurnoNoDisponible(MENSAJE_HORARIO_NO_DISPONIBLE)
 
             fecha_anterior, hora_anterior = turno.fecha, turno.hora
+            # "Cobrar para confirmar" ya pagado: el pago lo confirmó y sigue
+            # confirmado. Si no está pagado, su link de pago venció con el
+            # horario viejo (ver ``descartar_preferencias_del_turno``).
+            pagado = turno.cobro_para_confirmar and turno.pagos.filter(
+                estado__in=ESTADOS_PAGO_COBRO_CERRADO
+            ).exists()
             turno.fecha = fecha
             turno.hora = hora
             turno.modalidad = modalidad
-            turno.estado = Turno.ESTADO_PENDIENTE
+            if not pagado:
+                turno.estado = Turno.ESTADO_PENDIENTE
             turno.reconfirmacion_enviada_en = None
             with transaction.atomic():
                 turno.save(
@@ -2639,6 +3604,8 @@ def reprogramar_turno_paciente(turno, paciente, fecha, hora, modalidad, ahora=No
                         "reconfirmacion_enviada_en",
                     ]
                 )
+            if turno.cobro_para_confirmar and not pagado:
+                descartar_preferencias_del_turno(turno)
     except IntegrityError as exc:
         raise TurnoNoDisponible(
             "Ese horario acaba de ser reservado. Elegí otro horario disponible."
@@ -2689,6 +3656,62 @@ def pacientes_del_psicologo(psicologo):
         psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
     )
     return Paciente.objects.filter(Exists(en_cartera) | Exists(con_turnos))
+
+
+class PacienteConTurnosFuturos(Exception):
+    """The patient cannot leave the roster: upcoming appointments or an active series."""
+
+
+MENSAJE_QUITAR_PACIENTE_YA_QUITADO = "Ese paciente ya no estaba en tu lista de pacientes."
+
+
+def mensaje_quitar_con_turnos(paciente):
+    return (
+        f"No se puede quitar a {paciente} de tus pacientes porque tiene turnos "
+        "próximos o una serie activa con vos. Cancelalos primero y volvé a intentarlo."
+    )
+
+
+def tiene_turnos_futuros_o_serie(psicologo, paciente, ahora=None):
+    """Whether the patient has an upcoming non-cancelled appointment or an active series.
+
+    Upcoming = starts now or later. Counts every status that takes its slot
+    (``q_ocupa_horario``: pending, confirmed, current holds and payment
+    holds, "pendiente_pago" included); an active series counts even without
+    upcoming sessions generated yet (as ``series_activas``).
+    """
+    ahora = ahora or timezone.now()
+    local = timezone.localtime(ahora)
+    hoy, hora_actual = local.date(), local.time().replace(tzinfo=None)
+    turnos = (
+        Turno.objects.filter(psicologo_id=psicologo.pk, paciente_id=paciente.pk)
+        .filter(q_ocupa_horario(ahora))
+        .filter(Q(fecha__gt=hoy) | Q(fecha=hoy, hora__gte=hora_actual))
+    )
+    series = Serie.objects.filter(
+        psicologo_id=psicologo.pk, paciente_id=paciente.pk, activa=True
+    ).filter(Q(fecha_fin__isnull=True) | Q(fecha_fin__gte=hoy))
+    return turnos.exists() or series.exists()
+
+
+def quitar_paciente(psicologo, paciente, ahora=None):
+    """Remove ``paciente`` from the psychologist's roster (``pacientes.remove``).
+
+    Under the psychologist's lock (the one every booking path takes before
+    adding to the roster). Raises ``PacienteFueraDeCartera`` if they were
+    not in it, and ``PacienteConTurnosFuturos`` if they have upcoming
+    appointments or an active series with the psychologist. Nothing else is
+    touched: past appointments, the ``FichaPaciente`` and the account stay
+    (with past appointments they keep showing in the patients page, see
+    ``pacientes_del_psicologo``, but no longer count for the plan's limit).
+    """
+    with transaction.atomic():
+        psicologo = Psicologo.objects.select_for_update().get(pk=psicologo.pk)
+        if not psicologo.pacientes.filter(pk=paciente.pk).exists():
+            raise PacienteFueraDeCartera(MENSAJE_QUITAR_PACIENTE_YA_QUITADO)
+        if tiene_turnos_futuros_o_serie(psicologo, paciente, ahora):
+            raise PacienteConTurnosFuturos(mensaje_quitar_con_turnos(paciente))
+        psicologo.pacientes.remove(paciente)
 
 
 def validar_nombre_obra_social(psicologo, nombre, excluir_pk=None):
@@ -2829,15 +3852,20 @@ def listar_pacientes_psicologo(psicologo, obra_social="", busqueda=""):
 
     ``obra_social``: ``""`` (all), ``FILTRO_SIN_OBRA_SOCIAL`` or the id of
     one of the psychologist's health insurances (anything else is ignored).
-    Each patient gets ``obra_social_id_ficha`` / ``obra_social_nombre``
-    (annotated: no extra query per patient).
+    Each patient gets ``obra_social_id_ficha`` / ``obra_social_nombre`` and
+    ``en_cartera`` (annotated: no extra query per patient).
     """
     ficha = FichaPaciente.objects.filter(
+        psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
+    )
+    en_cartera = Psicologo.pacientes.through.objects.filter(
         psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
     )
     pacientes = pacientes_del_psicologo(psicologo).annotate(
         obra_social_id_ficha=Subquery(ficha.values("obra_social_id")[:1]),
         obra_social_nombre=Subquery(ficha.values("obra_social__nombre")[:1]),
+        # False: quitado de la cartera, se lista por sus turnos pasados.
+        en_cartera=Exists(en_cartera),
     )
 
     obra_social_filtrada = None

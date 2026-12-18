@@ -1,0 +1,22 @@
+{% load formato %}<!DOCTYPE html>
+<html lang="es">
+<body style="margin:0;padding:24px;background:#f5f5f7;font-family:Helvetica,Arial,sans-serif;color:#1d1d1f;">
+  <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:12px;padding:24px;">
+    <p>Hola {{ paciente.first_name|default:paciente }},</p>
+    <p>Tenés un turno el <strong>{{ turno.fecha|date:"d/m" }} a las {{ turno.hora|time:"H:i" }} hs</strong> con {{ psicologo }}. {% if monto_a_pagar %}Pagá <strong>{{ monto_a_pagar|pesos }}</strong> para confirmarlo.{% else %}Pagalo para confirmarlo.{% endif %}</p>
+    <p style="line-height:1.6;">
+      <strong>Profesional:</strong> {{ psicologo }}<br>
+      <strong>Día:</strong> {{ turno.fecha|date:"l j \d\e F \d\e Y" }}<br>
+      <strong>Hora:</strong> {{ turno.hora|time:"H:i" }} hs ({{ turno.duracion_minutos }} minutos)<br>
+      <strong>Modalidad:</strong> {{ turno.get_modalidad_display }}
+    </p>
+    <p>
+      <a href="{{ url_pagar }}" style="display:inline-block;padding:14px 22px;margin:0 8px 8px 0;background:#3483FA;color:#ffffff;border-radius:8px;text-decoration:none;font-size:20px;font-weight:bold;">Pagar para confirmar</a>
+    </p>
+    <p style="color:#6e6e73;font-size:13px;">Vas a pagar en el sitio seguro de Mercado Pago. Cuando el pago se acredite, tu turno queda confirmado y te avisamos por mail. Mientras no lo pagues, el turno figura "Sin confirmar".</p>
+    <p><a href="{{ url_cancelar }}" style="color:#d70015;">No puedo ir</a> (cancela el turno y libera el horario).</p>
+    <p><a href="{{ url_mis_turnos }}" style="color:#0071e3;">Ver mis turnos</a></p>
+    <p>Psiquito</p>
+  </div>
+</body>
+</html>

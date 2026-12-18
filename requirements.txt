@@ -1,2 +1,5 @@
 Django>=6.1,<6.2
 python-dotenv>=1.0,<2.0
+mercadopago>=3.7,<4
+cryptography>=44,<47
+psycopg[binary]>=3.2,<4

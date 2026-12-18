@@ -18,6 +18,12 @@
   --peligro-hover: #8A2823;
   --peligro-suave: #FBE9E5;
   --foco: #2E4F86;
+  /* Botón de Mercado Pago (color de marca). Texto blanco en negrita de 20px
+     (texto grande: AA pide 3:1; #3483FA sobre blanco da ~3.6:1). El foco
+     usa --texto: contrasta >3:1 con el azul y con el fondo. */
+  --mp-azul: #3483FA;
+  --mp-azul-hover: #2968C8;
+  --mp-foco: var(--texto);
 
   /* Estados del turno (texto / fondo) */
   --estado-pendiente: #8A5A00;
@@ -34,6 +40,7 @@
   /* Tipografía */
   --fuente: system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --texto-xs: 15px;
+  --texto-sm: 16px;
   --texto-base: 17px;
   --texto-md: 20px;
   --texto-lg: 24px;
@@ -49,7 +56,13 @@
   --esp-7: 48px;
   --radio-sm: 8px;
   --radio-md: 12px;
+  /* Píldoras (etiquetas redondeadas): el mismo radio que .role-pill y los chips. */
+  --radio-pildora: 980px;
   --toque-min: 44px;
+
+  /* Grosores de borde además del de 1px */
+  --borde-grueso: 2px;
+  --borde-acento: 5px;
 
   /* Alias de los nombres anteriores */
   --bg: var(--fondo);
@@ -716,6 +729,12 @@ tbody tr:last-child td {
 .badge--ausente {
   background: var(--estado-ausente-fondo);
   color: var(--estado-ausente);
+}
+
+/* Reserva online esperando el pago: mismos colores que "sin confirmar". */
+.badge--pendiente_pago {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
 }
 
 .badge--modalidad {
@@ -2962,6 +2981,20 @@ form fieldset.field legend {
   gap: var(--esp-3);
 }
 
+.paciente-item__quitar {
+  margin: 0;
+}
+
+.paciente-item__quitar .btn {
+  width: 100%;
+}
+
+.paciente-item__fuera {
+  margin: 0;
+  color: var(--texto-secundario);
+  font-size: var(--texto-xs);
+}
+
 @media (max-width: 720px) {
   .paciente-item {
     grid-template-columns: minmax(0, 1fr);
@@ -3132,5 +3165,813 @@ form fieldset.field legend {
   .form-actions--reserva .btn {
     display: flex;
     width: 100%;
+  }
+}
+
+/* ---------- Pantalla de pago (pagos:pagar) ---------- */
+
+.politica-cancelacion {
+  background: var(--superficie-suave);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-sm);
+  padding: var(--esp-3) var(--esp-4);
+  margin: var(--esp-4) 0;
+}
+
+.politica-cancelacion h3 {
+  margin: 0 0 var(--esp-2);
+  font-size: var(--texto-base);
+}
+
+.politica-cancelacion__texto p {
+  margin: 0 0 var(--esp-2);
+}
+
+/* Toda la etiqueta es zona de toque (44px) y el foco se ve en la casilla. */
+.aceptar-politica {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aceptar-politica input[type="checkbox"] {
+  flex: none;
+}
+
+/* ---------- Pagos (panel del profesional) ---------- */
+
+/* Contador de pagos a devolver en la navegación: ícono + número + texto oculto. */
+.section-tabs__contador {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: var(--esp-2);
+  padding: 0 8px;
+  border-radius: 980px;
+  background: var(--peligro-suave);
+  color: var(--peligro);
+  border: 1px solid var(--peligro);
+  font-size: var(--texto-xs);
+  font-weight: 700;
+}
+
+.chip-estado--alerta {
+  border-color: var(--peligro);
+  color: var(--peligro);
+  font-weight: 600;
+}
+
+.chip-estado--alerta.chip-estado--activo,
+.chip-estado--alerta.chip-estado--activo:hover {
+  background: var(--peligro);
+  border-color: var(--peligro);
+  color: #fff;
+}
+
+.badge-pago--aprobado {
+  background: var(--estado-confirmado-fondo);
+  color: var(--estado-confirmado);
+}
+
+.badge-pago--pendiente,
+.badge-pago--en_proceso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+}
+
+.badge-pago--a_devolver,
+.badge-pago--rechazado,
+.badge-pago--cancelado {
+  background: var(--estado-cancelado-fondo);
+  color: var(--estado-cancelado);
+}
+
+.badge-pago--a_devolver {
+  border-color: var(--estado-cancelado);
+}
+
+.badge-pago--devuelto,
+.badge-pago--devuelto_parcial {
+  background: var(--estado-realizado-fondo);
+  color: var(--estado-realizado);
+}
+
+.badge-pago--vencido {
+  background: var(--estado-ausente-fondo);
+  color: var(--estado-ausente);
+}
+
+.tabla-pagos caption {
+  text-align: left;
+  padding: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+  font-size: var(--texto-xs);
+}
+
+.tabla-pagos__numero {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.tabla-pagos__id {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.paginacion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--esp-3);
+  margin-top: var(--esp-5);
+}
+
+.paginacion__actual {
+  font-weight: 600;
+}
+
+.campo-angosto {
+  max-width: 320px;
+}
+
+/* Historial del pago: línea de tiempo (lista ordenada, la más vieja arriba). */
+.linea-tiempo {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 var(--esp-4);
+  border-left: 2px solid var(--borde);
+}
+
+.linea-tiempo__item {
+  position: relative;
+  padding: 0 0 var(--esp-4) var(--esp-3);
+}
+
+.linea-tiempo__item::before {
+  content: "";
+  position: absolute;
+  left: calc(-1 * var(--esp-4) - 7px);
+  top: 6px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--superficie);
+  border: 2px solid var(--borde-campo);
+}
+
+.linea-tiempo__fecha {
+  margin: 0;
+  font-size: var(--texto-xs);
+  color: var(--texto-secundario);
+}
+
+.linea-tiempo__estados {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--esp-2);
+  margin: var(--esp-1) 0;
+}
+
+.linea-tiempo__detalle {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Botón "Pagar con Mercado Pago" (pagos/_boton_mercadopago.html) ---------- */
+
+.boton-mp {
+  margin: var(--esp-4) 0;
+}
+
+.btn-mp {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--esp-3);
+  min-height: 56px;
+  padding: var(--esp-2) var(--esp-5);
+  border: 2px solid var(--mp-azul);
+  border-radius: var(--radio-md);
+  background: var(--mp-azul);
+  color: #fff;
+  font-family: inherit;
+  font-size: var(--texto-md);
+  font-weight: 700;
+  line-height: 1.3;
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-mp:hover,
+.btn-mp:active {
+  background: var(--mp-azul-hover);
+  border-color: var(--mp-azul-hover);
+  color: #fff;
+  text-decoration: none;
+}
+
+.btn-mp:focus-visible {
+  outline: 3px solid var(--mp-foco);
+  outline-offset: 3px;
+}
+
+/* Tamaño fijo: si falta el archivo del logo, el texto no salta. */
+.btn-mp__logo {
+  flex: none;
+  width: auto;
+  height: 32px;
+  max-width: 64px;
+}
+
+.btn-mp__nota {
+  margin: var(--esp-2) 0 0;
+  font-size: var(--texto-xs);
+  color: var(--texto-secundario);
+}
+
+@media (max-width: 720px) {
+  .btn-mp {
+    display: flex;
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-mp {
+    transition: none;
+  }
+}
+
+/* Alto contraste de Windows: el fondo de color desaparece; el borde no. */
+@media (forced-colors: active) {
+  .btn-mp {
+    border: 2px solid ButtonText;
+    forced-color-adjust: auto;
+  }
+
+  .btn-mp:focus-visible {
+    outline-color: Highlight;
+  }
+}
+
+/* ---------- "Cobrar para confirmar": campo del alta/edición y etiquetas ---------- */
+
+.cobro-campos {
+  border: 0;
+  padding: 0;
+  margin: 0 0 18px;
+  min-width: 0;
+}
+
+.opciones-cobro {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--esp-3);
+}
+
+/* Opciones grandes: toda la etiqueta es zona de toque (≥44px). */
+.opcion-cobro {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  padding: var(--esp-3) var(--esp-4);
+  border: 2px solid var(--borde-campo);
+  border-radius: var(--radio-sm);
+  background: var(--superficie);
+  font-size: var(--texto-base);
+  cursor: pointer;
+}
+
+.opcion-cobro input[type="radio"] {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+
+/* Elegida: borde + fondo + negrita (no solo el color). */
+.opcion-cobro:has(input:checked) {
+  border-color: var(--primario);
+  background: var(--primario-suave);
+  font-weight: 600;
+}
+
+.opcion-cobro:has(input:focus-visible) {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.opcion-cobro:has(input:disabled) {
+  border-style: dashed;
+  color: var(--texto-secundario);
+  cursor: not-allowed;
+}
+
+.badge-cobro {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.badge-cobro--pendiente {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+  border: 1px solid var(--estado-pendiente);
+}
+
+.badge-cobro--pagado {
+  background: var(--estado-confirmado-fondo);
+  color: var(--estado-confirmado);
+  border: 1px solid var(--estado-confirmado);
+}
+
+/* Monto a pagar en la página del link (grande y legible). */
+.monto-a-pagar {
+  margin: var(--esp-4) 0;
+  font-size: var(--texto-xl);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.monto-a-pagar__etiqueta {
+  display: block;
+  font-size: var(--texto-base);
+  font-weight: 600;
+  color: var(--texto-secundario);
+}
+
+/* ---------- Planes (Gratis / Pro) ---------- */
+
+.planes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: var(--esp-4);
+  margin-bottom: var(--esp-5);
+}
+
+.plan-tarjeta {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0;
+}
+
+/* El plan actual: borde más grueso + la etiqueta "Tu plan" (no solo color). */
+.plan-tarjeta--actual {
+  border-color: var(--primario);
+  box-shadow: inset 0 0 0 1px var(--primario);
+}
+
+.plan-tarjeta__precio {
+  margin: 0;
+  font-size: var(--texto-xl);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.plan-tarjeta__periodo {
+  font-size: var(--texto-base);
+  font-weight: 500;
+  color: var(--texto-secundario);
+}
+
+.plan-tarjeta__pesos {
+  margin: var(--esp-1) 0 0;
+  font-size: var(--texto-md);
+  font-weight: 600;
+}
+
+.plan-tarjeta__lista {
+  list-style: none;
+  margin: var(--esp-4) 0;
+  padding: 0;
+}
+
+.plan-tarjeta__lista li {
+  position: relative;
+  padding-left: 1.6em;
+  margin-bottom: var(--esp-2);
+}
+
+/* Decorativo: el texto alternativo vacío evita que se lea "marca de verificación". */
+.plan-tarjeta__lista li::before {
+  content: "✓";
+  content: "✓" / "";
+  position: absolute;
+  left: 0;
+  color: var(--primario);
+  font-weight: 700;
+}
+
+.plan-tarjeta .form-actions {
+  margin-top: auto;
+}
+
+/* Deshabilitado: borde punteado y texto secundario (no solo opacidad). */
+.plan-tarjeta .btn:disabled {
+  background: var(--superficie-suave);
+  color: var(--texto-secundario);
+  border: 1px dashed var(--borde-campo);
+  cursor: not-allowed;
+}
+
+/* ==========================================================================
+   Panel de administración (/panel-admin/)
+   ========================================================================== */
+
+/* Todo el texto del panel, de 16px para arriba: el texto chico del sistema
+   (--texto-xs) sube a --texto-sm dentro del panel y de su login. */
+.panel-admin {
+  --texto-xs: var(--texto-sm);
+}
+
+/* ---------- Estado del plan (ícono + texto, un color por estado) ---------- */
+
+.estado-admin {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--esp-1) var(--esp-2);
+}
+
+.estado-admin__etiqueta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-1);
+  padding: 2px var(--esp-3);
+  border-radius: var(--radio-pildora);
+  border: 1px solid currentColor;
+  font-size: var(--texto-sm);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.estado-admin__icono {
+  font-size: var(--texto-base);
+  line-height: 1;
+}
+
+.estado-admin--exito {
+  background: var(--estado-confirmado-fondo);
+  color: var(--estado-confirmado);
+}
+
+.estado-admin--aviso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+}
+
+.estado-admin--peligro {
+  background: var(--estado-cancelado-fondo);
+  color: var(--estado-cancelado);
+}
+
+.estado-admin--neutro {
+  background: var(--superficie-suave);
+  color: var(--texto);
+  border-color: var(--borde-campo);
+}
+
+/* Marca de cobro rechazado: además del color, borde más grueso. */
+.estado-admin--marca {
+  border-width: var(--borde-grueso);
+}
+
+.estado-admin__detalle {
+  display: block;
+  margin-top: var(--esp-1);
+}
+
+/* ---------- Lista ---------- */
+
+.admin-filtros {
+  margin-bottom: var(--esp-4);
+}
+
+.admin-resumen {
+  margin: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+}
+
+.admin-resumen strong {
+  color: var(--texto);
+}
+
+.tabla-admin caption {
+  text-align: left;
+  padding: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+  font-size: var(--texto-sm);
+}
+
+/* El nombre del profesional es el encabezado de cada fila: se ve como una
+   celda destacada, no como un encabezado de columna. */
+.tabla-admin th[scope="row"] {
+  font-size: var(--texto-base);
+  font-weight: 600;
+  color: var(--texto);
+  padding: var(--esp-4) var(--esp-3);
+  border-bottom: 1px solid var(--borde);
+  vertical-align: top;
+}
+
+.tabla-admin tbody tr:last-child th {
+  border-bottom: none;
+}
+
+/* El link del nombre: zona de toque de 44px. */
+.tabla-admin th[scope="row"] a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  margin: calc(-1 * var(--esp-3)) 0;
+  text-decoration: underline;
+}
+
+/* Corta el email solo si no entra (break-word no angosta la columna). */
+.tabla-admin__email {
+  overflow-wrap: break-word;
+}
+
+.tabla-admin__numero,
+.admin-numero {
+  font-variant-numeric: tabular-nums;
+}
+
+.tabla-admin .tabla-admin__numero {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Profesional sin nombre ni apellido: el link dice "Sin nombre cargado" en
+   cursiva, para que no se confunda con un nombre. */
+.tabla-admin__sin-nombre {
+  font-style: italic;
+}
+
+/* Columna Acciones: el botón (44px de alto por .btn) en una sola línea. */
+.tabla-admin__acciones {
+  white-space: nowrap;
+}
+
+/* Paginación: números con aria-current, cada link de 44px. */
+.paginacion-admin {
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
+.paginacion-admin .paginacion__actual {
+  margin: 0;
+}
+
+.paginacion-admin__lista {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--esp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.paginacion-admin__link,
+.paginacion-admin__elipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--esp-1);
+  min-width: var(--toque-min);
+  min-height: var(--toque-min);
+  padding: 0 var(--esp-3);
+  border-radius: var(--radio-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.paginacion-admin__link {
+  border: 1px solid var(--borde-campo);
+  background: var(--superficie);
+  color: var(--texto);
+  font-weight: 600;
+}
+
+.paginacion-admin__link:hover {
+  background: var(--superficie-suave);
+  color: var(--texto);
+  text-decoration: none;
+}
+
+.paginacion-admin__link[aria-current="page"] {
+  background: var(--primario);
+  border-color: var(--primario);
+  color: var(--superficie);
+}
+
+.paginacion-admin__elipsis {
+  color: var(--texto-secundario);
+}
+
+/* ---------- Ficha ---------- */
+
+.admin-volver {
+  margin: 0 0 var(--esp-3);
+}
+
+.admin-volver a {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  font-weight: 600;
+}
+
+.admin-ficha-header__email {
+  overflow-wrap: anywhere;
+}
+
+.admin-ficha-header__estado {
+  margin-top: var(--esp-3);
+}
+
+.admin-datos {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+}
+
+.alert--aviso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+  border-color: var(--estado-pendiente);
+}
+
+.admin-aviso-mp,
+.admin-error-accion {
+  margin-bottom: var(--esp-5);
+}
+
+/* Tablas de la ficha: el contenedor con scroll es enfocable (tabindex) para
+   moverlo con el teclado; mismo foco que el resto (sin tapar la tabla). */
+.admin-tabla-wrap[tabindex]:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.admin-acciones {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: var(--esp-4);
+  margin-top: var(--esp-4);
+}
+
+.admin-accion {
+  display: flex;
+  flex-direction: column;
+  padding: var(--esp-4);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-md);
+  background: var(--superficie);
+}
+
+.admin-accion--quitar {
+  border-left: var(--borde-acento) solid var(--peligro);
+}
+
+/* No aplica: borde punteado y fondo suave (además del texto que lo explica). */
+.admin-accion--no-aplica {
+  border-style: dashed;
+  border-color: var(--borde-campo);
+  background: var(--superficie-suave);
+}
+
+.admin-accion__titulo {
+  margin: 0 0 var(--esp-1);
+  font-size: var(--texto-base);
+}
+
+.admin-accion__ayuda {
+  margin: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+}
+
+.admin-accion form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--esp-3);
+}
+
+.admin-accion__campos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+  gap: var(--esp-3);
+}
+
+.admin-accion form p {
+  margin: 0;
+}
+
+.admin-accion__botones {
+  margin-top: auto;
+}
+
+/* ---------- Celular: las tablas pasan a tarjetas ---------- */
+
+@media (max-width: 640px) {
+  .admin-tabla-wrap {
+    overflow: visible;
+  }
+
+  .tabla-admin--apilable thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .tabla-admin--apilable,
+  .tabla-admin--apilable caption,
+  .tabla-admin--apilable tbody,
+  .tabla-admin--apilable tr,
+  .tabla-admin--apilable th,
+  .tabla-admin--apilable td {
+    display: block;
+    width: 100%;
+  }
+
+  .tabla-admin--apilable tr {
+    margin-bottom: var(--esp-3);
+    padding: var(--esp-2) var(--esp-4);
+    border: 1px solid var(--borde);
+    border-radius: var(--radio-md);
+    background: var(--superficie);
+  }
+
+  .tabla-admin--apilable td,
+  .tabla-admin--apilable th[scope="row"],
+  .tabla-admin--apilable tbody tr:last-child td,
+  .tabla-admin--apilable tbody tr:last-child th {
+    padding: var(--esp-2) 0;
+    border-bottom: 1px solid var(--borde);
+  }
+
+  .tabla-admin--apilable td:last-child,
+  .tabla-admin--apilable tbody tr:last-child td:last-child {
+    border-bottom: none;
+  }
+
+  .tabla-admin--apilable .tabla-admin__numero {
+    text-align: left;
+  }
+
+  /* Lista: los datos numéricos de a dos por fila, para que la tarjeta sea corta. */
+  .tabla-admin--apilable tr:has(> .tabla-admin__numero) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    column-gap: var(--esp-4);
+  }
+
+  .tabla-admin--apilable tr > :not(.tabla-admin__numero) {
+    grid-column: 1 / -1;
+  }
+
+  .tabla-admin--apilable td.tabla-admin__numero,
+  .tabla-admin--apilable tbody tr:last-child td.tabla-admin__numero {
+    border-bottom: none;
+  }
+
+  .tabla-admin--apilable th[scope="row"] a {
+    margin: 0;
+  }
+
+  /* Acciones: sin etiqueta (el texto del botón alcanza) y a todo el ancho
+     de la tarjeta. */
+  .tabla-admin--apilable .tabla-admin__acciones {
+    padding-top: var(--esp-3);
+  }
+
+  .tabla-admin--apilable .tabla-admin__acciones .btn {
+    width: 100%;
+  }
+
+  /* Nombre de la columna arriba de cada dato (el nombre de la fila no lo
+     necesita: es el título de la tarjeta). */
+  .tabla-admin--apilable td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: var(--esp-1);
+    font-size: var(--texto-sm);
+    font-weight: 600;
+    color: var(--texto-secundario);
+  }
+
+  .admin-filtros .form-actions .btn {
+    flex: 1 1 auto;
   }
 }

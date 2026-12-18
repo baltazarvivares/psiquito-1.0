@@ -17,6 +17,25 @@ from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
 from django.urls import reverse_lazy
 
+from pagos.config import (
+    RETENCION_MINUTOS_MAX,
+    RETENCION_MINUTOS_MIN,
+    origenes_csrf_confiables,
+    validar_claves_tokens,
+    validar_comision_porcentaje,
+    validar_config_mp,
+    validar_entero,
+    validar_site_url_produccion,
+    validar_site_url_sin_debug,
+    validar_statement_descriptor,
+)
+from planes.config import (
+    validar_casa_dolar,
+    validar_precio_usd,
+    validar_token_opcional,
+    validar_url_cotizacion,
+)
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -76,6 +95,9 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'turnos',
     'usuarios',
+    'pagos',
+    'planes',
+    'administracion',
 ]
 
 MIDDLEWARE = [
@@ -112,10 +134,33 @@ WSGI_APPLICATION = 'psiquito.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
+# PostgreSQL, obligatorio: los pagos dependen de select_for_update (en SQLite
+# no bloquea nada y, por ejemplo, dos renovaciones simultáneas del token de
+# Mercado Pago dejarían la cuenta inutilizable). Ver .env.example.
+DB_NAME = os.getenv("DB_NAME", "").strip()
+DB_USER = os.getenv("DB_USER", "").strip()
+if not (DB_NAME and DB_USER):
+    raise ImproperlyConfigured(
+        "Faltan DB_NAME y/o DB_USER: la base de datos es PostgreSQL "
+        "(ver .env.example)."
+    )
+
 DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": DB_NAME,
+        "USER": DB_USER,
+        "PASSWORD": os.getenv("DB_PASSWORD", ""),
+        "HOST": os.getenv("DB_HOST", "127.0.0.1").strip(),
+        "PORT": os.getenv("DB_PORT", "5432").strip(),
+        # Conexiones persistentes (segundos); 0 = una por request.
+        "CONN_MAX_AGE": validar_entero(
+            "DB_CONN_MAX_AGE", os.getenv("DB_CONN_MAX_AGE", "60"), minimo=0
+        ),
+        "CONN_HEALTH_CHECKS": True,
+        # Permite usar otra base de test (DB_TEST_NAME) para correr suites en
+        # paralelo; vacío = la de Django (test_<DB_NAME>).
+        "TEST": {"NAME": os.getenv("DB_TEST_NAME", "").strip() or None},
     }
 }
 
@@ -197,6 +242,11 @@ if not SITE_URL:
             "(la URL pública del sitio, por ejemplo https://psiquito.com.ar)."
         )
 
+# Orígenes confiables para los POST: el de SITE_URL si es https (túnel del
+# sandbox de Mercado Pago, o un proxy) y los extra de CSRF_TRUSTED_ORIGINS
+# (separados por coma, con esquema). Ver docs/PAGOS.md.
+CSRF_TRUSTED_ORIGINS = origenes_csrf_confiables(SITE_URL, env_list("CSRF_TRUSTED_ORIGINS"))
+
 # Límite de reservas públicas por IP: por defecto se usa REMOTE_ADDR (las
 # IPv6 cuentan por su red /64). RESERVA_IP_HEADER (clave de request.META, p.
 # ej. HTTP_X_FORWARDED_FOR) SOLO debe usarse detrás de un proxy inverso de
@@ -216,6 +266,101 @@ except ValueError as exc:
     raise ImproperlyConfigured("RESERVA_IP_PROXIES_CONFIABLES debe ser un número entero.") from exc
 if RESERVA_IP_PROXIES_CONFIABLES < 1:
     raise ImproperlyConfigured("RESERVA_IP_PROXIES_CONFIABLES debe ser 1 o más.")
+
+# Mercado Pago (Checkout Pro, modelo marketplace). Las validaciones están en
+# pagos/config.py y sus mensajes nunca muestran un secret ni una clave.
+# Cada profesional vincula SU cuenta de MP por OAuth y los pagos de sus
+# pacientes entran directo a esa cuenta; Psiquito cobra una comisión.
+# MP_ENTORNO: "prueba" (default) o "produccion".
+MP_ENTORNO = os.getenv("MP_ENTORNO", "prueba").strip().lower() or "prueba"
+# Clave secreta de las notificaciones (webhooks) de la aplicación de MP.
+MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET", "").strip()
+# MP_CLIENT_ID / MP_CLIENT_SECRET son de la aplicación de Psiquito en el
+# panel de MP. MP_TOKENS_CLAVE: una o varias claves Fernet separadas por coma
+# para cifrar los tokens de cada profesional; la primera cifra y todas
+# descifran (para rotarla, agregá la nueva adelante).
+MP_CLIENT_ID = os.getenv("MP_CLIENT_ID", "").strip()
+MP_CLIENT_SECRET = os.getenv("MP_CLIENT_SECRET", "").strip()
+MP_TOKENS_CLAVES = validar_claves_tokens(os.getenv("MP_TOKENS_CLAVE", ""))
+# Cobros habilitados = marketplace completo (client id + client secret +
+# webhook secret + clave de tokens). En "prueba" con la configuración a
+# medias quedan apagados y avisa al arrancar (warning con los NOMBRES de las
+# variables que faltan; todo sigue funcionando como "sin pago"); en
+# "produccion" falta cualquiera y no arranca.
+MP_HABILITADO = validar_config_mp(
+    MP_ENTORNO, MP_CLIENT_ID, MP_CLIENT_SECRET, MP_WEBHOOK_SECRET, MP_TOKENS_CLAVES
+)
+# Mismo valor: la vinculación de cuentas (OAuth) necesita lo mismo que cobrar.
+MP_MARKETPLACE_CONFIGURADO = MP_HABILITADO
+# Texto que ve el paciente en el resumen de la tarjeta (máx. 22 caracteres).
+MP_STATEMENT_DESCRIPTOR = validar_statement_descriptor(
+    os.getenv("MP_STATEMENT_DESCRIPTOR", "PSIQUITO").strip()
+)
+# Antigüedad máxima (segundos) de la firma de un webhook: más vieja se
+# rechaza (evita que se reenvíe una notificación capturada).
+MP_WEBHOOK_TOLERANCIA_SEGUNDOS = validar_entero(
+    "MP_WEBHOOK_TOLERANCIA_SEGUNDOS",
+    os.getenv("MP_WEBHOOK_TOLERANCIA_SEGUNDOS", "300"),
+    minimo=1,
+)
+# Cuánto se retiene el horario esperando el pago, si el profesional no
+# configuró otro valor (ConfiguracionCobro.minutos_retencion).
+PAGO_RETENCION_MINUTOS_DEFAULT = validar_entero(
+    "PAGO_RETENCION_MINUTOS_DEFAULT",
+    os.getenv("PAGO_RETENCION_MINUTOS_DEFAULT", "20"),
+    minimo=RETENCION_MINUTOS_MIN,
+    maximo=RETENCION_MINUTOS_MAX,
+)
+# Planes (app planes). La comisión de Psiquito (marketplace_fee) depende del
+# plan del profesional al crear cada cobro: Gratis 3% y Pro 0% por defecto
+# (de 0 a 50, hasta 2 decimales; vacío = el default). El plan Gratis admite
+# hasta PLAN_GRATIS_MAX_PACIENTES pacientes en la cartera.
+PLAN_GRATIS_COMISION_PORCENTAJE = validar_comision_porcentaje(
+    "PLAN_GRATIS_COMISION_PORCENTAJE",
+    os.getenv("PLAN_GRATIS_COMISION_PORCENTAJE", "3"),
+    default="3",
+)
+PLAN_PRO_COMISION_PORCENTAJE = validar_comision_porcentaje(
+    "PLAN_PRO_COMISION_PORCENTAJE",
+    os.getenv("PLAN_PRO_COMISION_PORCENTAJE", "0"),
+    default="0",
+)
+PLAN_GRATIS_MAX_PACIENTES = validar_entero(
+    "PLAN_GRATIS_MAX_PACIENTES",
+    os.getenv("PLAN_GRATIS_MAX_PACIENTES", "15").strip() or "15",
+    minimo=1,
+)
+# Precio del plan Pro en dólares (se cobra en pesos con la cotización del
+# día de PLAN_PRO_DOLAR_CASA, que se consulta en PLAN_DOLAR_API_URL).
+PLAN_PRO_PRECIO_USD = validar_precio_usd(
+    "PLAN_PRO_PRECIO_USD", os.getenv("PLAN_PRO_PRECIO_USD", "10"), default="10"
+)
+PLAN_PRO_DOLAR_CASA = validar_casa_dolar(
+    "PLAN_PRO_DOLAR_CASA", os.getenv("PLAN_PRO_DOLAR_CASA", "oficial"), default="oficial"
+)
+PLAN_DOLAR_API_URL = validar_url_cotizacion(
+    "PLAN_DOLAR_API_URL",
+    os.getenv("PLAN_DOLAR_API_URL", ""),
+    default="https://dolarapi.com/v1/dolares/{casa}",
+)
+# Antigüedad máxima (días) de la última cotización guardada para cobrar el
+# plan Pro: más vieja, no se crean suscripciones ni se ajustan montos.
+PLAN_COTIZACION_MAX_DIAS = validar_entero(
+    "PLAN_COTIZACION_MAX_DIAS",
+    os.getenv("PLAN_COTIZACION_MAX_DIAS", "3").strip() or "3",
+    minimo=1,
+)
+# Access token de la cuenta de MP de Psiquito (cobra las suscripciones Pro).
+# Opcional: sin él se pide uno con client_credentials (MP_CLIENT_ID /
+# MP_CLIENT_SECRET, la cuenta dueña de la aplicación). Ver planes/mp.py.
+MP_PSIQUITO_ACCESS_TOKEN = validar_token_opcional(
+    "MP_PSIQUITO_ACCESS_TOKEN", os.getenv("MP_PSIQUITO_ACCESS_TOKEN", "")
+)
+if not EJECUTANDO_TESTS:
+    # Mercado Pago redirige y notifica a SITE_URL, y los mails llevan links a
+    # SITE_URL: sin DEBUG (producción) y con MP en producción, https.
+    validar_site_url_sin_debug(DEBUG, SITE_URL)
+    validar_site_url_produccion(MP_ENTORNO, SITE_URL)
 
 if not 1 <= EMAIL_PORT <= 65535:
     raise ImproperlyConfigured("EMAIL_PORT debe estar entre 1 y 65535.")
@@ -237,7 +382,96 @@ if EMAIL_BACKEND == "django.core.mail.backends.smtp.EmailBackend":
         raise ImproperlyConfigured(
             f"Configurá {missing_settings} en el archivo .env para usar SMTP."
         )
+
+# Seguridad en producción (DEBUG desactivado). No se aplica al correr los
+# tests: el cliente de pruebas usa http y la redirección a https los rompería.
+if not DEBUG and not EJECUTANDO_TESTS:
+    SECURE_SSL_REDIRECT = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = validar_entero(
+        "SECURE_HSTS_SECONDS", os.getenv("SECURE_HSTS_SECONDS", "31536000"), minimo=0
+    )
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = "same-origin"
+    # Detrás de un proxy inverso que termina el TLS (nginx, balanceador),
+    # Django ve http y SECURE_SSL_REDIRECT entraría en un bucle. Con
+    # SECURE_PROXY_SSL_HEADER_HTTP_X_FORWARDED_PROTO=true confía en la
+    # cabecera X-Forwarded-Proto. SOLO usarlo si el proxy de confianza
+    # sobrescribe siempre esa cabecera: si el cliente llega directo a Django,
+    # puede mandarla él y hacer pasar una conexión http por https.
+    if env_bool("SECURE_PROXY_SSL_HEADER_HTTP_X_FORWARDED_PROTO", False):
+        SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Logging: se conserva la configuración por defecto de Django, pero todos los
+# handlers que escriben (consola de "pagos", consola del logger raíz, consola
+# y mails de "django") pasan por un filtro que oculta el token y el secret de
+# Mercado Pago (pagos/logging_filters.py).
+# - "pagos": consola propia (sin propagar). Durante los tests solo muestra
+#   advertencias, para no ensuciar la salida.
+# - raíz: consola desde WARNING (lo mismo que mostraba Python sin handlers).
+# - "django": los mismos handlers que trae Django ("console" solo con DEBUG,
+#   "mail_admins" solo sin DEBUG), con el filtro; no propaga a la raíz para
+#   no duplicar la salida.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {
+        "ocultar_secretos_mp": {"()": "pagos.logging_filters.OcultarSecretosMP"},
+        "require_debug_true": {"()": "django.utils.log.RequireDebugTrue"},
+        "require_debug_false": {"()": "django.utils.log.RequireDebugFalse"},
+    },
+    "handlers": {
+        "consola_pagos": {
+            "class": "logging.StreamHandler",
+            "filters": ["ocultar_secretos_mp"],
+        },
+        "consola": {
+            "class": "logging.StreamHandler",
+            "level": "WARNING",
+            "filters": ["ocultar_secretos_mp"],
+        },
+        "console": {
+            "class": "logging.StreamHandler",
+            "level": "INFO",
+            "filters": ["require_debug_true", "ocultar_secretos_mp"],
+        },
+        "mail_admins": {
+            "class": "django.utils.log.AdminEmailHandler",
+            "level": "ERROR",
+            "filters": ["require_debug_false", "ocultar_secretos_mp"],
+        },
+    },
+    "root": {
+        "handlers": ["consola"],
+        "level": "WARNING",
+    },
+    "loggers": {
+        "django": {
+            "handlers": ["console", "mail_admins"],
+            "level": "INFO",
+            "propagate": False,
+        },
+        "pagos": {
+            "handlers": ["consola_pagos"],
+            "level": "WARNING" if EJECUTANDO_TESTS else "INFO",
+            "propagate": False,
+        },
+        "planes": {
+            "handlers": ["consola_pagos"],
+            "level": "WARNING" if EJECUTANDO_TESTS else "INFO",
+            "propagate": False,
+        },
+    },
+}
+
 AUTH_USER_MODEL = 'turnos.Persona'
+
+# Panel del administrador del sitio (/panel-admin/): un único
+# administrador, la cuenta activa con este email (sin distinguir mayúsculas).
+# Vacío = panel deshabilitado (responde 404 a todos).
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
 
 # Inicio de sesión por email (también en el admin), no por nombre de usuario.
 AUTHENTICATION_BACKENDS = ["usuarios.backends.EmailBackend"]

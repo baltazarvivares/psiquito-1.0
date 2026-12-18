@@ -1,0 +1,9 @@
+{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
+
+Mercado Pago dejó de aceptar el permiso que Psiquito tenía sobre tu cuenta (puede pasar si lo revocaste desde Mercado Pago o si el permiso venció). Mientras no la vuelvas a vincular, no vamos a poder cobrar las reservas online en tu cuenta.
+
+Para volver a vincularla, entrá a Cobro online y tocá "Volver a vincular":
+{{ url_cobro_online }}
+
+Psiquito
+{% endautoescape %}
