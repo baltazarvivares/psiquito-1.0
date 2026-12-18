@@ -49,11 +49,12 @@ class Command(BaseCommand):
 
     def handle(self, *args, dry_run=False, **options):
         if dry_run:
-            series = list(series_para_extender().select_related("paciente"))
+            # Solo ids (sin paciente, horario ni motivos de bloqueo): la salida
+            # va a /var/log/psiquito/ (datos de salud, Ley 25.326).
+            series = list(series_para_extender())
             for serie in series:
                 self.stdout.write(
-                    f"[dry-run] serie {serie.pk} · {serie.paciente} · "
-                    f"{serie.descripcion} · generada hasta {serie.generada_hasta:%d/%m/%Y}"
+                    f"[dry-run] serie {serie.pk} · generada hasta {serie.generada_hasta:%d/%m/%Y}"
                 )
             self.stdout.write(
                 f"{len(series)} serie(s) se extenderían hasta el "
@@ -62,8 +63,11 @@ class Command(BaseCommand):
             return
 
         resumen = extender_series()
-        for serie_id, fecha, detalle in resumen.omitidos:
-            self.stdout.write(f"Serie {serie_id}: se omitió el {fecha:%d/%m/%Y} ({detalle}).")
+        # Sin el detalle: puede llevar el motivo del bloqueo (texto libre).
+        for serie_id, fecha, _detalle in resumen.omitidos:
+            self.stdout.write(
+                f"Serie {serie_id}: se omitió el {fecha:%d/%m/%Y} (choca con la agenda)."
+            )
         mensaje = (
             f"Series extendidas: {resumen.series} · turnos creados: {resumen.creados} · "
             f"fechas omitidas: {len(resumen.omitidos)}"

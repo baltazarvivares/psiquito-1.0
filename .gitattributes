@@ -1,0 +1,5 @@
+# Los archivos de despliegue corren en Linux: siempre con fin de línea LF,
+# aunque se editen o se hagan checkout en Windows (un .sh con CRLF no corre
+# y cron ignora líneas con \r).
+deploy/** text eol=lf
+*.sh text eol=lf

@@ -1226,6 +1226,11 @@ carpeta del proyecto, sin importar el directorio de trabajo.
 0 3 * * * cd /ruta/psiquito-1.0 && venv/bin/python manage.py actualizar_cotizacion_dolar >> logs/tareas.log 2>&1; venv/bin/python manage.py ajustar_suscripciones >> logs/tareas.log 2>&1
 ```
 
+En el servidor de producción (EC2 con Ubuntu), el crontab completo, con
+locks, tiempos máximos y un log por comando, es
+[`deploy/cron/psiquito`](../deploy/cron/psiquito): ver
+[DESPLIEGUE.md, paso 12](DESPLIEGUE.md#12-tareas-programadas-cron).
+
 **Corregir una cotización mala.** Si se guardó un valor equivocado (por
 ejemplo, la API devolvió dos días seguidos un valor con la coma corrida y
 se aceptó por repetirse), corregilo en el shell antes de que se use para

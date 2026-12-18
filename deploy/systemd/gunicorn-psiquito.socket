@@ -1,0 +1,19 @@
+# Socket de gunicorn para Psiquito (activación por socket de systemd).
+# Instalar en /etc/systemd/system/ (ver docs/DESPLIEGUE.md, paso 8).
+#
+# systemd crea el socket y se lo pasa a gunicorn: nginx se conecta acá
+# (deploy/nginx/psiquito.conf). Mientras gunicorn se reinicia, los pedidos
+# esperan en el socket en lugar de fallar.
+[Unit]
+Description=Socket de gunicorn para Psiquito
+
+[Socket]
+ListenStream=/run/gunicorn-psiquito.sock
+# Solo nginx (www-data) puede conectarse; gunicorn recibe el socket ya
+# abierto de systemd y no necesita permisos sobre el archivo.
+SocketUser=www-data
+SocketGroup=www-data
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

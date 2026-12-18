@@ -1,0 +1,18 @@
+# Rotación de los logs de las tareas programadas de Psiquito.
+# Instalar como /etc/logrotate.d/psiquito (dueño root, permisos 644).
+# Probar sin rotar nada:  sudo logrotate --debug /etc/logrotate.d/psiquito
+#
+# Las tareas solo escriben ids y conteos (nada de nombres, mails ni
+# horarios de pacientes), pero un traceback de error puede traer más
+# contexto: retención corta igual (Ley 25.326). Se conservan 4 semanas;
+# después se borran.
+/var/log/psiquito/*.log {
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    su psiquito psiquito
+    create 0640 psiquito psiquito
+}

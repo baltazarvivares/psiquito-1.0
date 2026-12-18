@@ -1,0 +1,34 @@
+{% load static %}<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <title>{% block title %}Psiquito{% endblock %}</title>
+  {# Páginas de error (404, 403, 400): mismo armado que las pantallas de cuenta. #}
+  {# Sin request.user ni consultas: el 400 se renderiza sin contexto. La 500 #}
+  {# no hereda de acá (ver 500.html). #}
+  <link rel="stylesheet" href="{% static 'css/turnos.css' %}">
+  <link rel="stylesheet" href="{% static 'css/login.css' %}">
+</head>
+<body class="cuenta">
+  <a href="#contenido" class="skip-link">Saltar al contenido</a>
+
+  <header class="cuenta__cabecera">
+    <p class="cuenta__marca">Psiquito</p>
+    <p class="cuenta__lema">Turnos para psicólogos y sus pacientes</p>
+  </header>
+
+  <main class="cuenta__main" id="contenido" tabindex="-1">
+    <div class="card cuenta__card">
+      <div class="alert alert--info">
+        <span class="alert__icono" aria-hidden="true">{% block icono %}ℹ{% endblock %}</span>
+        <span>{% block estado %}{% endblock %}</span>
+      </div>
+      <h1>{% block titulo %}{% endblock %}</h1>
+      {% block content %}{% endblock %}
+      <p><a href="/" class="btn btn-primary btn-lg">Ir al inicio</a></p>
+    </div>
+  </main>
+</body>
+</html>
