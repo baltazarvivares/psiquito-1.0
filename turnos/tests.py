@@ -731,8 +731,10 @@ class TurnosAgendaAndCrudTests(TestCase):
 
     def test_public_three_step_booking_creates_patient_and_uses_professional_settings(self):
         hoy = timezone.localdate()
-        dias_hasta_lunes = (7 - hoy.weekday()) % 7 or 7
-        fecha = hoy + timedelta(days=dias_hasta_lunes)
+        # Primer lunes a 8 días o más: el turno del setUp (hoy + 4 días, 10:00)
+        # nunca cae en ese día, así que no ocupa el horario de las 10:00.
+        base = hoy + timedelta(days=8)
+        fecha = base + timedelta(days=(7 - base.weekday()) % 7)
         self.psicologo.duracion_turno_minutos = 60
         self.psicologo.precio_turno = "24500.00"
         self.psicologo.save(update_fields=("duracion_turno_minutos", "precio_turno"))
