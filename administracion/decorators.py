@@ -1,8 +1,12 @@
 """Acceso al panel del administrador del sitio.
 
-Hay un único administrador: la cuenta activa cuyo email coincide (sin
-distinguir mayúsculas) con ``settings.PANEL_ADMIN_EMAIL``. Con el setting
-vacío el panel está deshabilitado.
+Hay un único administrador: la cuenta activa y con ``is_staff`` cuyo email
+coincide (sin distinguir mayúsculas) con ``settings.PANEL_ADMIN_EMAIL``. Con
+el setting vacío el panel está deshabilitado.
+
+``is_staff`` no lo da el registro (que no verifica el email): lo pone el
+comando ``manage.py habilitar_admin_panel``. Así, registrarse con ese email
+no alcanza para entrar.
 """
 
 from functools import wraps
@@ -13,12 +17,13 @@ from django.http import Http404
 
 
 def es_admin_panel(usuario):
-    """Whether ``usuario`` is the site administrator (``PANEL_ADMIN_EMAIL``)."""
+    """Whether ``usuario`` is the site administrator (``PANEL_ADMIN_EMAIL`` and staff)."""
     email_admin = (settings.PANEL_ADMIN_EMAIL or "").strip().lower()
     return bool(
         email_admin
         and usuario.is_authenticated
         and usuario.is_active
+        and usuario.is_staff
         and (usuario.email or "").strip().lower() == email_admin
     )
 

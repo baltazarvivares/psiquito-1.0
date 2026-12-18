@@ -105,17 +105,16 @@ def cancelar_pro(request):
         messages.error(request, " ".join(form.errors.get("confirmar", [])))
         return redirect("planes:planes")
     try:
-        suscripcion = services.cancelar_suscripcion(psicologo)
+        cancelacion = services.cancelar_suscripcion(psicologo)
     except services.SuscripcionNoCancelable as exc:
         messages.error(request, str(exc))
         return redirect("planes:planes")
-    era_pro = suscripcion.autorizada_en is not None
-    beneficio = services.beneficio_vigente(psicologo) if era_pro else None
-    if beneficio is not None:
-        hasta = timezone.localtime(beneficio.hasta)
+    if cancelacion.beneficio is not None:
+        hasta = timezone.localtime(cancelacion.beneficio.hasta)
         messages.success(request, MENSAJE_PRO_CANCELADO_CON_BENEFICIO.format(hasta=hasta))
     else:
         messages.success(
-            request, MENSAJE_PRO_CANCELADO if era_pro else MENSAJE_PENDIENTE_CANCELADA
+            request,
+            MENSAJE_PRO_CANCELADO if cancelacion.era_pro else MENSAJE_PENDIENTE_CANCELADA,
         )
     return redirect("planes:planes")

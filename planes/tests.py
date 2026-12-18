@@ -2997,3 +2997,96 @@ class PantallaPlanesBeneficioTests(_AjusteMixin, _SuscripcionMixin, TestCase):
             respuesta, f"seguís con Pro sin cargo hasta el {timezone.localtime(hasta):%d/%m/%Y}"
         )
         self.assertContains(respuesta, "Tu plan actual: Pro")
+
+
+class AvisoProFinalizadoConBeneficioTests(_AjusteMixin, _SuscripcionMixin, TestCase):
+    """A2: sin mail "volviste al plan Gratis" si queda un beneficio vigente."""
+
+    def setUp(self):
+        super().setUp()
+        self.suscripcion = self._suscripcion(mp_preapproval_id=PRE_ID, autorizada_en=self.ahora)
+
+    def test_sincronizar_cancelada_o_pausada_con_beneficio_no_manda_mail(self):
+        self._ajuste(pro_regalado_hasta=timezone.now() + timedelta(days=30))
+        for status in ("paused", "cancelled"):
+            with self.subTest(status=status):
+                Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
+                    estado=Suscripcion.ESTADO_AUTORIZADA, mp_fecha_ultima_actualizacion=None,
+                )
+                mail.outbox.clear()
+                self._sincronizar(self._datos_mp(status))
+                self.assertEqual(mail.outbox, [])
+                self.assertEqual(plan_de(self.psicologo), PLAN_PRO)
+
+    def test_con_beneficio_vencido_si_manda_mail(self):
+        self._ajuste(prueba_extendida_hasta=timezone.now() - timedelta(days=1))
+        self._sincronizar(self._datos_mp("cancelled"))
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("plan Gratis", mail.outbox[0].subject)
+
+    def test_cancelar_con_beneficio_no_manda_mail_y_lo_devuelve(self):
+        hasta = timezone.now() + timedelta(days=15)
+        self._ajuste(prueba_extendida_hasta=hasta)
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("authorized"), self._datos_mp("cancelled", segundos=5),
+        ]
+        with self.captureOnCommitCallbacks(execute=True):
+            cancelacion = services.cancelar_suscripcion(self.psicologo)
+        self.assertEqual(mail.outbox, [])
+        self.assertTrue(cancelacion.era_pro)
+        self.assertEqual(cancelacion.beneficio.hasta, hasta)
+        self.assertEqual(cancelacion.suscripcion.estado, Suscripcion.ESTADO_CANCELADA)
+
+    def test_cancelar_sin_beneficio(self):
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("authorized"), self._datos_mp("cancelled", segundos=5),
+        ]
+        with self.captureOnCommitCallbacks(execute=True):
+            cancelacion = services.cancelar_suscripcion(self.psicologo)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertTrue(cancelacion.era_pro)
+        self.assertIsNone(cancelacion.beneficio)
+
+    def test_cancelar_pendiente_no_era_pro(self):
+        Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
+            estado=Suscripcion.ESTADO_PENDIENTE, autorizada_en=None
+        )
+        self._ajuste(pro_regalado_hasta=timezone.now() + timedelta(days=30))
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("pending"), self._datos_mp("cancelled", segundos=5),
+        ]
+        cancelacion = services.cancelar_suscripcion(self.psicologo)
+        self.assertFalse(cancelacion.era_pro)
+        self.assertIsNone(cancelacion.beneficio)
+
+
+@override_settings(**PLANES)
+class MotivoVencidoTests(_AjusteMixin, _PlanesMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.ahora = timezone.now()
+
+    def _estado(self):
+        return services.estado_admin(self._fresco(), self.ahora)
+
+    def test_lo_ultimo_que_termino_define_el_motivo(self):
+        self._suscripcion(
+            Suscripcion.ESTADO_CANCELADA, autorizada_en=self.ahora - timedelta(days=90),
+            cancelada_en=self.ahora - timedelta(days=10),
+        )
+        self.assertEqual(self._estado().texto_vencido, "Pro cancelado")
+        self._ajuste(pro_regalado_hasta=self.ahora - timedelta(days=2))
+        estado = self._estado()
+        self.assertEqual(estado.motivo_vencido, services.VENCIDO_BENEFICIO)
+        self.assertEqual(estado.texto_vencido, "Beneficio vencido")
+        self.assertEqual(estado.vencio_en, self.ahora - timedelta(days=2))
+
+    def test_pausada(self):
+        self._suscripcion(Suscripcion.ESTADO_PAUSADA, autorizada_en=self.ahora - timedelta(days=40))
+        self._ajuste(pro_regalado_hasta=self.ahora - timedelta(days=1))
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_VENCIDO)
+        self.assertEqual(estado.texto_vencido, "Pro pausado")
+
+    def test_no_vencido_sin_texto(self):
+        self.assertEqual(self._estado().texto_vencido, "")

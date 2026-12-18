@@ -6,6 +6,7 @@ pacientes y turnos solo se calculan conteos; nunca se cargan sus datos.
 
 from django.db.models import Count, IntegerField, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
+from django.shortcuts import get_object_or_404
 
 from planes.services import con_datos_de_plan
 from turnos.models import Psicologo, Turno
@@ -45,3 +46,8 @@ def profesionales(busqueda=""):
             | Q(email__icontains=palabra)
         )
     return con_datos_de_plan(qs.order_by("-date_joined", "-pk"))
+
+
+def profesional(pk):
+    """The professional ``pk`` with the same counts and plan data as the list (404 if none)."""
+    return get_object_or_404(profesionales(), pk=pk)

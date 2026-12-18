@@ -57,7 +57,7 @@
           <tbody>
             {% for psicologo, estado in filas %}
               <tr>
-                <th scope="row" data-label="Profesional">{{ psicologo.first_name }} {{ psicologo.last_name }}</th>
+                <th scope="row" data-label="Profesional"><a href="{% url 'administracion:profesional' psicologo.pk %}">{{ psicologo.first_name }} {{ psicologo.last_name }}</a></th>
                 <td data-label="Email">{{ psicologo.email }}</td>
                 <td data-label="Plan">
                   {% if estado.estado == "pro" %}
@@ -77,8 +77,8 @@
                       {% if estado.sin_cargo %}Sin cargo, hasta{% else %}Hasta{% endif %} el {{ estado.hasta|date:"d/m/Y" }}
                     {% elif estado.estado == "pro" %}
                       Suscripción paga
-                    {% elif estado.vencio_en %}
-                      Desde el {{ estado.vencio_en|date:"d/m/Y" }}
+                    {% elif estado.estado == "vencido" %}
+                      {{ estado.texto_vencido }}{% if estado.vencio_en %}, desde el {{ estado.vencio_en|date:"d/m/Y" }}{% endif %}
                     {% endif %}
                   </div>
                 </td>

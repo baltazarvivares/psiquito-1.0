@@ -208,6 +208,29 @@ class RegisterTests(TestCase):
         self.assertTrue(response.context["form"].has_error("email"))
         self.assertFalse(Psicologo.objects.exists())
 
+    def test_register_rejects_panel_admin_email_with_the_generic_message(self):
+        with self.settings(PANEL_ADMIN_EMAIL="admin.sitio@example.com"):
+            response = self.client.post(
+                reverse("usuarios:register"), self._datos(email=" Admin.Sitio@EXAMPLE.com ")
+            )
+            self.assertEqual(response.status_code, 200)
+            # Mismo mensaje que un email ya usado: no revela que es el del admin.
+            self.assertEqual(
+                response.context["form"].errors["email"], ["Ese correo ya está registrado."]
+            )
+            self.assertFalse(Persona.objects.exists())
+            # Otro email se registra normalmente.
+            response = self.client.post(reverse("usuarios:register"), self._datos())
+            self.assertEqual(response.status_code, 302)
+        # Sin setting no se rechaza nada por esto.
+        self.client.logout()
+        with self.settings(PANEL_ADMIN_EMAIL=""):
+            response = self.client.post(
+                reverse("usuarios:register"),
+                self._datos(email="admin.sitio@example.com", dni="11223344", matricula="MN-33333"),
+            )
+            self.assertEqual(response.status_code, 302)
+
     def test_register_normalizes_dni_and_matricula_and_rejects_variants(self):
         response = self.client.post(
             reverse("usuarios:register"),

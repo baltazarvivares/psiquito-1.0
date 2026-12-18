@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models.deletion import ProtectedError
-from django.db.models import F, Q
+from django.db.models import F, Prefetch, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -713,6 +713,20 @@ def _aviso_por_cambio(anterior, nuevo):
     return None
 
 
+def _avisar_cambio(suscripcion, anterior, nuevo, ahora=None):
+    """Queue the email for a status change (``_aviso_por_cambio``), if any.
+
+    "Pro finalizado" says the account went back to Free: it is not sent
+    while an administrator's benefit is in force (the account stays Pro at
+    no charge; the plans screen shows until when).
+    """
+    aviso = _aviso_por_cambio(anterior, nuevo)
+    if aviso == AVISO_PRO_FINALIZADO and beneficio_vigente(suscripcion.psicologo, ahora) is not None:
+        return
+    if aviso:
+        avisar_suscripcion(suscripcion, aviso)
+
+
 def _hubo_autorizacion(suscripcion, datos):
     """Whether a preapproval shows it was authorized at some point.
 
@@ -750,7 +764,9 @@ def sincronizar_suscripcion(preapproval_id, origen=EventoSuscripcion.ORIGEN_WEBH
 
     Pending -> authorized is Pro; paused/cancelled is Free again (patients
     are never removed, see ``plan_de``). The professional gets an email
-    when Pro starts and when it ends (``planes.notificaciones``, on commit).
+    when Pro starts and when it ends (``planes.notificaciones``, on commit;
+    not when it ends while an administrator's benefit keeps it Pro:
+    ``_avisar_cambio``).
     Transient MP errors propagate (``ErrorMPTransitorio``: the webhook
     answers 503 so MP retries); other permanent ones too.
     """
@@ -813,9 +829,7 @@ def sincronizar_suscripcion(preapproval_id, origen=EventoSuscripcion.ORIGEN_WEBH
         if datos.get("init_point") and not suscripcion.mp_init_point:
             campos["mp_init_point"] = str(datos["init_point"])[:500]
         cambiar_estado_suscripcion(suscripcion, nuevo, origen, **campos)
-        aviso = _aviso_por_cambio(anterior, nuevo)
-        if aviso:
-            avisar_suscripcion(suscripcion, aviso)
+        _avisar_cambio(suscripcion, anterior, nuevo)
     if cancelar_en_mp:
         try:
             mp.cancelar_preapproval(preapproval_id)
@@ -948,6 +962,15 @@ def registrar_cobro(authorized_payment_id):
     return RESULTADO_ACTUALIZADA
 
 
+@dataclass(frozen=True)
+class Cancelacion:
+    """Result of ``cancelar_suscripcion``."""
+
+    suscripcion: Suscripcion
+    era_pro: bool
+    beneficio: object = None  # ``Beneficio`` en vigor, o None
+
+
 def cancelar_suscripcion(psicologo, ahora=None):
     """Cancel the psychologist's current subscription (the professional asked).
 
@@ -962,8 +985,10 @@ def cancelar_suscripcion(psicologo, ahora=None):
        cancelled here anyway (MP accepted).
 
     Raises ``SuscripcionNoCancelable`` without a current subscription or if
-    MP cannot be asked or cannot cancel it (nothing changes). Returns the
-    subscription.
+    MP cannot be asked or cannot cancel it (nothing changes). Returns a
+    ``Cancelacion``: the subscription, whether it had been Pro (authorized
+    at some point) and, if so, the administrator's benefit still in force
+    (the account stays Pro at no charge until then).
     """
     ahora = ahora or timezone.now()
     suscripcion = suscripcion_vigente_de(psicologo)
@@ -1000,10 +1025,10 @@ def cancelar_suscripcion(psicologo, ahora=None):
                 suscripcion, Suscripcion.ESTADO_CANCELADA, EventoSuscripcion.ORIGEN_USUARIO,
                 ahora=ahora,
             )
-            aviso = _aviso_por_cambio(anterior, Suscripcion.ESTADO_CANCELADA)
-            if aviso:
-                avisar_suscripcion(suscripcion, aviso)
-    return suscripcion
+            _avisar_cambio(suscripcion, anterior, Suscripcion.ESTADO_CANCELADA, ahora)
+        era_pro = suscripcion.autorizada_en is not None
+        beneficio = beneficio_vigente(psicologo, ahora) if era_pro else None
+    return Cancelacion(suscripcion, era_pro, beneficio)
 
 
 @dataclass
@@ -1360,6 +1385,15 @@ ETIQUETAS_ESTADO_ADMIN = {
     ESTADO_ADMIN_PRO: "Pro",
     ESTADO_ADMIN_VENCIDO: "Vencido",
 }
+# Por qué está "vencido" (texto secundario, no otro estado).
+VENCIDO_PRO_CANCELADO = "pro_cancelado"
+VENCIDO_PRO_PAUSADO = "pro_pausado"
+VENCIDO_BENEFICIO = "beneficio"
+TEXTOS_VENCIDO = {
+    VENCIDO_PRO_CANCELADO: "Pro cancelado",
+    VENCIDO_PRO_PAUSADO: "Pro pausado",
+    VENCIDO_BENEFICIO: "Beneficio vencido",
+}
 
 
 @dataclass(frozen=True)
@@ -1371,6 +1405,9 @@ class EstadoAdmin:
       subscription, which renews, or when not Pro).
     - ``sin_cargo``: it comes from an administrator's benefit.
     - ``vencio_en``: when it stopped being Pro ("vencido"), if known.
+    - ``motivo_vencido``: ``VENCIDO_*`` (why it is "vencido": the latest of
+      a cancelled subscription and an ended benefit; a paused subscription
+      wins, it is the current one).
     - ``cobro_rechazado``: Pro by subscription and its last charge was
       rejected (an indicator, not another status).
     - ``comision`` / ``comision_personalizada``: the effective fee (the same
@@ -1384,10 +1421,15 @@ class EstadoAdmin:
     sin_cargo: bool = False
     vencio_en: object = None
     cobro_rechazado: bool = False
+    motivo_vencido: str = ""
 
     @property
     def etiqueta(self):
         return ETIQUETAS_ESTADO_ADMIN[self.estado]
+
+    @property
+    def texto_vencido(self):
+        return TEXTOS_VENCIDO.get(self.motivo_vencido, "")
 
 
 def _fue_autorizada(suscripcion):
@@ -1431,18 +1473,26 @@ def _calcular_estado_admin(suscripciones, ajuste, ahora):
     elif beneficio is not None:
         datos.update(estado=ESTADO_ADMIN_PRUEBA, hasta=beneficio.hasta, sin_cargo=True)
     else:
-        fechas_fin = [
-            s.cancelada_en for s in suscripciones if _fue_autorizada(s) and s.cancelada_en
+        autorizadas = [s for s in suscripciones if _fue_autorizada(s)]
+        # (fecha de fin, motivo) de lo que lo tuvo en Pro y ya terminó.
+        fines = [
+            (s.cancelada_en, VENCIDO_PRO_CANCELADO) for s in autorizadas if s.cancelada_en
         ]
-        fue_pro = any(_fue_autorizada(s) for s in suscripciones)
         if ajuste is not None:
             for fin in (ajuste.prueba_extendida_hasta, ajuste.pro_regalado_hasta):
                 if fin is not None:  # ya pasó: si no, habría beneficio vigente
-                    fue_pro = True
-                    fechas_fin.append(fin)
-        if fue_pro:
+                    fines.append((fin, VENCIDO_BENEFICIO))
+        if autorizadas or fines:
+            if any(s.estado == Suscripcion.ESTADO_PAUSADA for s in autorizadas):
+                motivo = VENCIDO_PRO_PAUSADO
+            elif fines:
+                motivo = max(fines, key=lambda fin: fin[0])[1]
+            else:
+                motivo = VENCIDO_PRO_CANCELADO
             datos.update(
-                estado=ESTADO_ADMIN_VENCIDO, vencio_en=max(fechas_fin, default=None)
+                estado=ESTADO_ADMIN_VENCIDO,
+                vencio_en=max((fecha for fecha, _ in fines), default=None),
+                motivo_vencido=motivo,
             )
         else:
             datos.update(estado=ESTADO_ADMIN_GRATIS)
@@ -1454,13 +1504,34 @@ def _calcular_estado_admin(suscripciones, ajuste, ahora):
     return EstadoAdmin(**datos)
 
 
+# Campos de la suscripción que leen ``_calcular_estado_admin`` y la ficha
+# del profesional en el panel (``psicologo`` para el prefetch).
+CAMPOS_SUSCRIPCION_ADMIN = (
+    "psicologo",
+    "estado",
+    "con_prueba_gratis",
+    "proximo_cobro",
+    "ultimo_cobro_estado",
+    "ultimo_cobro_en",
+    "autorizada_en",
+    "cancelada_en",
+    "creada_en",
+)
+
+
 def con_datos_de_plan(psicologos):
     """``psicologos`` (a queryset) with what ``estado_admin`` needs preloaded.
 
     ``select_related`` of the ``AjustePlan`` and ``prefetch_related`` of the
-    subscriptions: the status of a whole page costs one extra query.
+    subscriptions (only ``CAMPOS_SUSCRIPCION_ADMIN``): the status of a whole
+    page costs one extra query.
     """
-    return psicologos.select_related("ajuste_plan").prefetch_related("suscripciones")
+    return psicologos.select_related("ajuste_plan").prefetch_related(
+        Prefetch(
+            "suscripciones",
+            queryset=Suscripcion.objects.only(*CAMPOS_SUSCRIPCION_ADMIN),
+        )
+    )
 
 
 def estado_admin(psicologo, ahora=None):
