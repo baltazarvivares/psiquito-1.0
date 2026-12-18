@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import CotizacionDolar, EventoSuscripcion, Suscripcion
+from .models import AccionAdmin, AjustePlan, CotizacionDolar, EventoSuscripcion, Suscripcion
 
 
 class SoloLecturaAdmin(admin.ModelAdmin):
@@ -62,3 +62,23 @@ class CotizacionDolarAdmin(SoloLecturaAdmin):
     list_display = ("fecha", "casa", "valor_venta", "fuente", "obtenida_en")
     list_filter = ("casa",)
     date_hierarchy = "fecha"
+
+
+@admin.register(AjustePlan)
+class AjustePlanAdmin(SoloLecturaAdmin):
+    """Written only from the administrator panel (with its audit trail)."""
+
+    list_display = (
+        "psicologo", "prueba_extendida_hasta", "pro_regalado_hasta",
+        "comision_porcentaje", "actualizado_en",
+    )
+    list_select_related = ("psicologo",)
+
+
+@admin.register(AccionAdmin)
+class AccionAdminAdmin(SoloLecturaAdmin):
+    """Administrator actions: append-only, never edited or deleted."""
+
+    list_display = ("psicologo", "accion", "admin", "detalle", "creado_en")
+    list_select_related = ("psicologo", "admin")
+    list_filter = ("accion",)

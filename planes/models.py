@@ -1,7 +1,8 @@
 """Planes de Psiquito: suscripción Pro con Mercado Pago y cotización del dólar.
 
 Todo psicólogo está en el plan Gratis salvo que tenga una ``Suscripcion``
-"autorizada" (ver ``planes.services.plan_de``). La suscripción se cobra en la
+"autorizada" o un beneficio vigente que le dio el administrador
+(``AjustePlan``; ver ``planes.services.plan_de``). La suscripción se cobra en la
 cuenta de MP de Psiquito (no la del profesional), sin plan asociado
 (``POST /preapproval``): el monto en pesos es propio de cada suscriptor y se
 ajusta por API cada mes según la cotización del dólar.
@@ -12,7 +13,8 @@ tarjeta. Solo identificadores de MP, estados, montos y códigos cortos.
 
 from decimal import Decimal
 
-from django.core.validators import MinValueValidator
+from django.conf import settings
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Q
 from django.utils import timezone
@@ -193,3 +195,104 @@ class CotizacionDolar(models.Model):
 
     def __str__(self):
         return f"Dólar {self.casa} {self.fecha:%d/%m/%Y}: {self.valor_venta}"
+
+
+# Tope de la comisión personalizada que fija el administrador (porcentaje).
+COMISION_PERSONALIZADA_MAXIMA = Decimal("50")
+
+
+class AjustePlan(models.Model):
+    """What the site administrator changed by hand on a psychologist's plan.
+
+    - ``prueba_extendida_hasta``: extended free trial; while it is in the
+      future the psychologist is Pro at no charge (shown as "prueba").
+    - ``pro_regalado_hasta``: "Pro manual", Pro given for free; while it is
+      in the future the psychologist is Pro at no charge.
+    - ``comision_porcentaje``: fixed fee for this psychologist (0 to
+      ``COMISION_PERSONALIZADA_MAXIMA``); when set it overrides the plan's
+      (``planes.services.comision_porcentaje_de``).
+
+    None of this touches Mercado Pago: an existing subscription keeps being
+    charged on its own. CASCADE: it is a setting with no meaning without
+    its psychologist; the history of who changed what is ``AccionAdmin``
+    (PROTECT).
+    """
+
+    psicologo = models.OneToOneField(
+        "turnos.Psicologo", on_delete=models.CASCADE, related_name="ajuste_plan"
+    )
+    prueba_extendida_hasta = models.DateTimeField(null=True, blank=True)
+    pro_regalado_hasta = models.DateTimeField(null=True, blank=True)
+    comision_porcentaje = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[
+            MinValueValidator(Decimal("0")),
+            MaxValueValidator(COMISION_PERSONALIZADA_MAXIMA),
+        ],
+    )
+    actualizado_en = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "ajuste de plan"
+        verbose_name_plural = "ajustes de plan"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(comision_porcentaje__isnull=True)
+                | Q(comision_porcentaje__gte=0, comision_porcentaje__lte=50),
+                name="ajuste_plan_comision_0_50",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Ajuste de plan · {self.psicologo}"
+
+
+class AccionAdmin(models.Model):
+    """Audit trail of what the administrator did on a psychologist's plan (append-only).
+
+    ``detalle`` must never carry personal data (only dates, percentages,
+    short notes). PROTECT: the audit trail is never deleted in cascade.
+    """
+
+    ACCION_EXTENDER_PRUEBA = "extender_prueba"
+    ACCION_DAR_PRO = "dar_pro"
+    ACCION_QUITAR_BENEFICIO = "quitar_beneficio"
+    ACCION_FIJAR_COMISION = "fijar_comision"
+    ACCION_QUITAR_COMISION = "quitar_comision"
+    ACCION_QUITAR_PRO_MANUAL = "quitar_pro_manual"
+    ACCION_CHOICES = (
+        (ACCION_EXTENDER_PRUEBA, "Extender la prueba gratis"),
+        (ACCION_DAR_PRO, "Dar Pro manual"),
+        (ACCION_QUITAR_PRO_MANUAL, "Quitar el Pro manual"),
+        # Desde el panel, hoy solo la prueba extendida (el detalle dice qué
+        # se quitó; las más viejas pueden ser del Pro manual).
+        (ACCION_QUITAR_BENEFICIO, "Quitar el beneficio"),
+        (ACCION_FIJAR_COMISION, "Fijar una comisión"),
+        (ACCION_QUITAR_COMISION, "Quitar la comisión fija"),
+    )
+
+    psicologo = models.ForeignKey(
+        "turnos.Psicologo", on_delete=models.PROTECT, related_name="acciones_admin"
+    )
+    # SET_NULL: si se borra la cuenta del administrador, la acción queda.
+    admin = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="acciones_admin_hechas",
+    )
+    accion = models.CharField(max_length=30, choices=ACCION_CHOICES)
+    detalle = models.CharField(max_length=200, blank=True)
+    creado_en = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-creado_en", "-pk")
+        verbose_name = "acción del administrador"
+        verbose_name_plural = "acciones del administrador"
+
+    def __str__(self):
+        return f"{self.get_accion_display()} · {self.psicologo}"

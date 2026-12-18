@@ -1,0 +1,16 @@
+{# Estado del plan (EstadoAdmin): ícono (decorativo) + etiqueta, siempre con texto. Un color por estado: éxito (Pro, Pro manual), aviso (Prueba), peligro (Vencido/pausado, Cancelado), neutro (Gratis). #}
+<span class="estado-admin">
+  <span class="estado-admin__etiqueta estado-admin--{% if estado.estado == 'pro' or estado.estado == 'pro_manual' %}exito{% elif estado.estado == 'prueba' %}aviso{% elif estado.estado == 'vencido' or estado.estado == 'cancelado' %}peligro{% else %}neutro{% endif %}"><span class="estado-admin__icono" aria-hidden="true">{{ estado.icono }}</span> {{ estado.etiqueta }}</span>
+  {% if estado.cobro_rechazado %}
+    <span class="estado-admin__etiqueta estado-admin--peligro estado-admin--marca"><span class="estado-admin__icono" aria-hidden="true">⚠</span> Cobro rechazado</span>
+  {% endif %}
+</span>
+<span class="estado-admin__detalle secondary-cell">
+  {% if estado.hasta %}
+    {% if estado.sin_cargo %}Sin cargo, hasta el{% else %}Hasta el{% endif %} {{ estado.hasta|date:"d/m/Y" }}
+  {% elif estado.estado == "pro" %}
+    Suscripción paga
+  {% elif estado.estado == "vencido" or estado.estado == "cancelado" %}
+    {{ estado.texto_vencido }}{% if estado.vencio_en %}, desde el {{ estado.vencio_en|date:"d/m/Y" }}{% endif %}
+  {% endif %}
+</span>

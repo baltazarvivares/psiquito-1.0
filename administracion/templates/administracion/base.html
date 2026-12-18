@@ -1,0 +1,14 @@
+{% extends "base_panel.html" %}
+{# Base del panel de administración: el logo va a la lista del panel, sin la navegación del profesional y con "Salir" (POST a administracion:salir). #}
+
+{% block body_class %} class="panel-admin"{% endblock %}
+
+{% block brand_url %}{% url 'administracion:usuarios' %}{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Administración</span>
+{% endblock %}
+
+{% block logout_url %}{% url 'administracion:salir' %}{% endblock %}
+
+{% block logout_label %}Salir{% endblock %}

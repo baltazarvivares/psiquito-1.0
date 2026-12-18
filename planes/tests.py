@@ -2672,3 +2672,476 @@ class PantallaPlanesS4Tests(_SuscripcionMixin, TestCase):
             respuesta = self.client.post(reverse("planes:pasarme_a_pro"), follow=True)
         self.assertRedirects(respuesta, self.url)
         self.assertContains(respuesta, services.MENSAJE_MP_ERROR)
+
+
+# --- Panel admin (A1): beneficios del administrador y comisión propia --------
+
+from .models import AccionAdmin, AjustePlan  # noqa: E402
+
+
+class _AjusteMixin:
+    def _ajuste(self, psicologo=None, **campos):
+        ajuste, _ = AjustePlan.objects.update_or_create(
+            psicologo=psicologo or self.psicologo, defaults=campos
+        )
+        return ajuste
+
+    def _fresco(self, psicologo=None):
+        """Same psychologist without cached relations (``estado_admin`` caches the ajuste)."""
+        from turnos.models import Psicologo
+
+        return Psicologo.objects.get(pk=(psicologo or self.psicologo).pk)
+
+
+@override_settings(**PLANES)
+class BeneficioAdminTests(_AjusteMixin, _PlanesMixin, TestCase):
+    """Reglas del plan con ``AjustePlan``."""
+
+    _turno_pendiente_pago = ComisionDelPlanTests._turno_pendiente_pago
+    _hora = ComisionDelPlanTests._hora
+
+    def test_prueba_extendida_vigente_es_pro_sin_limite_y_sin_comision(self):
+        hasta = timezone.now() + timedelta(days=10)
+        self._ajuste(prueba_extendida_hasta=hasta)
+        self.assertEqual(plan_de(self.psicologo), PLAN_PRO)
+        self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("0.00"))
+        self.assertIsNone(max_pacientes_de(self.psicologo))
+        beneficio = services.beneficio_vigente(self.psicologo)
+        self.assertEqual(beneficio.tipo, services.BENEFICIO_PRUEBA)
+        self.assertEqual(beneficio.hasta, hasta)
+
+    def test_pro_regalado_vigente_es_pro(self):
+        self._ajuste(pro_regalado_hasta=timezone.now() + timedelta(days=60))
+        self.assertEqual(plan_de(self.psicologo), PLAN_PRO)
+        self.assertEqual(services.beneficio_vigente(self.psicologo).tipo, services.BENEFICIO_PRO)
+        self.assertIsNone(max_pacientes_de(self.psicologo))
+
+    def test_pro_regalado_gana_sobre_la_prueba_extendida(self):
+        self._ajuste(
+            prueba_extendida_hasta=timezone.now() + timedelta(days=90),
+            pro_regalado_hasta=timezone.now() + timedelta(days=30),
+        )
+        self.assertEqual(services.beneficio_vigente(self.psicologo).tipo, services.BENEFICIO_PRO)
+        # Cuando termina el Pro regalado, sigue la prueba extendida.
+        despues = timezone.now() + timedelta(days=31)
+        beneficio = services.beneficio_vigente(self.psicologo, ahora=despues)
+        self.assertEqual(beneficio.tipo, services.BENEFICIO_PRUEBA)
+
+    def test_beneficio_vencido_es_gratis(self):
+        self._ajuste(
+            prueba_extendida_hasta=timezone.now() - timedelta(seconds=1),
+            pro_regalado_hasta=timezone.now() - timedelta(days=1),
+        )
+        self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
+        self.assertIsNone(services.beneficio_vigente(self.psicologo))
+        self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("3.00"))
+        self.assertEqual(max_pacientes_de(self.psicologo), 15)
+
+    def test_el_beneficio_de_otro_no_cuenta(self):
+        self._ajuste(
+            psicologo=self.otro_psicologo, pro_regalado_hasta=timezone.now() + timedelta(days=5)
+        )
+        self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
+        self.assertEqual(plan_de(self.otro_psicologo), PLAN_PRO)
+
+    def test_comision_personalizada_pisa_la_del_plan(self):
+        self._ajuste(comision_porcentaje=Decimal("1.50"))
+        self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("1.50"))
+        # No cambia el plan ni el límite de pacientes.
+        self.assertEqual(plan_de(self.psicologo), PLAN_GRATIS)
+        self.assertEqual(max_pacientes_de(self.psicologo), 15)
+        # También con Pro (suscripción): la personalizada manda.
+        self._suscripcion()
+        self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("1.50"))
+        # Cero es una comisión válida (no "sin comisión fija").
+        self._ajuste(comision_porcentaje=Decimal("0"))
+        self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("0"))
+        self._ajuste(comision_porcentaje=None)
+        self.assertEqual(comision_porcentaje_de(self.psicologo), Decimal("0.00"))  # Pro
+
+    def test_pago_nuevo_usa_la_comision_personalizada(self):
+        self._ajuste(comision_porcentaje=Decimal("5.00"))
+        pago = crear_pago(self._turno_pendiente_pago(), Decimal("10000.00"), "ARS")
+        self.assertEqual(pago.comision, Decimal("500.00"))
+
+    def test_pago_nuevo_con_pro_regalado_no_cobra_comision(self):
+        self._ajuste(pro_regalado_hasta=timezone.now() + timedelta(days=30))
+        pago = crear_pago(self._turno_pendiente_pago(), Decimal("10000.00"), "ARS")
+        self.assertEqual(pago.comision, Decimal("0.00"))
+
+    def test_con_beneficio_entra_el_paciente_16(self):
+        self._llenar_cartera(15)
+        self.assertFalse(puede_agregar_paciente(self.psicologo))
+        self._ajuste(prueba_extendida_hasta=timezone.now() + timedelta(days=3))
+        self.assertTrue(puede_agregar_paciente(self.psicologo))
+
+    def test_consultas_acotadas(self):
+        with self.assertNumQueries(2):  # suscripción autorizada + ajuste
+            plan_de(self.psicologo)
+        with self.assertNumQueries(2):  # ajuste + suscripción autorizada
+            comision_porcentaje_de(self.psicologo)
+        self._suscripcion()
+        with self.assertNumQueries(1):  # con suscripción autorizada no busca el ajuste
+            plan_de(self.psicologo)
+        self._ajuste(pro_regalado_hasta=timezone.now() + timedelta(days=3))
+        with self.assertNumQueries(1):  # con beneficio no busca la suscripción
+            comision_porcentaje_de(self.psicologo)
+
+    def test_comision_fuera_de_rango_no_se_guarda(self):
+        for valor in ("50.01", "100", "-1"):
+            with self.subTest(valor=valor):
+                with self.assertRaises(IntegrityError), transaction.atomic():
+                    self._ajuste(comision_porcentaje=Decimal(valor))
+        self._ajuste(comision_porcentaje=Decimal("50"))
+        self._ajuste(comision_porcentaje=Decimal("0"))
+
+    def test_validadores_de_la_comision_0_a_50(self):
+        from django.core.exceptions import ValidationError
+
+        ajuste = AjustePlan(psicologo=self.psicologo, comision_porcentaje=Decimal("50.01"))
+        with self.assertRaises(ValidationError):
+            ajuste.full_clean()
+        ajuste.comision_porcentaje = Decimal("50")
+        ajuste.full_clean()
+
+    def test_accion_admin_protege_al_psicologo(self):
+        from django.db.models.deletion import ProtectedError
+
+        AccionAdmin.objects.create(
+            psicologo=self.otro_psicologo, accion=AccionAdmin.ACCION_DAR_PRO, detalle="1 mes"
+        )
+        with self.assertRaises(ProtectedError):
+            self.otro_psicologo.delete()
+
+
+@override_settings(**PLANES)
+class EstadoAdminTests(_AjusteMixin, _PlanesMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.ahora = timezone.now()
+
+    def _estado(self):
+        return services.estado_admin(self._fresco(), self.ahora)
+
+    def test_gratis(self):
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_GRATIS)
+        self.assertEqual(estado.etiqueta, "Gratis")
+        self.assertEqual(estado.comision, Decimal("3.00"))
+        self.assertFalse(estado.comision_personalizada)
+        self.assertIsNone(estado.hasta)
+
+    def test_pendiente_nunca_autorizada_es_gratis(self):
+        self._suscripcion(Suscripcion.ESTADO_PENDIENTE, con_prueba_gratis=True)
+        self._suscripcion(Suscripcion.ESTADO_CANCELADA)  # abandonada sin autorizar
+        self.assertEqual(self._estado().estado, services.ESTADO_ADMIN_GRATIS)
+
+    def test_prueba_por_suscripcion_en_periodo_de_prueba(self):
+        proximo = self.ahora + timedelta(days=20)
+        self._suscripcion(con_prueba_gratis=True, proximo_cobro=proximo, autorizada_en=self.ahora)
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_PRUEBA)
+        self.assertEqual(estado.hasta, proximo)
+        self.assertFalse(estado.sin_cargo)
+        self.assertEqual(estado.comision, Decimal("0.00"))
+
+    def test_prueba_extendida(self):
+        hasta = self.ahora + timedelta(days=45)
+        self._ajuste(prueba_extendida_hasta=hasta)
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_PRUEBA)
+        self.assertEqual(estado.hasta, hasta)
+        self.assertTrue(estado.sin_cargo)
+
+    def test_pro_por_suscripcion(self):
+        self._suscripcion(
+            autorizada_en=self.ahora - timedelta(days=40),
+            ultimo_cobro_estado=Suscripcion.COBRO_APROBADO,
+            proximo_cobro=self.ahora + timedelta(days=10),
+        )
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_PRO)
+        self.assertIsNone(estado.hasta)
+        self.assertFalse(estado.cobro_rechazado)
+
+    def test_pro_con_cobro_rechazado_es_un_indicador(self):
+        self._suscripcion(
+            autorizada_en=self.ahora - timedelta(days=40),
+            ultimo_cobro_estado=Suscripcion.COBRO_RECHAZADO,
+        )
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_PRO)
+        self.assertTrue(estado.cobro_rechazado)
+
+    def test_pro_manual(self):
+        hasta = self.ahora + timedelta(days=90)
+        self._ajuste(pro_regalado_hasta=hasta)
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_PRO_MANUAL)
+        self.assertEqual(estado.etiqueta, "Pro manual")
+        self.assertEqual(estado.icono, "✦")
+        self.assertEqual(estado.comision, Decimal("0.00"))
+        self.assertEqual(estado.hasta, hasta)
+        self.assertTrue(estado.sin_cargo)
+
+    def test_vencido_por_suscripcion_cancelada(self):
+        cancelada_en = self.ahora - timedelta(days=3)
+        self._suscripcion(
+            Suscripcion.ESTADO_CANCELADA,
+            autorizada_en=self.ahora - timedelta(days=60),
+            cancelada_en=cancelada_en,
+        )
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_CANCELADO)
+        self.assertEqual(estado.etiqueta, "Cancelado")
+        self.assertEqual(estado.icono, "✕")
+        self.assertEqual(estado.vencio_en, cancelada_en)
+        self.assertEqual(estado.comision, Decimal("3.00"))
+
+    def test_pro_manual_con_suscripcion_paga_es_pro(self):
+        self._ajuste(pro_regalado_hasta=self.ahora + timedelta(days=30))
+        self._suscripcion(
+            autorizada_en=self.ahora - timedelta(days=40),
+            ultimo_cobro_estado=Suscripcion.COBRO_APROBADO,
+        )
+        self.assertEqual(self._estado().estado, services.ESTADO_ADMIN_PRO)
+
+    def test_pro_manual_gana_a_la_prueba_de_mp(self):
+        self._ajuste(pro_regalado_hasta=self.ahora + timedelta(days=5))
+        self._suscripcion(
+            con_prueba_gratis=True, autorizada_en=self.ahora,
+            proximo_cobro=self.ahora + timedelta(days=20),
+        )
+        self.assertEqual(self._estado().estado, services.ESTADO_ADMIN_PRO_MANUAL)
+
+    def test_etiquetas_e_iconos(self):
+        self.assertEqual(
+            list(services.ETIQUETAS_ESTADO_ADMIN.values()),
+            ["Gratis", "Prueba", "Pro", "Pro manual", "Vencido/pausado", "Cancelado"],
+        )
+        self.assertEqual(
+            list(services.ICONOS_ESTADO_ADMIN.values()), ["○", "◷", "★", "✦", "⏸", "✕"]
+        )
+        self.assertEqual(self._estado().icono, "○")
+
+    def test_vencido_por_beneficio_vencido(self):
+        fin = self.ahora - timedelta(days=1)
+        self._ajuste(prueba_extendida_hasta=fin)
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_VENCIDO)
+        self.assertEqual(estado.vencio_en, fin)
+
+    def test_solo_comision_personalizada_sigue_gratis(self):
+        self._ajuste(comision_porcentaje=Decimal("2.25"))
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_GRATIS)
+        self.assertEqual(estado.comision, Decimal("2.25"))
+        self.assertTrue(estado.comision_personalizada)
+
+    def test_coincide_con_las_reglas_del_plan(self):
+        casos = (
+            {},
+            {"prueba_extendida_hasta": self.ahora + timedelta(days=1)},
+            {"pro_regalado_hasta": self.ahora + timedelta(days=1)},
+            {"pro_regalado_hasta": self.ahora - timedelta(days=1)},
+            {"comision_porcentaje": Decimal("7")},
+        )
+        for campos in casos:
+            with self.subTest(**{k: str(v) for k, v in campos.items()}):
+                AjustePlan.objects.all().delete()
+                if campos:
+                    self._ajuste(**campos)
+                estado = self._estado()
+                es_pro = estado.estado in services.ESTADOS_ADMIN_PRO
+                self.assertEqual(es_pro, plan_de(self.psicologo, self.ahora) == PLAN_PRO)
+                self.assertEqual(
+                    estado.comision, comision_porcentaje_de(self.psicologo, self.ahora)
+                )
+
+    def test_precargado_sin_consultas(self):
+        from turnos.models import Psicologo
+
+        self._suscripcion(autorizada_en=self.ahora)
+        self._ajuste(comision_porcentaje=Decimal("1"))
+        psicologos = list(services.con_datos_de_plan(Psicologo.objects.all()))
+        with self.assertNumQueries(0):
+            estados = {p.pk: services.estado_admin(p, self.ahora) for p in psicologos}
+        self.assertEqual(estados[self.psicologo.pk].estado, services.ESTADO_ADMIN_PRO)
+        self.assertEqual(estados[self.otro_psicologo.pk].estado, services.ESTADO_ADMIN_GRATIS)
+
+
+class PantallaPlanesBeneficioTests(_AjusteMixin, _SuscripcionMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.url = reverse("planes:planes")
+        self.client.force_login(self.psicologo)
+
+    def test_pro_regalado_se_ve_y_se_puede_suscribir(self):
+        _cotizacion("1500")
+        hasta = timezone.now() + timedelta(days=30)
+        self._ajuste(pro_regalado_hasta=hasta)
+        resumen = services.resumen_plan(self.psicologo)
+        self.assertTrue(resumen["es_pro"])
+        self.assertFalse(resumen["pro_por_suscripcion"])
+        self.assertEqual(resumen["plan"], PLAN_PRO)
+        self.assertIsNone(resumen["max_pacientes"])
+        self.assertEqual(resumen["comision"], Decimal("0.00"))
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "Tu plan actual: Pro")
+        fecha = f"{timezone.localtime(hasta):%d/%m/%Y}"
+        self.assertContains(respuesta, f"Tenés Pro sin cargo hasta el {fecha}")
+        # Suscribirse no se bloquea.
+        self.assertContains(respuesta, reverse("planes:pasarme_a_pro"))
+        self.assertNotContains(respuesta, reverse("planes:cancelar_pro"))
+
+    def test_prueba_extendida_se_ve(self):
+        hasta = timezone.now() + timedelta(days=15)
+        self._ajuste(prueba_extendida_hasta=hasta)
+        respuesta = self.client.get(self.url)
+        self.assertContains(
+            respuesta,
+            f"Prueba gratis extendida hasta el {timezone.localtime(hasta):%d/%m/%Y}",
+        )
+
+    def test_comision_personalizada_se_ve(self):
+        self._ajuste(comision_porcentaje=Decimal("1.25"))
+        resumen = services.resumen_plan(self.psicologo)
+        self.assertEqual(resumen["comision"], Decimal("1.25"))
+        self.assertTrue(resumen["comision_personalizada"])
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "1,25% de cada cobro online (comisión especial para tu cuenta)")
+        self.assertContains(respuesta, "Tu plan actual: Gratis")
+
+    def test_iniciar_suscripcion_con_beneficio_vigente(self):
+        _cotizacion("1500")
+        self._ajuste(pro_regalado_hasta=timezone.now() + timedelta(days=30))
+        suscripcion = services.iniciar_suscripcion(self.psicologo)
+        self.mocks["crear_preapproval"].assert_called_once()
+        self.assertEqual(suscripcion.estado, Suscripcion.ESTADO_PENDIENTE)
+
+    def test_cancelar_suscripcion_con_beneficio_sigue_pro(self):
+        self._suscripcion(mp_preapproval_id=PRE_ID, autorizada_en=self.ahora)
+        hasta = timezone.now() + timedelta(days=30)
+        self._ajuste(pro_regalado_hasta=hasta)
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("authorized"), self._datos_mp("cancelled", segundos=5),
+        ]
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, "seguís con Pro sin cargo hasta el")
+        with self.captureOnCommitCallbacks(execute=True):
+            respuesta = self.client.post(
+                reverse("planes:cancelar_pro"), {"confirmar": "on"}, follow=True
+            )
+        self.mocks["cancelar_preapproval"].assert_called_once_with(PRE_ID)
+        self.assertEqual(plan_de(self.psicologo), PLAN_PRO)
+        self.assertContains(
+            respuesta, f"seguís con Pro sin cargo hasta el {timezone.localtime(hasta):%d/%m/%Y}"
+        )
+        self.assertContains(respuesta, "Tu plan actual: Pro")
+
+
+class AvisoProFinalizadoConBeneficioTests(_AjusteMixin, _SuscripcionMixin, TestCase):
+    """A2: sin mail "volviste al plan Gratis" si queda un beneficio vigente."""
+
+    def setUp(self):
+        super().setUp()
+        self.suscripcion = self._suscripcion(mp_preapproval_id=PRE_ID, autorizada_en=self.ahora)
+
+    def test_sincronizar_cancelada_o_pausada_con_beneficio_no_manda_mail(self):
+        self._ajuste(pro_regalado_hasta=timezone.now() + timedelta(days=30))
+        for status in ("paused", "cancelled"):
+            with self.subTest(status=status):
+                Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
+                    estado=Suscripcion.ESTADO_AUTORIZADA, mp_fecha_ultima_actualizacion=None,
+                )
+                mail.outbox.clear()
+                self._sincronizar(self._datos_mp(status))
+                self.assertEqual(mail.outbox, [])
+                self.assertEqual(plan_de(self.psicologo), PLAN_PRO)
+
+    def test_con_beneficio_vencido_si_manda_mail(self):
+        self._ajuste(prueba_extendida_hasta=timezone.now() - timedelta(days=1))
+        self._sincronizar(self._datos_mp("cancelled"))
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("plan Gratis", mail.outbox[0].subject)
+
+    def test_cancelar_con_beneficio_no_manda_mail_y_lo_devuelve(self):
+        hasta = timezone.now() + timedelta(days=15)
+        self._ajuste(prueba_extendida_hasta=hasta)
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("authorized"), self._datos_mp("cancelled", segundos=5),
+        ]
+        with self.captureOnCommitCallbacks(execute=True):
+            cancelacion = services.cancelar_suscripcion(self.psicologo)
+        self.assertEqual(mail.outbox, [])
+        self.assertTrue(cancelacion.era_pro)
+        self.assertEqual(cancelacion.beneficio.hasta, hasta)
+        self.assertEqual(cancelacion.suscripcion.estado, Suscripcion.ESTADO_CANCELADA)
+
+    def test_cancelar_sin_beneficio(self):
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("authorized"), self._datos_mp("cancelled", segundos=5),
+        ]
+        with self.captureOnCommitCallbacks(execute=True):
+            cancelacion = services.cancelar_suscripcion(self.psicologo)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertTrue(cancelacion.era_pro)
+        self.assertIsNone(cancelacion.beneficio)
+
+    def test_cancelar_pendiente_no_era_pro(self):
+        Suscripcion.objects.filter(pk=self.suscripcion.pk).update(
+            estado=Suscripcion.ESTADO_PENDIENTE, autorizada_en=None
+        )
+        self._ajuste(pro_regalado_hasta=timezone.now() + timedelta(days=30))
+        self.mocks["obtener_preapproval"].side_effect = [
+            self._datos_mp("pending"), self._datos_mp("cancelled", segundos=5),
+        ]
+        cancelacion = services.cancelar_suscripcion(self.psicologo)
+        self.assertFalse(cancelacion.era_pro)
+        self.assertIsNone(cancelacion.beneficio)
+
+
+@override_settings(**PLANES)
+class MotivoVencidoTests(_AjusteMixin, _PlanesMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.ahora = timezone.now()
+
+    def _estado(self):
+        return services.estado_admin(self._fresco(), self.ahora)
+
+    def test_lo_ultimo_que_termino_define_el_motivo(self):
+        self._suscripcion(
+            Suscripcion.ESTADO_CANCELADA, autorizada_en=self.ahora - timedelta(days=90),
+            cancelada_en=self.ahora - timedelta(days=10),
+        )
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_CANCELADO)
+        self.assertEqual(estado.texto_vencido, "Pro cancelado")
+        self._ajuste(pro_regalado_hasta=self.ahora - timedelta(days=2))
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_VENCIDO)
+        self.assertEqual(estado.etiqueta, "Vencido/pausado")
+        self.assertEqual(estado.motivo_vencido, services.VENCIDO_BENEFICIO)
+        self.assertEqual(estado.texto_vencido, "Beneficio vencido")
+        self.assertEqual(estado.vencio_en, self.ahora - timedelta(days=2))
+
+    def test_pausada(self):
+        self._suscripcion(Suscripcion.ESTADO_PAUSADA, autorizada_en=self.ahora - timedelta(days=40))
+        self._ajuste(pro_regalado_hasta=self.ahora - timedelta(days=1))
+        estado = self._estado()
+        self.assertEqual(estado.estado, services.ESTADO_ADMIN_VENCIDO)
+        self.assertEqual(estado.texto_vencido, "Pro pausado")
+        self.assertEqual(estado.icono, "⏸")
+
+    def test_beneficio_vencido_despues_de_cancelar_y_al_reves(self):
+        self._suscripcion(
+            Suscripcion.ESTADO_CANCELADA, autorizada_en=self.ahora - timedelta(days=90),
+            cancelada_en=self.ahora - timedelta(days=1),
+        )
+        self._ajuste(pro_regalado_hasta=self.ahora - timedelta(days=10))
+        # Lo último que terminó fue la suscripción: cancelado.
+        self.assertEqual(self._estado().estado, services.ESTADO_ADMIN_CANCELADO)
+
+    def test_no_vencido_sin_texto(self):
+        self.assertEqual(self._estado().texto_vencido, "")

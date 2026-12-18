@@ -52,7 +52,9 @@ Contenido:
   momento de crear el pago (app `planes`): plan Gratis
   `PLAN_GRATIS_COMISION_PORCENTAJE` (3% por defecto) y plan Pro
   `PLAN_PRO_COMISION_PORCENTAJE` (0% por defecto); cada una de 0 a 50 (hasta
-  2 decimales). Se calcula sobre el monto del pago (redondeo a centavos) y
+  2 decimales). Si el administrador le fijó una **comisión personalizada**
+  (también de 0 a 50) desde el panel, se usa esa en lugar de la del plan
+  (ver [ADMIN.md](ADMIN.md)). Se calcula sobre el monto del pago (redondeo a centavos) y
   se manda como `marketplace_fee` **solo si es mayor que 0**. MP primero
   descuenta su propia comisión al profesional y después transfiere la de
   Psiquito a la cuenta dueña de la aplicación. Queda **guardada en cada
