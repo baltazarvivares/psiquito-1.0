@@ -1,0 +1,19 @@
+{% extends "errores/base_error.html" %}
+
+{% comment %}
+  Falla de CSRF (formulario vencido o sin cookies). Django la usa sola
+  (django.views.csrf.csrf_failure) y la renderiza sin request: no usar
+  request.user ni el motivo técnico.
+{% endcomment %}
+
+{% block title %}Formulario vencido · Psiquito{% endblock %}
+{% block estado %}Error 403: no pudimos verificar el formulario{% endblock %}
+{% block titulo %}Volvé a cargar la página{% endblock %}
+
+{% block content %}
+  <p class="page-subtitle">Por seguridad, no pudimos aceptar el formulario que mandaste.</p>
+  <p>Suele pasar si la página quedó abierta mucho tiempo o si cerraste la sesión en otra pestaña. Volvé a la página anterior, recargala y enviá el formulario de nuevo.</p>
+  {% if no_cookie %}
+    <p>Si sigue pasando, revisá que tu navegador acepte cookies de este sitio: las necesitamos para proteger tus datos.</p>
+  {% endif %}
+{% endblock %}

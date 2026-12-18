@@ -17,3 +17,6 @@ db.sqlite3.bak-*
 
 # Archivos temporales de Claude Code
 .claude/scheduled_tasks.lock
+
+# Destino local de collectstatic (en producción va a STATIC_ROOT)
+staticfiles/

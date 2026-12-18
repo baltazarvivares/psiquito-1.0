@@ -2634,6 +2634,9 @@ class EnviarReconfirmacionesTests(_PsicologoYPacienteMixin, TestCase):
         self.assertEqual(mail.outbox, [])
         self.assertIn(f"turno {self.objetivo.pk}", salida)
         self.assertIn("1 turno(s)", salida)
+        # La salida va a /var/log/psiquito/: sin datos del paciente.
+        self.assertNotIn(self.paciente.email, salida)
+        self.assertNotIn(str(self.paciente), salida)
         self.objetivo.refresh_from_db()
         self.assertIsNone(self.objetivo.reconfirmacion_enviada_en)
 

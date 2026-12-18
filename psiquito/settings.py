@@ -12,9 +12,11 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 
 import os
 import sys
+from email.utils import parseaddr
 from pathlib import Path
 from dotenv import load_dotenv
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.core.validators import validate_email
 from django.urls import reverse_lazy
 
 from pagos.config import (
@@ -200,6 +202,20 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = 'static/'
+# Destino de `collectstatic`. En producción lo sirve nginx en /static/ (ver
+# deploy/nginx/psiquito.conf); p. ej. STATIC_ROOT=/srv/psiquito/static.
+STATIC_ROOT = Path(os.getenv("STATIC_ROOT", "").strip() or BASE_DIR / "staticfiles")
+# En producción los nombres llevan un hash del contenido (turnos.3f2a….css):
+# nginx los cachea un año y cada deploy cambia el nombre de lo que cambió.
+# Hay que correr `collectstatic` antes de arrancar (sin el manifiesto los
+# links quedan sin hash y nginx no los encuentra). Un archivo que falta no da
+# 500: ver psiquito/estaticos.py. En desarrollo y en los tests, los nombres
+# de siempre.
+if not DEBUG and not EJECUTANDO_TESTS:
+    STORAGES = {
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {"BACKEND": "psiquito.estaticos.EstaticosConHash"},
+    }
 
 
 # Email
@@ -220,13 +236,43 @@ except ValueError as exc:
     raise ImproperlyConfigured("EMAIL_PORT debe ser un número.") from exc
 EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
 EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", False)
-EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "baltajvivares@gmail.com")
+EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "").strip()
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
-DEFAULT_FROM_EMAIL = os.getenv(
-    "DEFAULT_FROM_EMAIL",
-    EMAIL_HOST_USER or "no-reply@localhost",
+# Remitente: DEFAULT_FROM_EMAIL o, si no está, el usuario SMTP cuando es un
+# mail (con Amazon SES el usuario SMTP no es un mail: ahí hay que definirlo).
+DEFAULT_FROM_EMAIL_DEFINIDO = os.getenv("DEFAULT_FROM_EMAIL", "").strip()
+DEFAULT_FROM_EMAIL = (
+    DEFAULT_FROM_EMAIL_DEFINIDO
+    or (EMAIL_HOST_USER if "@" in EMAIL_HOST_USER else "")
+    or "no-reply@localhost"
 )
+# Remitente de los mails de error a ADMINS (mail_admins).
+SERVER_EMAIL = os.getenv("SERVER_EMAIL", "").strip() or DEFAULT_FROM_EMAIL
 EMAIL_TIMEOUT = 10
+
+
+def env_admins(name):
+    """ADMINS: mails separados por coma (cada uno puede ser "Nombre <mail>")."""
+    admins = env_list(name)
+    for admin in admins:
+        _, direccion = parseaddr(admin)
+        try:
+            validate_email(direccion)
+        except ValidationError as exc:
+            raise ImproperlyConfigured(
+                f"{name} tiene un mail inválido. Usá mails separados por coma, "
+                'por ejemplo "Ana <ana@ejemplo.com>,otro@ejemplo.com".'
+            ) from exc
+    return admins
+
+
+# Reciben por mail los errores 500 (con DEBUG desactivado). Vacío = nadie.
+ADMINS = env_admins("ADMINS")
+# El mail del 500 no lleva los valores del POST, el GET, la query string ni
+# las cookies, ni la ruta pedida (hay tokens en la ruta), ni el DETAIL de los errores de
+# la base, ni los settings: ver psiquito/reporte_errores.py.
+DEFAULT_EXCEPTION_REPORTER = "psiquito.reporte_errores.ReporteErrores"
+DEFAULT_EXCEPTION_REPORTER_FILTER = "psiquito.reporte_errores.FiltroReporteErrores"
 
 # Base absoluta para los links de los mails enviados sin request (p. ej. el
 # comando enviar_reconfirmaciones). En producción: https://tu-dominio.
@@ -373,7 +419,9 @@ if EMAIL_BACKEND == "django.core.mail.backends.smtp.EmailBackend":
             ("EMAIL_HOST", EMAIL_HOST),
             ("EMAIL_HOST_USER", EMAIL_HOST_USER),
             ("EMAIL_HOST_PASSWORD", EMAIL_HOST_PASSWORD),
-            ("DEFAULT_FROM_EMAIL", DEFAULT_FROM_EMAIL),
+            # Sin DEFAULT_FROM_EMAIL ni un usuario SMTP que sea un mail, el
+            # remitente sería no-reply@localhost y el servidor lo rechazaría.
+            ("DEFAULT_FROM_EMAIL", DEFAULT_FROM_EMAIL_DEFINIDO or "@" in EMAIL_HOST_USER),
         )
         if not value
     ]
@@ -393,6 +441,10 @@ if not DEBUG and not EJECUTANDO_TESTS:
         "SECURE_HSTS_SECONDS", os.getenv("SECURE_HSTS_SECONDS", "31536000"), minimo=0
     )
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    # Pedir la inclusión en la lista de precarga de HSTS de los navegadores
+    # (hstspreload.org). Es difícil de revertir: activarlo solo cuando el
+    # dominio y TODOS sus subdominios sirvan https de forma permanente.
+    SECURE_HSTS_PRELOAD = env_bool("SECURE_HSTS_PRELOAD", False)
     SECURE_CONTENT_TYPE_NOSNIFF = True
     SECURE_REFERRER_POLICY = "same-origin"
     # Detrás de un proxy inverso que termina el TLS (nginx, balanceador),
@@ -421,6 +473,11 @@ LOGGING = {
         "ocultar_secretos_mp": {"()": "pagos.logging_filters.OcultarSecretosMP"},
         "require_debug_true": {"()": "django.utils.log.RequireDebugTrue"},
         "require_debug_false": {"()": "django.utils.log.RequireDebugFalse"},
+        # Los 503 que la app devuelve a propósito no mandan mail (ver
+        # docs/DESPLIEGUE.md, ADMINS).
+        "descartar_503_intencionales": {
+            "()": "psiquito.reporte_errores.DescartarServicioNoDisponible"
+        },
     },
     "handlers": {
         "consola_pagos": {
@@ -438,9 +495,15 @@ LOGGING = {
             "filters": ["require_debug_true", "ocultar_secretos_mp"],
         },
         "mail_admins": {
-            "class": "django.utils.log.AdminEmailHandler",
+            # Sin la ruta pedida (lleva tokens) ni datos del pedido: ver
+            # psiquito/reporte_errores.py.
+            "class": "psiquito.reporte_errores.MailErroresAdmins",
             "level": "ERROR",
-            "filters": ["require_debug_false", "ocultar_secretos_mp"],
+            "filters": [
+                "require_debug_false",
+                "descartar_503_intencionales",
+                "ocultar_secretos_mp",
+            ],
         },
     },
     "root": {
