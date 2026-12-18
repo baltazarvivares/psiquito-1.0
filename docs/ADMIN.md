@@ -59,8 +59,8 @@ varios, gana el primero de la tabla.
 | ✕ | Cancelado | Fue Pro y lo último que terminó fue una suscripción cancelada. |
 | ○ | Gratis | Nunca fue Pro. |
 
-Aparte, la marca **⚠ Cobro rechazado** si es Pro por suscripción y el último
-cobro fue rechazado.
+Aparte, la marca **⚠ Cobro rechazado** si tiene una suscripción autorizada
+cuyo último cobro fue rechazado (también durante la prueba).
 
 ## Lista
 

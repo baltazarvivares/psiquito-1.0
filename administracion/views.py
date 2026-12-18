@@ -167,6 +167,55 @@ FORMS_DE_ACCION = {
     "quitar_comision_form": QuitarComisionForm,
 }
 
+# Para el resumen del error en la ficha: título de la acción (el del <h3>),
+# id de su <section> y el id del input de cada campo, en el orden del form.
+ACCIONES_DE_LA_FICHA = {
+    ExtenderPruebaForm: (
+        "Extender la prueba gratis",
+        "accion-extender",
+        {"cantidad": "extender-cantidad", "unidad": "extender-unidad", "confirmar": "extender-confirmar"},
+    ),
+    DarProForm: (
+        "Dar Pro manual",
+        "accion-dar-pro",
+        {"meses": "dar-pro-meses", "confirmar": "dar-pro-confirmar"},
+    ),
+    FijarComisionForm: (
+        "Fijar una comisión",
+        "accion-fijar-comision",
+        {"porcentaje": "fijar-comision", "confirmar": "fijar-comision-confirmar"},
+    ),
+    QuitarProManualForm: (
+        "Quitar el Pro manual",
+        "accion-quitar-pro-manual",
+        {"confirmar": "quitar-pro-manual-confirmar"},
+    ),
+    QuitarBeneficioForm: (
+        "Quitar la prueba extendida",
+        "accion-quitar-prueba",
+        {"confirmar": "quitar-beneficio-confirmar"},
+    ),
+    QuitarComisionForm: (
+        "Quitar la comisión personalizada",
+        "accion-quitar-comision",
+        {"confirmar": "quitar-comision-confirmar"},
+    ),
+}
+
+
+def _accion_fallida(form):
+    """Title of the failed action and the anchor of its first field with an error.
+
+    The anchor is the id of the input; with only non-field errors, the id
+    of the action's section. ``None`` if there is no failed form.
+    """
+    if form is None:
+        return None
+    titulo, seccion, ids_de_campos = ACCIONES_DE_LA_FICHA[type(form)]
+    con_error = (nombre for nombre in form.fields if nombre in form.errors)
+    ancla = next((ids_de_campos[nombre] for nombre in con_error if nombre in ids_de_campos), seccion)
+    return {"titulo": titulo, "ancla": ancla}
+
 
 def _ficha(request, pk, volver, form_fallido=None, status=200):
     """Render the detail page of professional ``pk``.
@@ -214,6 +263,7 @@ def _ficha(request, pk, volver, form_fallido=None, status=200):
             "suscripciones": list(psicologo.suscripciones.all()),
             "eventos": services.eventos_de_suscripcion(psicologo),
             "historial": admin_acciones.historial(psicologo),
+            "accion_fallida": _accion_fallida(form_fallido),
             **forms,
         },
         status=status,

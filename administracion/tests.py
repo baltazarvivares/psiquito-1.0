@@ -1536,11 +1536,19 @@ class InterfazTests(_PanelMixin, TestCase):
         self.assertContains(respuesta, 'class="estado-admin__etiqueta', count=1)
         self.assertNotContains(respuesta, "<dt>Estado</dt>", html=True)
         self.assertContains(respuesta, "<dt>Hasta</dt>", html=True)
-        # Historiales: roles explícitos y sin region con tabindex.
+        # Historiales: roles explícitos; el contenedor con scroll es enfocable
+        # (no tiene links) y se nombra con el título de su sección.
         self._suscripcion(self.psicologo, autorizada_en=self.ahora)
         respuesta = self.client.get(self.url_ficha)
         self.assertContains(respuesta, '<td role="cell" data-label="Creada"')
-        self.assertNotContains(respuesta, 'tabindex="0"')
+        self.assertContains(
+            respuesta,
+            '<div class="table-wrap admin-tabla-wrap" role="group"'
+            ' aria-labelledby="titulo-suscripciones" tabindex="0">',
+        )
+        self.assertContains(respuesta, 'tabindex="0"', count=1)
+        # Sin form fallido no hay resumen de error.
+        self.assertNotContains(respuesta, 'role="alert"')
 
 
 class ErroresDeAccionTests(_PanelMixin, TestCase):
@@ -1585,6 +1593,25 @@ class ErroresDeAccionTests(_PanelMixin, TestCase):
         self._contiene(respuesta, 'id="dar-pro-meses" value="" ')
         self.assertFalse(AccionAdmin.objects.exists())
         self.assertFalse(AjustePlan.objects.exists())
+
+    def test_resumen_del_error_con_link_al_primer_campo(self):
+        respuesta = self._post("extender_prueba", {"cantidad": "7", "unidad": "meses"})
+        self._contiene(
+            respuesta,
+            '<div class="alert alert--error admin-error-accion" role="alert">'
+            '<span class="alert__icono" aria-hidden="true">⚠</span>'
+            "<span>No se pudo hacer «Extender la prueba gratis»: "
+            '<a href="#extender-cantidad">revisá el campo marcado</a>.</span></div>',
+            html=True,
+        )
+        self._contiene(respuesta, 'role="alert"', count=1)
+        self._contiene(respuesta, 'id="accion-extender"')
+        self._contiene(respuesta, 'id="extender-cantidad"')
+        # Solo falta la casilla: el link va a la casilla.
+        respuesta = self._post("quitar_comision", {})
+        self._contiene(respuesta, "No se pudo hacer «Quitar la comisión personalizada»")
+        self._contiene(respuesta, '<a href="#quitar-comision-confirmar">')
+        self._contiene(respuesta, 'id="quitar-comision-confirmar"')
 
     def test_comision_invalida_conserva_el_texto(self):
         respuesta = self._post("fijar_comision", {"porcentaje": "60,5", "confirmar": "on"})

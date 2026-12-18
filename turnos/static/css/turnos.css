@@ -3798,8 +3798,16 @@ form fieldset.field legend {
   border-color: var(--estado-pendiente);
 }
 
-.admin-aviso-mp {
+.admin-aviso-mp,
+.admin-error-accion {
   margin-bottom: var(--esp-5);
+}
+
+/* Tablas de la ficha: el contenedor con scroll es enfocable (tabindex) para
+   moverlo con el teclado; mismo foco que el resto (sin tapar la tabla). */
+.admin-tabla-wrap[tabindex]:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
 }
 
 .admin-acciones {

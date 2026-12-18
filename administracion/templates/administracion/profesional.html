@@ -61,6 +61,13 @@
     </dl>
   </section>
 
+  {% if accion_fallida %}
+    <div class="alert alert--error admin-error-accion" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span>No se pudo hacer «{{ accion_fallida.titulo }}»: <a href="#{{ accion_fallida.ancla }}">revisá el campo marcado</a>.</span>
+    </div>
+  {% endif %}
+
   <section class="card" aria-labelledby="titulo-acciones">
     <div class="card__header">
       <h2 class="card__title" id="titulo-acciones">Acciones</h2>
@@ -68,7 +75,7 @@
     <p class="secondary-cell">Valen desde ahora y no cambian la comisión de los cobros ya creados. Todas piden confirmación.</p>
 
     <div class="admin-acciones">
-      <section class="admin-accion" aria-labelledby="titulo-extender">
+      <section class="admin-accion" id="accion-extender" aria-labelledby="titulo-extender">
         <h3 class="admin-accion__titulo" id="titulo-extender">Extender la prueba gratis</h3>
         <p class="admin-accion__ayuda">Suma días o meses de prueba gratis.</p>
         <form method="post" action="{% url 'administracion:extender_prueba' psicologo.pk %}" novalidate>
@@ -106,7 +113,7 @@
         </form>
       </section>
 
-      <section class="admin-accion" aria-labelledby="titulo-dar-pro">
+      <section class="admin-accion" id="accion-dar-pro" aria-labelledby="titulo-dar-pro">
         <h3 class="admin-accion__titulo" id="titulo-dar-pro">Dar Pro manual</h3>
         <p class="admin-accion__ayuda">Pro sin cargo; al vencer vuelve a su plan.</p>
         <form method="post" action="{% url 'administracion:dar_pro' psicologo.pk %}" novalidate>
@@ -131,7 +138,7 @@
         </form>
       </section>
 
-      <section class="admin-accion" aria-labelledby="titulo-fijar-comision">
+      <section class="admin-accion" id="accion-fijar-comision" aria-labelledby="titulo-fijar-comision">
         <h3 class="admin-accion__titulo" id="titulo-fijar-comision">Fijar una comisión</h3>
         <p class="admin-accion__ayuda">Para los cobros que se creen desde ahora.</p>
         <form method="post" action="{% url 'administracion:fijar_comision' psicologo.pk %}" novalidate>
@@ -156,7 +163,7 @@
         </form>
       </section>
 
-      <section class="admin-accion{% if tiene_pro_manual %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-pro-manual">
+      <section class="admin-accion{% if tiene_pro_manual %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" id="accion-quitar-pro-manual" aria-labelledby="titulo-quitar-pro-manual">
         <h3 class="admin-accion__titulo" id="titulo-quitar-pro-manual">Quitar el Pro manual</h3>
         {% if tiene_pro_manual or quitar_pro_manual_form.is_bound %}
           <p class="admin-accion__ayuda">Termina el Pro manual ahora.</p>
@@ -173,7 +180,7 @@
         {% endif %}
       </section>
 
-      <section class="admin-accion{% if tiene_prueba_extendida %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-prueba">
+      <section class="admin-accion{% if tiene_prueba_extendida %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" id="accion-quitar-prueba" aria-labelledby="titulo-quitar-prueba">
         <h3 class="admin-accion__titulo" id="titulo-quitar-prueba">Quitar la prueba extendida</h3>
         {% if tiene_prueba_extendida or quitar_beneficio_form.is_bound %}
           <p class="admin-accion__ayuda">Termina la prueba extendida ahora.</p>
@@ -190,7 +197,7 @@
         {% endif %}
       </section>
 
-      <section class="admin-accion{% if estado.comision_personalizada %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" aria-labelledby="titulo-quitar-comision">
+      <section class="admin-accion{% if estado.comision_personalizada %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" id="accion-quitar-comision" aria-labelledby="titulo-quitar-comision">
         <h3 class="admin-accion__titulo" id="titulo-quitar-comision">Quitar la comisión personalizada</h3>
         {% if estado.comision_personalizada or quitar_comision_form.is_bound %}
           <p class="admin-accion__ayuda">Vuelve a la comisión de su plan.</p>
@@ -214,7 +221,7 @@
       <h2 class="card__title" id="titulo-suscripciones">Historial de suscripción</h2>
     </div>
     {% if suscripciones %}
-      <div class="table-wrap admin-tabla-wrap">
+      <div class="table-wrap admin-tabla-wrap" role="group" aria-labelledby="titulo-suscripciones" tabindex="0">
         <table class="tabla-admin tabla-admin--apilable" role="table">
           <caption id="caption-suscripciones">Suscripciones de Mercado Pago de esta cuenta, las más nuevas primero.</caption>
           <thead role="rowgroup">
@@ -255,7 +262,7 @@
       <h2 class="card__title" id="titulo-eventos">Eventos del plan</h2>
     </div>
     {% if eventos %}
-      <div class="table-wrap admin-tabla-wrap">
+      <div class="table-wrap admin-tabla-wrap" role="group" aria-labelledby="titulo-eventos" tabindex="0">
         <table class="tabla-admin tabla-admin--apilable" role="table">
           <caption id="caption-eventos">Cambios de estado de sus suscripciones (hasta los últimos 50), los más nuevos primero.</caption>
           <thead role="rowgroup">
@@ -290,7 +297,7 @@
       <h2 class="card__title" id="titulo-historial">Historial de acciones</h2>
     </div>
     {% if historial %}
-      <div class="table-wrap admin-tabla-wrap">
+      <div class="table-wrap admin-tabla-wrap" role="group" aria-labelledby="titulo-historial" tabindex="0">
         <table class="tabla-admin tabla-admin--apilable" role="table">
           <caption id="caption-historial">Acciones del administrador sobre esta cuenta (hasta las últimas 50), las más nuevas primero.</caption>
           <thead role="rowgroup">
