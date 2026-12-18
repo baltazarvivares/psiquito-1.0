@@ -23,6 +23,7 @@ mitad: ``iniciar_suscripcion``, ``sincronizar_suscripcion``,
 """
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import timedelta
 from datetime import timezone as dt_timezone
@@ -37,11 +38,17 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from pagos.models import Pago
-from turnos.models import Paciente, Psicologo, Turno
+from turnos.models import AltaPaciente, Paciente, Psicologo, Turno
 
 from . import mp
 from .cotizacion import cotizacion_para_cobrar, cotizacion_vigente, precio_pro_ars
-from .models import AjustePlan, EventoSuscripcion, Suscripcion
+from .models import (
+    HORAS_VENTANA_ALTAS_TOPE,
+    AjustePlan,
+    ConfiguracionAltas,
+    EventoSuscripcion,
+    Suscripcion,
+)
 from .notificaciones import (
     AVISO_COBRO_RECHAZADO,
     AVISO_PRO_ACTIVADO,
@@ -244,6 +251,135 @@ def exigir_cupo_paciente(psicologo, paciente=None, mensaje=None):
     """Raise ``LimitePacientesAlcanzado`` unless ``puede_agregar_paciente``."""
     if not puede_agregar_paciente(psicologo, paciente):
         raise LimitePacientesAlcanzado(mensaje)
+
+
+# ---------------------------------------------------------------------------
+# Límite de altas de pacientes nuevos ("Agregar paciente"), con o sin plan:
+# a lo sumo ``maximo`` en una ventana móvil de ``horas`` horas. Lo global está
+# en ``ConfiguracionAltas`` (panel del administrador) y cada profesional puede
+# tener su máximo propio (``AjustePlan.max_altas_pacientes``). Cada alta queda
+# en ``turnos.AltaPaciente``; cuentan aunque después se quite al paciente.
+# ---------------------------------------------------------------------------
+
+
+class LimiteAltasAlcanzado(Exception):
+    """The professional reached the maximum of new patients in the window."""
+
+
+@dataclass(frozen=True)
+class LimiteAltas:
+    """The limit that applies to a professional: ``maximo`` every ``horas`` hours."""
+
+    maximo: int
+    horas: int
+    # True: el máximo es el propio del profesional (no el global).
+    propio: bool = False
+
+    @property
+    def ventana(self):
+        return timedelta(hours=self.horas)
+
+
+def configuracion_altas():
+    """The global ``ConfiguracionAltas`` (an unsaved one with the defaults if none)."""
+    return ConfiguracionAltas.objects.filter(pk=ConfiguracionAltas.PK_UNICA).first() or (
+        ConfiguracionAltas(pk=ConfiguracionAltas.PK_UNICA)
+    )
+
+
+def limite_altas_de(psicologo):
+    """``LimiteAltas`` of the professional: their own maximum or the global one."""
+    configuracion = configuracion_altas()
+    propio = (
+        AjustePlan.objects.filter(psicologo_id=psicologo.pk)
+        .values_list("max_altas_pacientes", flat=True)
+        .first()
+    )
+    if propio is not None:
+        return LimiteAltas(propio, configuracion.horas_ventana, propio=True)
+    return LimiteAltas(configuracion.max_altas, configuracion.horas_ventana)
+
+
+def altas_en_ventana(psicologo, limite=None, ahora=None):
+    """How many new patients the professional added inside the current window."""
+    limite = limite or limite_altas_de(psicologo)
+    ahora = ahora or timezone.now()
+    return AltaPaciente.objects.filter(
+        psicologo_id=psicologo.pk, creada_en__gt=ahora - limite.ventana
+    ).count()
+
+
+def texto_espera(espera):
+    """``timedelta`` -> "en 5 horas" / "en 1 hora" / "en menos de una hora" (rounded up)."""
+    if espera < timedelta(hours=1):
+        return "en menos de una hora"
+    horas = math.ceil(espera / timedelta(hours=1))
+    return f"en {horas} {'hora' if horas == 1 else 'horas'}"
+
+
+def mensaje_limite_altas(limite, libre_en, ahora, correccion=False):
+    """Message for the professional: the maximum and when they can add again.
+
+    ``correccion``: for "Corregir el mail" (it invites another address, so
+    it counts as a new patient).
+    """
+    horas = f"{limite.horas} {'hora' if limite.horas == 1 else 'horas'}"
+    espera = texto_espera(libre_en - ahora)
+    if correccion:
+        return (
+            f"Llegaste al máximo de {limite.maximo} pacientes nuevos en {horas} "
+            f"(corregir un mail cuenta como un paciente nuevo). Vas a poder "
+            f"corregirlo {espera}."
+        )
+    return (
+        f"Llegaste al máximo de {limite.maximo} pacientes nuevos en {horas}. "
+        f"Vas a poder agregar más {espera}."
+    )
+
+
+def bloqueo_limite_altas(psicologo, ahora=None, correccion=False):
+    """``None`` if the professional can add one more patient now, else the message.
+
+    The time left is when enough of the altas inside the window leave it to
+    get back under the maximum (with as many altas as the maximum, when the
+    oldest one leaves; more if the administrator lowered it).
+    """
+    ahora = ahora or timezone.now()
+    limite = limite_altas_de(psicologo)
+    en_ventana = list(
+        AltaPaciente.objects.filter(
+            psicologo_id=psicologo.pk, creada_en__gt=ahora - limite.ventana
+        )
+        .order_by("creada_en")
+        .values_list("creada_en", flat=True)
+    )
+    if len(en_ventana) < limite.maximo:
+        return None
+    # Tienen que salir de la ventana len - maximo + 1 altas (las más viejas).
+    libre_en = en_ventana[len(en_ventana) - limite.maximo] + limite.ventana
+    return mensaje_limite_altas(limite, libre_en, ahora, correccion)
+
+
+def exigir_limite_altas(psicologo, ahora=None, correccion=False):
+    """Raise ``LimiteAltasAlcanzado`` if the professional cannot add one more now.
+
+    Call it under the psychologist's lock (``select_for_update``) right
+    before creating the account, together with ``exigir_cupo_paciente``, and
+    log the alta with ``registrar_alta`` in the same transaction.
+    """
+    mensaje = bloqueo_limite_altas(psicologo, ahora, correccion)
+    if mensaje is not None:
+        raise LimiteAltasAlcanzado(mensaje)
+
+
+def registrar_alta(psicologo, ahora=None):
+    """Log one alta of the professional and delete their entries outside any window."""
+    ahora = ahora or timezone.now()
+    AltaPaciente.objects.filter(
+        psicologo_id=psicologo.pk,
+        creada_en__lte=ahora - timedelta(hours=HORAS_VENTANA_ALTAS_TOPE),
+    ).delete()
+    return AltaPaciente.objects.create(psicologo_id=psicologo.pk, creada_en=ahora)
 
 
 def uso_prueba_gratis(psicologo):

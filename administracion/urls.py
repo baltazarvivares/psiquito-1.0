@@ -10,6 +10,7 @@ urlpatterns = [
     path("", views.usuarios, name="usuarios"),
     path("entrar/", views.EntrarView.as_view(), name="entrar"),
     path("salir/", views.SalirView.as_view(), name="salir"),
+    path("configuracion/", views.configuracion, name="configuracion"),
     path("<int:pk>/", views.profesional, name="profesional"),
     path("<int:pk>/extender-prueba/", views.extender_prueba, name="extender_prueba"),
     path("<int:pk>/dar-pro/", views.dar_pro, name="dar_pro"),
@@ -17,4 +18,8 @@ urlpatterns = [
     path("<int:pk>/quitar-beneficio/", views.quitar_beneficio, name="quitar_beneficio"),
     path("<int:pk>/fijar-comision/", views.fijar_comision, name="fijar_comision"),
     path("<int:pk>/quitar-comision/", views.quitar_comision, name="quitar_comision"),
+    path("<int:pk>/limite-altas/", views.fijar_limite_altas, name="fijar_limite_altas"),
+    path(
+        "<int:pk>/quitar-limite-altas/", views.quitar_limite_altas, name="quitar_limite_altas"
+    ),
 ]

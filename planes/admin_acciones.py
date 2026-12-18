@@ -10,6 +10,11 @@ Nada de esto toca Mercado Pago: una suscripción existente se sigue cobrando
 igual (si hay una vigente, el resultado trae ``aviso_mp``). Los cambios valen
 desde ahora: la comisión de pagos ya creados no
 cambia (``pagos.services.crear_pago`` la fija al crear el pago).
+
+El límite de altas de pacientes nuevos también se maneja acá: el propio de
+un profesional (``AjustePlan.max_altas_pacientes``) y el global
+(``ConfiguracionAltas``, ``configurar_limite_altas``: sin profesional, con su
+propio lock de la fila única).
 """
 
 import calendar
@@ -22,7 +27,17 @@ from django.utils import timezone
 
 from turnos.models import Psicologo
 
-from .models import COMISION_PERSONALIZADA_MAXIMA, AccionAdmin, AjustePlan, Suscripcion
+from .models import (
+    COMISION_PERSONALIZADA_MAXIMA,
+    HORAS_VENTANA_ALTAS_MINIMO,
+    HORAS_VENTANA_ALTAS_TOPE,
+    MAX_ALTAS_MINIMO,
+    MAX_ALTAS_TOPE,
+    AccionAdmin,
+    AjustePlan,
+    ConfiguracionAltas,
+    Suscripcion,
+)
 from .services import _en_prueba, suscripcion_vigente_de
 
 # Unidades para extender la prueba.
@@ -108,8 +123,12 @@ def _bloquear(psicologo, crear=True):
 
 
 def _registrar(psicologo, admin, accion, detalle):
+    """Log the action; ``psicologo=None`` for a global change."""
     return AccionAdmin.objects.create(
-        psicologo_id=psicologo.pk, admin=admin, accion=accion, detalle=detalle[:200]
+        psicologo_id=psicologo.pk if psicologo is not None else None,
+        admin=admin,
+        accion=accion,
+        detalle=detalle[:200],
     )
 
 
@@ -268,6 +287,109 @@ def quitar_comision(psicologo, admin):
         )
         aviso = _aviso_mp(psicologo)
     return ResultadoAccion(accion, "Comisión personalizada quitada: vuelve a la del plan.", aviso)
+
+
+def max_altas_valido(maximo):
+    """Whether ``maximo`` is a valid maximum of new patients (1 to 500)."""
+    return isinstance(maximo, int) and MAX_ALTAS_MINIMO <= maximo <= MAX_ALTAS_TOPE
+
+
+def horas_ventana_validas(horas):
+    """Whether ``horas`` is a valid window for the limit of new patients (1 to 720)."""
+    return isinstance(horas, int) and HORAS_VENTANA_ALTAS_MINIMO <= horas <= HORAS_VENTANA_ALTAS_TOPE
+
+
+MENSAJE_MAX_ALTAS_INVALIDO = (
+    f"El máximo tiene que ser un número entero entre {MAX_ALTAS_MINIMO} y {MAX_ALTAS_TOPE}."
+)
+MENSAJE_HORAS_ALTAS_INVALIDAS = (
+    f"Las horas tienen que ser un número entero entre {HORAS_VENTANA_ALTAS_MINIMO} y "
+    f"{HORAS_VENTANA_ALTAS_TOPE}."
+)
+
+
+def _texto_limite(maximo, horas):
+    """``(20, 24)`` -> ``"20 altas cada 24 horas"``."""
+    return (
+        f"{maximo} {'alta' if maximo == 1 else 'altas'} cada {horas} "
+        f"{'hora' if horas == 1 else 'horas'}"
+    )
+
+
+def fijar_limite_altas(psicologo, maximo, admin):
+    """Give the psychologist their own maximum of new patients (1 to 500), from now on.
+
+    The window stays the global one. Altas already made keep counting.
+    """
+    if not max_altas_valido(maximo):
+        raise AccionNoAplicable(MENSAJE_MAX_ALTAS_INVALIDO)
+    with transaction.atomic():
+        ajuste = _bloquear(psicologo)
+        anterior = ajuste.max_altas_pacientes
+        ajuste.max_altas_pacientes = maximo
+        ajuste.save(update_fields=["max_altas_pacientes", "actualizado_en"])
+        detalle = f"Máximo propio {maximo}" + (
+            f" (era {anterior})" if anterior is not None else " (era el global)"
+        )
+        accion = _registrar(psicologo, admin, AccionAdmin.ACCION_FIJAR_LIMITE_ALTAS, detalle)
+    return ResultadoAccion(
+        accion,
+        f"Límite de altas propio fijado: hasta {maximo} pacientes nuevos en la ventana global.",
+    )
+
+
+def quitar_limite_altas(psicologo, admin):
+    """Remove the psychologist's own maximum of new patients: the global one applies again."""
+    with transaction.atomic():
+        ajuste = _bloquear(psicologo, crear=False)
+        if ajuste is None or ajuste.max_altas_pacientes is None:
+            raise AccionNoAplicable("No tiene un límite de altas propio: no se cambió nada.")
+        anterior = ajuste.max_altas_pacientes
+        ajuste.max_altas_pacientes = None
+        ajuste.save(update_fields=["max_altas_pacientes", "actualizado_en"])
+        accion = _registrar(
+            psicologo, admin, AccionAdmin.ACCION_QUITAR_LIMITE_ALTAS,
+            f"Vuelve al global (era {anterior})",
+        )
+    return ResultadoAccion(accion, "Límite de altas propio quitado: vuelve al global.")
+
+
+def configurar_limite_altas(maximo, horas, admin):
+    """Set the global limit of new patients: ``maximo`` (1 to 500) every ``horas`` (1 to 720).
+
+    Single row ``ConfiguracionAltas`` (created with the defaults if it does
+    not exist), locked while it changes. Logged as an ``AccionAdmin``
+    without psychologist. Unchanged values: ``AccionNoAplicable``.
+    """
+    if not max_altas_valido(maximo):
+        raise AccionNoAplicable(MENSAJE_MAX_ALTAS_INVALIDO)
+    if not horas_ventana_validas(horas):
+        raise AccionNoAplicable(MENSAJE_HORAS_ALTAS_INVALIDAS)
+    with transaction.atomic():
+        ConfiguracionAltas.objects.get_or_create(pk=ConfiguracionAltas.PK_UNICA)
+        configuracion = ConfiguracionAltas.objects.select_for_update().get(
+            pk=ConfiguracionAltas.PK_UNICA
+        )
+        anterior = _texto_limite(configuracion.max_altas, configuracion.horas_ventana)
+        if (configuracion.max_altas, configuracion.horas_ventana) == (maximo, horas):
+            raise AccionNoAplicable(f"Ya es de {anterior}: no se cambió nada.")
+        configuracion.max_altas = maximo
+        configuracion.horas_ventana = horas
+        configuracion.save(update_fields=["max_altas", "horas_ventana", "actualizado_en"])
+        nuevo = _texto_limite(maximo, horas)
+        accion = _registrar(
+            None, admin, AccionAdmin.ACCION_CONFIGURAR_ALTAS, f"{nuevo} (era {anterior})"
+        )
+    return ResultadoAccion(accion, f"Límite global de altas: {nuevo}.")
+
+
+def historial_global(limite=50):
+    """The latest ``limite`` global changes (without psychologist), with the admin's email."""
+    return list(
+        AccionAdmin.objects.filter(psicologo__isnull=True)
+        .select_related("admin")
+        .only("accion", "detalle", "creado_en", "admin__email")[:limite]
+    )
 
 
 def historial(psicologo, limite=50):

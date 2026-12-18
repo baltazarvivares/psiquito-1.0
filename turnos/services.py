@@ -10,7 +10,17 @@ from decimal import Decimal
 from django.conf import settings
 from django.core import signing
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Exists, F, OuterRef, Q, Subquery
+from django.contrib.auth.hashers import UNUSABLE_PASSWORD_PREFIX
+from django.db.models import (
+    BooleanField,
+    Count,
+    Exists,
+    ExpressionWrapper,
+    F,
+    OuterRef,
+    Q,
+    Subquery,
+)
 from django.urls import reverse
 from django.utils.crypto import get_random_string
 from django.utils.text import slugify
@@ -28,6 +38,7 @@ from .models import (
     Paciente,
     Persona,
     Psicologo,
+    ReenvioInvitacion,
     Serie,
     Turno,
     clave_matricula,
@@ -59,8 +70,11 @@ from pagos.services import (
 )
 from planes.services import (
     MENSAJE_SIN_CUPO_PACIENTE,
+    LimiteAltasAlcanzado,  # noqa: F401 (re-exportada para las vistas)
     exigir_cupo_paciente,
+    exigir_limite_altas,
     puede_agregar_paciente,
+    registrar_alta,
 )
 
 
@@ -764,8 +778,19 @@ def _crear_paciente(
     raise CuentaExistente("No se pudo crear la cuenta. Intentá nuevamente.")
 
 
-def _crear_paciente_nuevo(psicologo, datos_paciente):
-    """Create the patient account of a staff appointment; never reuse one.
+def _crear_paciente_nuevo(psicologo, datos_paciente, ahora=None):
+    """Create a NEW patient account for the professional; never reuse one.
+
+    The only way the professional creates accounts: "Agregar paciente", an
+    appointment and a series with a new patient. Call it inside
+    ``transaction.atomic`` with the psychologist's row already locked
+    (``select_for_update``).
+
+    First the limit of new patients in the window (``LimiteAltasAlcanzado``,
+    checked before looking up the email, so a professional at the limit
+    learns nothing about which emails have an account); the alta is logged
+    (``registrar_alta``) in the same transaction, so it is rolled back with
+    the account if anything later fails.
 
     Existing patients are chosen explicitly (``paciente=``), never resolved
     by email, so an email that already has an account is always rejected: a
@@ -776,17 +801,21 @@ def _crear_paciente_nuevo(psicologo, datos_paciente):
     (Anonymous public bookings never create accounts here: see
     ``reservar_turno_publico``.)
     """
+    ahora = ahora or timezone.now()
+    exigir_limite_altas(psicologo, ahora)
     email = normalizar_email(datos_paciente["email"])
     if psicologo.pacientes.filter(email__iexact=email).exists():
         raise CuentaExistente(MENSAJE_PACIENTE_YA_EN_CARTERA)
     if existe_cuenta_con_email(email):
         raise CuentaExistente(MENSAJE_EMAIL_YA_REGISTRADO)
-    return _crear_paciente(
+    paciente = _crear_paciente(
         datos_paciente,
         email,
         mensaje_email_existente=MENSAJE_EMAIL_YA_REGISTRADO,
         con_contrasena=False,
     )
+    registrar_alta(psicologo, ahora)
+    return paciente
 
 
 def guardar_turno_con_paciente(
@@ -808,7 +837,8 @@ def guardar_turno_con_paciente(
       still be in the roster under the lock, else ``PacienteFueraDeCartera``;
       otherwise (patient booking for themselves) it joins the roster.
     - ``datos_paciente``: data of a NEW patient, whose account is created
-      (see ``_crear_paciente_nuevo``; staff only).
+      (see ``_crear_paciente_nuevo``; staff only). It counts for the limit
+      of new patients: ``LimiteAltasAlcanzado`` and nothing is created.
 
     Editing (``instancia``) without any of them keeps the current patient.
     An edited appointment is returned with ``estado_anterior``: its status
@@ -3028,8 +3058,9 @@ def crear_serie(
     ``TurnoNoDisponible`` is raised. Dates that cannot be planned
     (``planificar_serie``'s ``ValueError``) raise ``SerieInvalida``. A
     patient not yet in the roster needs room in the plan
-    (``LimitePacientesAlcanzado``). No email is sent here (see
-    ``notificaciones.avisar_serie_agendada``).
+    (``LimitePacientesAlcanzado``); a NEW account also counts for the limit
+    of new patients (``LimiteAltasAlcanzado``, see ``_crear_paciente_nuevo``).
+    No email is sent here (see ``notificaciones.avisar_serie_agendada``).
     """
     if paciente is None and datos_paciente is None:
         raise ValueError("Se requiere un paciente o sus datos.")
@@ -3058,8 +3089,9 @@ def crear_serie(
         borrar_retenciones_vencidas(psicologo, ahora)
         paciente_nuevo = paciente is None
         if paciente_nuevo:
-            paciente = _crear_paciente_nuevo(psicologo, datos_paciente)
-            # The plan's limit (the new account is rolled back with it).
+            # Limit of new patients and the alta: inside _crear_paciente_nuevo.
+            paciente = _crear_paciente_nuevo(psicologo, datos_paciente, ahora)
+            # The plan's limit (the new account and its alta are rolled back with it).
             exigir_cupo_paciente(psicologo, paciente)
             psicologo.pacientes.add(paciente)
         elif not psicologo.pacientes.filter(pk=paciente.pk).exists():
@@ -3829,25 +3861,218 @@ def asignar_obra_social_paciente(psicologo, paciente, obra_social):
     return ficha
 
 
-def agregar_paciente_nuevo(psicologo, datos_paciente, obra_social=None):
+def agregar_paciente_nuevo(psicologo, datos_paciente, obra_social=None, ahora=None):
     """Create a NEW patient account and add it to the psychologist's roster.
 
     The "Agregar paciente" of the patients page: no appointment is booked.
     Same rules as a staff appointment with a new patient
-    (``_crear_paciente_nuevo``): an email that already has an account is
-    rejected (``CuentaExistente``) and the account has no usable password.
-    Under the psychologist's lock, the plan must have room for one more
-    patient (``LimitePacientesAlcanzado``). ``obra_social`` (one of the
-    psychologist's own, optional) labels the patient; if it was deleted
-    meanwhile, ``ObraSocialNoDisponible`` and nothing is created.
+    (``_crear_paciente_nuevo``): an email (or DNI) that already has an
+    account is rejected (``CuentaExistente``) and the account has no usable
+    password. Under the psychologist's lock, the plan must have room for one
+    more patient (``LimitePacientesAlcanzado``) and the professional must be
+    under their limit of new patients in the window
+    (``LimiteAltasAlcanzado``); the alta is logged (``registrar_alta``) in
+    the same transaction. ``obra_social`` (one of the psychologist's own,
+    optional) labels the patient; if it was deleted meanwhile,
+    ``ObraSocialNoDisponible`` and nothing is created. No email is sent here
+    (``notificaciones.avisar_paciente_agregado``).
     """
+    ahora = ahora or timezone.now()
     with transaction.atomic():
         psicologo = Psicologo.objects.select_for_update().get(pk=psicologo.pk)
         exigir_cupo_paciente(psicologo)
-        paciente = _crear_paciente_nuevo(psicologo, datos_paciente)
+        # Límite de altas y registro del alta: dentro de _crear_paciente_nuevo.
+        paciente = _crear_paciente_nuevo(psicologo, datos_paciente, ahora)
         psicologo.pacientes.add(paciente)
         if obra_social is not None:
             asignar_obra_social_paciente(psicologo, paciente, obra_social)
+        _marcar_invitacion(psicologo, paciente, ahora)
+    return paciente
+
+
+# Espera mínima entre dos invitaciones (mail para crear la contraseña) del
+# mismo profesional al mismo paciente ("Reenviar invitación").
+ESPERA_REENVIO_INVITACION = timedelta(minutes=10)
+# Tope total de reenvíos por profesional (a cualquier paciente) en una
+# ventana móvil: frena el uso de "Reenviar invitación" para mandar muchos
+# mails. Aparte de la espera por paciente; no cuenta para el límite de altas.
+MAX_REENVIOS_INVITACION = 30
+VENTANA_REENVIOS_INVITACION = timedelta(hours=1)
+MENSAJE_INVITACION_NO_APLICA = (
+    "Este paciente ya creó su contraseña: puede entrar con su mail. Si la "
+    "olvidó, que use \"Olvidé mi contraseña\"."
+)
+# Una sola respuesta para cualquier motivo (ya usó la cuenta, la usa con otro
+# profesional...): no revela nada más de la cuenta.
+MENSAJE_EMAIL_NO_CORREGIBLE = (
+    "No se puede corregir el mail de esta cuenta: solo se puede mientras el "
+    "paciente no la haya empezado a usar."
+)
+MENSAJE_EMAIL_IGUAL = "Ese ya es el mail del paciente."
+
+
+class InvitacionNoDisponible(Exception):
+    """The invitation cannot be sent (or the email corrected) now (message for the professional)."""
+
+
+def _marcar_invitacion(psicologo, paciente, ahora):
+    """Remember when the professional last invited the patient (their ``FichaPaciente``)."""
+    FichaPaciente.objects.filter(pk=_ficha_paciente(psicologo, paciente).pk).update(
+        invitacion_enviada_en=ahora
+    )
+
+
+def _paciente_de_cartera_bloqueado(psicologo, paciente):
+    """Lock the psychologist, then the patient (in this order); the patient must be in the roster.
+
+    Call inside ``transaction.atomic``. Returns ``(psicologo, paciente)``
+    fresh from the database.
+    """
+    psicologo = Psicologo.objects.select_for_update().get(pk=psicologo.pk)
+    if not psicologo.pacientes.filter(pk=paciente.pk).exists():
+        raise PacienteFueraDeCartera(MENSAJE_PACIENTE_AJENO)
+    paciente = Paciente.objects.select_for_update().get(pk=paciente.pk)
+    return psicologo, paciente
+
+
+def texto_minutos(espera):
+    """``timedelta`` -> "1 minuto" / "N minutos" (rounded up, at least 1)."""
+    minutos = max(1, -(-int(espera.total_seconds()) // 60))
+    return f"{minutos} {'minuto' if minutos == 1 else 'minutos'}"
+
+
+def _exigir_tope_reenvios(psicologo, ahora):
+    """Raise ``InvitacionNoDisponible`` if the professional used up the resends of the window.
+
+    At most ``MAX_REENVIOS_INVITACION`` in ``VENTANA_REENVIOS_INVITACION``
+    (moving). The message says when the next one is allowed (when enough of
+    the resends inside the window leave it). Call it under the
+    psychologist's lock.
+    """
+    en_ventana = list(
+        ReenvioInvitacion.objects.filter(
+            psicologo_id=psicologo.pk, enviado_en__gt=ahora - VENTANA_REENVIOS_INVITACION
+        )
+        .order_by("enviado_en")
+        .values_list("enviado_en", flat=True)
+    )
+    if len(en_ventana) < MAX_REENVIOS_INVITACION:
+        return
+    libre_en = (
+        en_ventana[len(en_ventana) - MAX_REENVIOS_INVITACION] + VENTANA_REENVIOS_INVITACION
+    )
+    raise InvitacionNoDisponible(
+        f"Llegaste al máximo de {MAX_REENVIOS_INVITACION} reenvíos de invitación por "
+        f"hora. Vas a poder reenviar otra en {texto_minutos(libre_en - ahora)}."
+    )
+
+
+def _registrar_reenvio(psicologo, ahora):
+    """Log one resend and delete the professional's resends outside the window."""
+    ReenvioInvitacion.objects.filter(
+        psicologo_id=psicologo.pk, enviado_en__lte=ahora - VENTANA_REENVIOS_INVITACION
+    ).delete()
+    ReenvioInvitacion.objects.create(psicologo_id=psicologo.pk, enviado_en=ahora)
+
+
+def reenviar_invitacion_paciente(psicologo, paciente, ahora=None):
+    """Allow a new invitation email (link to create the password) to a roster patient.
+
+    Only while the account has no usable password
+    (``MENSAJE_INVITACION_NO_APLICA``) and at least
+    ``ESPERA_REENVIO_INVITACION`` after the previous invitation of the same
+    professional (``InvitacionNoDisponible``), and while the professional
+    has not used up their resends of the window (``_exigir_tope_reenvios``,
+    also ``InvitacionNoDisponible``). Not in the roster:
+    ``PacienteFueraDeCartera``. Does not count for the limit of new
+    patients (it logs a ``ReenvioInvitacion``, not an ``AltaPaciente``).
+    Returns the patient; the caller sends the email
+    (``notificaciones.avisar_paciente_agregado``).
+    """
+    ahora = ahora or timezone.now()
+    with transaction.atomic():
+        psicologo, paciente = _paciente_de_cartera_bloqueado(psicologo, paciente)
+        if paciente.has_usable_password():
+            raise InvitacionNoDisponible(MENSAJE_INVITACION_NO_APLICA)
+        ficha = _ficha_paciente(psicologo, paciente)
+        anterior = ficha.invitacion_enviada_en
+        if anterior is not None and ahora < anterior + ESPERA_REENVIO_INVITACION:
+            falta = anterior + ESPERA_REENVIO_INVITACION - ahora
+            raise InvitacionNoDisponible(
+                "Ya le enviamos una invitación hace poco. Vas a poder reenviarla "
+                f"en {texto_minutos(falta)}."
+            )
+        _exigir_tope_reenvios(psicologo, ahora)
+        _registrar_reenvio(psicologo, ahora)
+        _marcar_invitacion(psicologo, paciente, ahora)
+    return paciente
+
+
+def email_corregible(psicologo, paciente):
+    """Whether the professional may correct the patient's email (read under the locks).
+
+    Only an account that was never used: no usable password, never logged
+    in, and no other professional has them in their roster or has real
+    appointments with them.
+    """
+    if paciente.has_usable_password() or paciente.last_login is not None:
+        return False
+    otros = Psicologo.pacientes.through.objects.filter(paciente_id=paciente.pk).exclude(
+        psicologo_id=psicologo.pk
+    )
+    if otros.exists():
+        return False
+    return not turnos_reales().filter(paciente_id=paciente.pk).exclude(
+        psicologo_id=psicologo.pk
+    ).exists()
+
+
+def corregir_email_paciente(psicologo, paciente, email_nuevo, ahora=None):
+    """Correct the email of a roster patient whose account was never used.
+
+    Conditions in ``email_corregible`` (else ``InvitacionNoDisponible`` with
+    one generic message). The new email follows the "Agregar paciente"
+    rules: one of the roster's -> ``MENSAJE_PACIENTE_YA_EN_CARTERA``, any
+    other account -> ``MENSAJE_EMAIL_YA_REGISTRADO`` (``CuentaExistente``,
+    also if another request takes it meanwhile). It invites a new address,
+    so it counts for the limit of new patients (``LimiteAltasAlcanzado``)
+    and logs an alta. The internal username is regenerated from the new
+    email (the mistyped one is not kept). The old invitation link stops
+    working (Django's token depends on the email). Returns the patient; the
+    caller sends the invitation to the new email.
+    """
+    ahora = ahora or timezone.now()
+    email = normalizar_email(email_nuevo)
+    with transaction.atomic():
+        psicologo, paciente = _paciente_de_cartera_bloqueado(psicologo, paciente)
+        if not email_corregible(psicologo, paciente):
+            raise InvitacionNoDisponible(MENSAJE_EMAIL_NO_CORREGIBLE)
+        if email == paciente.email:
+            raise InvitacionNoDisponible(MENSAJE_EMAIL_IGUAL)
+        # Antes de buscar el mail (como en _crear_paciente_nuevo): con el
+        # límite agotado no se revela si un mail tiene cuenta.
+        exigir_limite_altas(psicologo, ahora, correccion=True)
+        if psicologo.pacientes.filter(email__iexact=email).exists():
+            raise CuentaExistente(MENSAJE_PACIENTE_YA_EN_CARTERA)
+        if existe_cuenta_con_email(email):
+            raise CuentaExistente(MENSAJE_EMAIL_YA_REGISTRADO)
+        for _intento in range(3):
+            paciente.email = email
+            paciente.username = username_para_email(email)
+            try:
+                with transaction.atomic():
+                    paciente.save(update_fields=["email", "username"])
+            except IntegrityError as exc:
+                if Persona.objects.filter(email__iexact=email).exclude(pk=paciente.pk).exists():
+                    raise CuentaExistente(MENSAJE_EMAIL_YA_REGISTRADO) from exc
+                if Persona.objects.filter(username__iexact=paciente.username).exists():
+                    continue  # Username tomado en paralelo: otro.
+                raise
+            break
+        else:
+            raise CuentaExistente("No se pudo corregir el mail. Intentá nuevamente.")
+        registrar_alta(psicologo, ahora)
+        _marcar_invitacion(psicologo, paciente, ahora)
     return paciente
 
 
@@ -3874,8 +4099,9 @@ def listar_pacientes_psicologo(psicologo, obra_social="", busqueda=""):
 
     ``obra_social``: ``""`` (all), ``FILTRO_SIN_OBRA_SOCIAL`` or the id of
     one of the psychologist's health insurances (anything else is ignored).
-    Each patient gets ``obra_social_id_ficha`` / ``obra_social_nombre`` and
-    ``en_cartera`` (annotated: no extra query per patient).
+    Each patient gets ``obra_social_id_ficha`` / ``obra_social_nombre``,
+    ``en_cartera`` and ``sin_contrasena`` (no usable password yet: they can
+    be sent the invitation again) annotated: no extra query per patient.
     """
     ficha = FichaPaciente.objects.filter(
         psicologo_id=psicologo.pk, paciente_id=OuterRef("pk")
@@ -3888,6 +4114,9 @@ def listar_pacientes_psicologo(psicologo, obra_social="", busqueda=""):
         obra_social_nombre=Subquery(ficha.values("obra_social__nombre")[:1]),
         # False: quitado de la cartera, se lista por sus turnos pasados.
         en_cartera=Exists(en_cartera),
+        sin_contrasena=ExpressionWrapper(
+            Q(password__startswith=UNUSABLE_PASSWORD_PREFIX), output_field=BooleanField()
+        ),
     )
 
     obra_social_filtrada = None

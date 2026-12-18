@@ -10151,10 +10151,16 @@ class AgregarPacienteDesdePacientesTests(_PsicologoYPacienteMixin, TestCase):
     def test_respeta_el_limite_del_plan(self):
         self.psicologo.pacientes.add(self.paciente)
         self.client.force_login(self.psicologo)
-        response = self.client.post(self.url, self._datos())
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url, self._datos())
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "plan Gratis permite hasta 1 pacientes")
         self.assertFalse(Paciente.objects.filter(email="nora.nueva@example.com").exists())
+        # Nada a medias: ni ficha, ni vínculo, ni alta registrada, ni mail.
+        self.assertEqual(self.psicologo.pacientes.count(), 1)
+        self.assertFalse(FichaPaciente.objects.filter(psicologo=self.psicologo).exists())
+        self.assertFalse(AltaPaciente.objects.exists())
+        self.assertEqual(mail.outbox, [])
 
     def test_solo_psicologos(self):
         self.client.force_login(self.paciente)
@@ -10169,3 +10175,827 @@ class AgregarPacienteDesdePacientesTests(_PsicologoYPacienteMixin, TestCase):
         self.assertTrue(
             ObraSocialProfesional.objects.filter(psicologo=self.psicologo, nombre="IOMA").exists()
         )
+
+
+# ---------------------------------------------------------------------------
+# Cierre de "Agregar paciente": link del mail, fallas, límite de altas,
+# reenvío de la invitación y corrección del mail.
+# ---------------------------------------------------------------------------
+
+from django.contrib.auth.tokens import default_token_generator  # noqa: E402
+
+from planes.models import AjustePlan, ConfiguracionAltas  # noqa: E402
+from planes import services as planes_services  # noqa: E402
+
+from .models import AltaPaciente  # noqa: E402
+
+
+class _AltaPacienteMixin(_PsicologoYPacienteMixin):
+    def setUp(self):
+        self._crear_actores()
+        self.url = reverse("turnos:pacientes")
+        self.ahora = timezone.now()
+
+    def _datos(self, numero=0, **extra):
+        return {
+            "paciente-email": f"nueva{numero}@example.com",
+            "paciente-nombre": "Nora",
+            "paciente-apellido": f"Nueva{numero}",
+            "paciente-telefono": "1177778888",
+            "paciente-dni": f"4040{numero:04d}",
+            "accion": "agregar_paciente",
+            "next": self.url,
+            **extra,
+        }
+
+    def _datos_servicio(self, numero=0):
+        return {
+            "email": f"nueva{numero}@example.com",
+            "nombre": "Nora",
+            "apellido": f"Nueva{numero}",
+            "telefono": "1177778888",
+            "dni": f"4040{numero:04d}",
+        }
+
+    def _altas(self, *hace, psicologo=None):
+        """One ``AltaPaciente`` for each ``timedelta`` ago."""
+        for delta in hace:
+            AltaPaciente.objects.create(
+                psicologo=psicologo or self.psicologo, creada_en=self.ahora - delta
+            )
+
+    def _agregar(self, numero=0, ahora=None):
+        return services_mod.agregar_paciente_nuevo(
+            self.psicologo, self._datos_servicio(numero), ahora=ahora or self.ahora
+        )
+
+
+@override_settings(SITE_URL=SITE_URL_TEST)
+class AgregarPacienteCierreTests(_AltaPacienteMixin, TestCase):
+    """Link del mail, mensajes, fallas y accesibilidad del panel."""
+
+    def test_el_link_del_mail_define_la_contrasena_una_sola_vez(self):
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(self.url, self._datos())
+        self.assertEqual(len(mail.outbox), 1)
+        cuerpo = mail.outbox[0].body
+        self.assertIn("El link vale por 3 días", cuerpo)
+        link = next(l for l in LINK_RE.findall(cuerpo) if "/confirmar/" in l)
+        self.assertTrue(link.startswith(SITE_URL_TEST + "/"))
+
+        self.client.logout()
+        confirmar = self.client.get(urlsplit(link).path, follow=True)
+        self.assertTrue(confirmar.context["validlink"])
+        respuesta = self.client.post(
+            confirmar.request["PATH_INFO"],
+            {"new_password1": CLAVE_NUEVA, "new_password2": CLAVE_NUEVA},
+        )
+        self.assertRedirects(respuesta, reverse("usuarios:password_reset_complete"))
+        paciente = Paciente.objects.get(email="nueva0@example.com")
+        self.assertTrue(paciente.check_password(CLAVE_NUEVA))
+        self.assertTrue(self.client.login(email="nueva0@example.com", password=CLAVE_NUEVA))
+        self.client.logout()
+        otra_vez = self.client.get(urlsplit(link).path, follow=True)
+        self.assertFalse(otra_vez.context["validlink"])
+
+    @override_settings(PASSWORD_RESET_TIMEOUT=3600)
+    def test_la_vigencia_del_link_sale_del_setting(self):
+        from .notificaciones import texto_vigencia_link
+
+        self.assertEqual(texto_vigencia_link(), "1 hora")
+        with override_settings(PASSWORD_RESET_TIMEOUT=86400):
+            self.assertEqual(texto_vigencia_link(), "1 día")
+        with override_settings(PASSWORD_RESET_TIMEOUT=7200):
+            self.assertEqual(texto_vigencia_link(), "2 horas")
+        with override_settings(PASSWORD_RESET_TIMEOUT=90 * 60):
+            self.assertEqual(texto_vigencia_link(), "90 minutos")
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(self.url, self._datos())
+        self.assertIn("El link vale por 1 hora", mail.outbox[0].body)
+
+    def test_mensaje_de_exito_no_promete_la_entrega(self):
+        self.client.force_login(self.psicologo)
+        response = self.client.post(self.url, self._datos(), follow=True)
+        texto = " ".join(str(m) for m in response.context["messages"])
+        self.assertIn("Si el mail nueva0@example.com es correcto, le va a llegar un link", texto)
+        self.assertNotIn("Le enviamos", texto)
+
+    def test_dni_duplicado_no_crea_nada(self):
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.url, self._datos(**{"paciente-dni": "51.000.004"})
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Ya existe una cuenta con ese DNI.")
+        self.assertFalse(Persona.objects.filter(email="nueva0@example.com").exists())
+        self.assertFalse(AltaPaciente.objects.exists())
+        self.assertEqual(mail.outbox, [])
+
+    def test_fallo_smtp_el_alta_persiste(self):
+        self.client.force_login(self.psicologo)
+        with mock.patch.object(
+            EmailMultiAlternatives, "send", side_effect=SMTPException("caído")
+        ), self.assertLogs("turnos", level="ERROR"):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(self.url, self._datos())
+        self.assertRedirects(response, self.url)
+        paciente = Paciente.objects.get(email="nueva0@example.com")
+        self.assertTrue(self.psicologo.pacientes.filter(pk=paciente.pk).exists())
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 1)
+
+    def test_error_de_formulario_no_manda_mail(self):
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.url, self._datos(**{"paciente-email": "no-es-un-mail"})
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("email", response.context["form_paciente"].errors)
+        self.assertEqual(mail.outbox, [])
+        self.assertFalse(AltaPaciente.objects.exists())
+
+    def test_next_externo_vuelve_a_pacientes(self):
+        self.client.force_login(self.psicologo)
+        response = self.client.post(
+            self.url, self._datos(next="https://evil.example.com/robar")
+        )
+        self.assertRedirects(response, self.url)
+
+    def test_carrera_integrity_error_es_cuenta_existente(self):
+        """Otra request crea la cuenta entre el chequeo y el INSERT."""
+        self.client.force_login(self.psicologo)
+        with mock.patch.object(
+            services_mod, "existe_cuenta_con_email", return_value=False
+        ), self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.url, self._datos(**{"paciente-email": self.paciente_ajeno.email})
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Ese mail ya tiene una cuenta en Psiquito")
+        self.assertFalse(self.psicologo.pacientes.filter(pk=self.paciente_ajeno.pk).exists())
+        self.assertFalse(AltaPaciente.objects.exists())
+        self.assertEqual(mail.outbox, [])
+
+    def test_carrera_en_el_servicio(self):
+        with mock.patch.object(services_mod, "existe_cuenta_con_email", return_value=False):
+            datos = {**self._datos_servicio(), "email": self.paciente_ajeno.email}
+            with self.assertRaises(services_mod.CuentaExistente):
+                services_mod.agregar_paciente_nuevo(self.psicologo, datos)
+
+    def test_boton_y_errores_accesibles(self):
+        self.client.force_login(self.psicologo)
+        response = self.client.get(self.url)
+        self.assertContains(response, 'aria-controls="agregar-paciente"')
+        self.assertNotContains(response, "agregar-paciente-bloqueo")
+        # Error general (del servicio): el panel abierto y los errores como
+        # lista del sistema, sin repetir el aviso previo.
+        self._altas(*[timedelta(hours=19)] * 20)
+        response = self.client.post(self.url, self._datos())
+        self.assertContains(response, '<details class="create-panel" id="agregar-paciente" open>')
+        self.assertRegex(
+            response.content.decode(),
+            r'<div class="form-errors" role="alert" tabindex="-1">\s*<ul>\s*<li>Llegaste al máximo',
+        )
+        self.assertNotContains(response, "agregar-paciente-bloqueo")
+
+    @override_settings(PLAN_GRATIS_MAX_PACIENTES=1)
+    def test_panel_avisa_el_cupo_agotado_antes_de_completar(self):
+        self.client.force_login(self.psicologo)
+        response = self.client.get(self.url)
+        self.assertContains(response, 'id="agregar-paciente-bloqueo"')
+        self.assertContains(response, "plan Gratis permite hasta 1 pacientes")
+        self.assertContains(response, "Ahora no podés agregar pacientes nuevos")
+
+    def test_panel_avisa_el_limite_de_altas_antes_de_completar(self):
+        self._altas(*[timedelta(hours=19)] * 20)
+        self.client.force_login(self.psicologo)
+        response = self.client.get(self.url)
+        self.assertContains(response, 'id="agregar-paciente-bloqueo"')
+        self.assertContains(
+            response,
+            "Llegaste al máximo de 20 pacientes nuevos en 24 horas. Vas a poder "
+            "agregar más en 5 horas.",
+        )
+
+
+@override_settings(PLAN_GRATIS_MAX_PACIENTES=1000)
+class LimiteAltasPacientesTests(_AltaPacienteMixin, TestCase):
+    """Máximo de pacientes nuevos por profesional en una ventana móvil."""
+
+    def test_por_defecto_20_en_24_horas(self):
+        limite = planes_services.limite_altas_de(self.psicologo)
+        self.assertEqual((limite.maximo, limite.horas, limite.propio), (20, 24, False))
+
+    def test_20_entran_y_la_21_se_rechaza_sin_crear_ni_mandar_nada(self):
+        self.client.force_login(self.psicologo)
+        for numero in range(20):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(self.url, self._datos(numero))
+            self.assertRedirects(response, self.url)
+        self.assertEqual(len(mail.outbox), 20)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url, self._datos(20))
+        self.assertEqual(response.status_code, 200)
+        # Recién creadas: la más vieja sale de la ventana en 24 horas.
+        self.assertContains(
+            response,
+            "Llegaste al máximo de 20 pacientes nuevos en 24 horas. Vas a poder "
+            "agregar más en 24 horas.",
+        )
+        self.assertFalse(Persona.objects.filter(email="nueva20@example.com").exists())
+        self.assertEqual(len(mail.outbox), 20)
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 20)
+
+    def test_horas_restantes_redondeadas_hacia_arriba(self):
+        self._altas(timedelta(hours=19, minutes=30), *[timedelta(hours=1)] * 19)
+        with self.assertRaisesMessage(
+            planes_services.LimiteAltasAlcanzado, "Vas a poder agregar más en 5 horas."
+        ):
+            self._agregar()
+        AltaPaciente.objects.all().delete()
+        self._altas(timedelta(hours=22, minutes=59), *[timedelta(hours=1)] * 19)
+        with self.assertRaisesMessage(
+            planes_services.LimiteAltasAlcanzado, "Vas a poder agregar más en 2 horas."
+        ):
+            self._agregar()
+        AltaPaciente.objects.all().delete()
+        self._altas(timedelta(hours=23), *[timedelta(hours=1)] * 19)
+        with self.assertRaisesMessage(
+            planes_services.LimiteAltasAlcanzado, "Vas a poder agregar más en 1 hora."
+        ):
+            self._agregar()
+        AltaPaciente.objects.all().delete()
+        self._altas(timedelta(hours=23, minutes=30), *[timedelta(hours=1)] * 19)
+        with self.assertRaisesMessage(
+            planes_services.LimiteAltasAlcanzado,
+            "Vas a poder agregar más en menos de una hora.",
+        ):
+            self._agregar()
+        self.assertFalse(Persona.objects.filter(email="nueva0@example.com").exists())
+
+    def test_ventana_movil(self):
+        # 19 dentro de la ventana y muchas viejas: entra una más, después no.
+        self._altas(*[timedelta(hours=25)] * 30, *[timedelta(hours=2)] * 19)
+        self._agregar(0)
+        with self.assertRaises(planes_services.LimiteAltasAlcanzado):
+            self._agregar(1)
+        # 23 horas después ya salieron las 19 (tenían 2 horas): hay lugar otra vez.
+        self._agregar(1, ahora=self.ahora + timedelta(hours=23))
+
+    def test_las_quitadas_de_la_cartera_siguen_contando(self):
+        self._altas(*[timedelta(hours=1)] * 19)
+        paciente = self._agregar(0)
+        services_mod.quitar_paciente(self.psicologo, paciente)
+        self.assertFalse(self.psicologo.pacientes.filter(pk=paciente.pk).exists())
+        with self.assertRaises(planes_services.LimiteAltasAlcanzado):
+            self._agregar(1)
+
+    def test_limite_propio_del_profesional(self):
+        AjustePlan.objects.create(psicologo=self.psicologo, max_altas_pacientes=2)
+        limite = planes_services.limite_altas_de(self.psicologo)
+        self.assertEqual((limite.maximo, limite.propio), (2, True))
+        self._agregar(0)
+        self._agregar(1)
+        with self.assertRaisesMessage(
+            planes_services.LimiteAltasAlcanzado, "máximo de 2 pacientes nuevos en 24 horas"
+        ):
+            self._agregar(2)
+        # El otro profesional sigue con el global.
+        self.assertEqual(planes_services.limite_altas_de(self.otro_psicologo).maximo, 20)
+
+    def test_configuracion_global(self):
+        ConfiguracionAltas.objects.create(pk=1, max_altas=1, horas_ventana=48)
+        self._altas(timedelta(hours=30))
+        with self.assertRaisesMessage(
+            planes_services.LimiteAltasAlcanzado,
+            "Llegaste al máximo de 1 pacientes nuevos en 48 horas. Vas a poder agregar "
+            "más en 18 horas.",
+        ):
+            self._agregar()
+
+    def test_maximo_bajado_espera_a_que_salgan_las_necesarias(self):
+        # 5 en la ventana y el máximo bajó a 3: tienen que salir 3 (las 3 más viejas).
+        self._altas(*(timedelta(hours=h) for h in (20, 18, 10, 5, 1)))
+        AjustePlan.objects.create(psicologo=self.psicologo, max_altas_pacientes=3)
+        with self.assertRaisesMessage(
+            planes_services.LimiteAltasAlcanzado, "Vas a poder agregar más en 14 horas."
+        ):
+            self._agregar()
+
+    def test_las_altas_son_por_profesional(self):
+        self._altas(*[timedelta(hours=1)] * 20, psicologo=self.otro_psicologo)
+        self._agregar()
+
+    def test_registrar_alta_borra_las_que_ya_no_pueden_contar(self):
+        self._altas(timedelta(hours=721), timedelta(hours=700))
+        self._altas(timedelta(hours=800), psicologo=self.otro_psicologo)
+        planes_services.registrar_alta(self.psicologo, self.ahora)
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 2)
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.otro_psicologo).count(), 1)
+
+    def test_texto_espera(self):
+        texto = planes_services.texto_espera
+        self.assertEqual(texto(timedelta(minutes=59, seconds=59)), "en menos de una hora")
+        self.assertEqual(texto(timedelta(hours=1)), "en 1 hora")
+        self.assertEqual(texto(timedelta(hours=1, seconds=1)), "en 2 horas")
+        self.assertEqual(texto(timedelta(hours=24)), "en 24 horas")
+
+    def test_el_chequeo_va_bajo_el_lock_del_psicologo(self):
+        with CaptureQueriesContext(connection) as consultas:
+            self._agregar()
+        sql = [c["sql"] for c in consultas]
+        lock = next(i for i, q in enumerate(sql) if "FOR UPDATE" in q)
+        conteo = next(i for i, q in enumerate(sql) if "turnos_altapaciente" in q)
+        self.assertLess(lock, conteo)
+
+
+class ReenviarInvitacionTests(_AltaPacienteMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.nuevo = self._agregar(0, ahora=self.ahora - timedelta(hours=1))
+        self.url_reenviar = reverse("turnos:reenviar_invitacion", args=[self.nuevo.pk])
+
+    def test_reenvia_a_un_paciente_propio_sin_contrasena(self):
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url_reenviar, {"next": self.url}, follow=True)
+        self.assertRedirects(response, self.url)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["nueva0@example.com"])
+        self.assertIn("/recuperar-contrasena/confirmar/", mail.outbox[0].body)
+        texto = " ".join(str(m) for m in response.context["messages"])
+        self.assertIn("Reenviamos la invitación", texto)
+        # No cuenta para el límite de altas.
+        self.assertEqual(AltaPaciente.objects.count(), 1)
+        ficha = FichaPaciente.objects.get(psicologo=self.psicologo, paciente=self.nuevo)
+        self.assertIsNotNone(ficha.invitacion_enviada_en)
+
+    def test_espera_minima_entre_reenvios(self):
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(self.url_reenviar)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url_reenviar, follow=True)
+        self.assertEqual(len(mail.outbox), 1)
+        texto = " ".join(str(m) for m in response.context["messages"])
+        self.assertIn("Vas a poder reenviarla en 10 minutos", texto)
+        # Pasada la espera, sí.
+        FichaPaciente.objects.filter(paciente=self.nuevo).update(
+            invitacion_enviada_en=timezone.now() - timedelta(minutes=11)
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post(self.url_reenviar)
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_justo_despues_del_alta_hay_que_esperar(self):
+        recien = self._agregar(1, ahora=timezone.now())
+        with self.assertRaisesMessage(services_mod.InvitacionNoDisponible, "reenviarla en"):
+            services_mod.reenviar_invitacion_paciente(self.psicologo, recien)
+
+    def test_con_contrasena_no_se_reenvia(self):
+        self.nuevo.set_password(CLAVE_NUEVA)
+        self.nuevo.save()
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url_reenviar, follow=True)
+        self.assertEqual(mail.outbox, [])
+        texto = " ".join(str(m) for m in response.context["messages"])
+        self.assertIn("ya creó su contraseña", texto)
+
+    def test_paciente_ajeno_404_y_no_psicologo_403(self):
+        ajeno = Paciente.objects.create(
+            username="sin_clave_ajeno", email="sinclave.ajeno@example.com",
+            first_name="Sin", last_name="Clave",
+        )
+        ajeno.set_unusable_password()
+        ajeno.save()
+        self.otro_psicologo.pacientes.add(ajeno)
+        self.client.force_login(self.psicologo)
+        url = reverse("turnos:reenviar_invitacion", args=[ajeno.pk])
+        self.assertEqual(self.client.post(url).status_code, 404)
+        # Quitado de la cartera propia: tampoco.
+        self.psicologo.pacientes.remove(self.nuevo)
+        self.assertEqual(self.client.post(self.url_reenviar).status_code, 404)
+        self.client.force_login(self.paciente)
+        self.assertEqual(self.client.post(self.url_reenviar).status_code, 403)
+        self.assertEqual(mail.outbox, [])
+
+    def test_solo_post(self):
+        self.client.force_login(self.psicologo)
+        self.assertEqual(self.client.get(self.url_reenviar).status_code, 405)
+
+    def test_la_lista_ofrece_reenviar_solo_sin_contrasena(self):
+        self.client.force_login(self.psicologo)
+        response = self.client.get(self.url)
+        self.assertContains(response, self.url_reenviar)
+        # self.paciente tiene contraseña.
+        self.assertNotContains(
+            response, reverse("turnos:reenviar_invitacion", args=[self.paciente.pk])
+        )
+        self.assertContains(response, "Todavía no creó su contraseña.")
+
+
+class CorregirEmailPacienteTests(_AltaPacienteMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.nuevo = self._agregar(0, ahora=self.ahora - timedelta(hours=1))
+        self.url_corregir = reverse("turnos:corregir_email_paciente", args=[self.nuevo.pk])
+
+    def _mensajes(self, response):
+        return " ".join(str(m) for m in response.context["messages"])
+
+    def test_corrige_y_manda_la_invitacion_al_mail_nuevo(self):
+        token_viejo = default_token_generator.make_token(self.nuevo)
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.url_corregir, {"email": " Nora.Bien@Example.com ", "next": self.url},
+                follow=True,
+            )
+        self.assertRedirects(response, self.url)
+        self.nuevo.refresh_from_db()
+        self.assertEqual(self.nuevo.email, "nora.bien@example.com")
+        # El username interno sale del mail nuevo (no queda el equivocado).
+        self.assertTrue(self.nuevo.username.startswith("norabien"), self.nuevo.username)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["nora.bien@example.com"])
+        self.assertIn("Corregiste el mail", self._mensajes(response))
+        # El link mandado al mail equivocado ya no sirve.
+        self.assertFalse(default_token_generator.check_token(self.nuevo, token_viejo))
+        # Cuenta como un alta.
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 2)
+
+    def _rechazado(self, mensaje, email="nora.bien@example.com"):
+        altas = AltaPaciente.objects.count()
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url_corregir, {"email": email}, follow=True)
+        self.assertIn(mensaje, self._mensajes(response))
+        self.nuevo.refresh_from_db()
+        self.assertEqual(self.nuevo.email, "nueva0@example.com")
+        self.assertEqual(mail.outbox, [])
+        self.assertEqual(AltaPaciente.objects.count(), altas)
+
+    def test_con_contrasena_no(self):
+        self.nuevo.set_password(CLAVE_NUEVA)
+        self.nuevo.save()
+        self._rechazado(services_mod.MENSAJE_EMAIL_NO_CORREGIBLE)
+
+    def test_si_ya_entro_no(self):
+        Persona.objects.filter(pk=self.nuevo.pk).update(last_login=timezone.now())
+        self._rechazado(services_mod.MENSAJE_EMAIL_NO_CORREGIBLE)
+
+    def test_en_la_cartera_de_otro_no_con_el_mismo_mensaje(self):
+        self.otro_psicologo.pacientes.add(self.nuevo)
+        self._rechazado(services_mod.MENSAJE_EMAIL_NO_CORREGIBLE)
+
+    def test_con_turnos_con_otro_no(self):
+        self.otro_psicologo.pacientes.add(self.nuevo)
+        self._turno(self.lunes, time(10), psicologo=self.otro_psicologo, paciente=self.nuevo)
+        self.otro_psicologo.pacientes.remove(self.nuevo)
+        self._rechazado(services_mod.MENSAJE_EMAIL_NO_CORREGIBLE)
+
+    def test_mail_de_otra_cuenta(self):
+        self._rechazado("Ese mail ya tiene una cuenta en Psiquito", self.paciente_ajeno.email)
+        self._rechazado("Ese mail ya es de un paciente de tu cartera", self.paciente.email)
+
+    def test_mismo_mail(self):
+        self._rechazado(services_mod.MENSAJE_EMAIL_IGUAL, "NUEVA0@example.com")
+
+    def test_mail_invalido(self):
+        self._rechazado("Escribí un mail válido", "no-es-un-mail")
+
+    def test_carrera_integrity_error(self):
+        with mock.patch.object(services_mod, "existe_cuenta_con_email", return_value=False):
+            self._rechazado("Ese mail ya tiene una cuenta en Psiquito", self.paciente_ajeno.email)
+
+    def test_limite_de_altas(self):
+        self._altas(*[timedelta(hours=2)] * 19)
+        self._rechazado("corregir un mail cuenta como un paciente nuevo")
+
+    def test_ajeno_404_y_no_psicologo_403(self):
+        self.client.force_login(self.otro_psicologo)
+        self.assertEqual(
+            self.client.post(self.url_corregir, {"email": "x@example.com"}).status_code, 404
+        )
+        self.client.force_login(self.paciente)
+        self.assertEqual(
+            self.client.post(self.url_corregir, {"email": "x@example.com"}).status_code, 403
+        )
+        self.nuevo.refresh_from_db()
+        self.assertEqual(self.nuevo.email, "nueva0@example.com")
+
+    def test_la_lista_ofrece_corregir_solo_si_nunca_entro(self):
+        self.client.force_login(self.psicologo)
+        self.assertContains(self.client.get(self.url), self.url_corregir)
+        Persona.objects.filter(pk=self.nuevo.pk).update(last_login=timezone.now())
+        self.assertNotContains(self.client.get(self.url), self.url_corregir)
+
+
+# ---------------------------------------------------------------------------
+# Revisión de C1: el límite de altas en todos los caminos que crean un
+# paciente nuevo, tope de reenvíos de invitación y orden de chequeos al
+# corregir el mail.
+# ---------------------------------------------------------------------------
+
+from .models import ReenvioInvitacion  # noqa: E402
+
+MENSAJE_LIMITE_23_HORAS = (
+    "Llegaste al máximo de 20 pacientes nuevos en 24 horas. Vas a poder agregar "
+    "más en 23 horas."
+)
+
+
+@override_settings(PLAN_GRATIS_MAX_PACIENTES=1000)
+class LimiteAltasEnTurnosYSeriesTests(_SeriesMixin, TestCase):
+    """Un turno o una serie con paciente nuevo cuentan para el límite de altas."""
+
+    def setUp(self):
+        super().setUp()
+        self.ahora = timezone.now()
+        self.url = reverse("turnos:crear_turno")
+
+    def _altas(self, cantidad, hace=timedelta(hours=1)):
+        for _ in range(cantidad):
+            AltaPaciente.objects.create(psicologo=self.psicologo, creada_en=self.ahora - hace)
+
+    def _turno_nuevo(self, email="limite.turno@example.com", **extra):
+        return {
+            "modo_paciente": "nuevo",
+            "email": email,
+            "nombre": "Nora",
+            "apellido": "Nueva",
+            "telefono": "1177778888",
+            # Martes: la serie de _post arranca el lunes a la misma hora.
+            "fecha": (self.lunes + timedelta(days=1)).isoformat(),
+            "hora": "09:00",
+            "modalidad": Turno.MODALIDAD_PRESENCIAL,
+            "estado": Turno.ESTADO_PENDIENTE,
+            "precio": "10000.00",
+            **extra,
+        }
+
+    def _serie_nueva(self, email="limite.serie@example.com"):
+        return self._post(
+            modo_paciente="nuevo", paciente=None, email=email,
+            nombre="Sara", apellido="Serie", telefono="1100000000",
+        )
+
+    def _confirmar_serie(self, datos):
+        prev = self.client.post(self.url, datos)
+        self.assertTemplateUsed(prev, "turnos/serie_previsualizar.html")
+        fechas = [f["fecha"].isoformat() for f in prev.context["filas"] if f["se_crea"]]
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(self.url, {**datos, "confirmar_serie": "1", "fechas": fechas})
+
+    def _datos_paciente(self, email):
+        return {"email": email, "nombre": "Nora", "apellido": "Nueva", "telefono": "1177778888"}
+
+    def test_turno_con_paciente_nuevo_y_limite_alcanzado_no_crea_nada(self):
+        self._altas(20)
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url, self._turno_nuevo())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["form"].non_field_errors(), [MENSAJE_LIMITE_23_HORAS])
+        self.assertFalse(Persona.objects.filter(email="limite.turno@example.com").exists())
+        self.assertFalse(Turno.objects.filter(psicologo=self.psicologo).exists())
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 20)
+        self.assertEqual(mail.outbox, [])
+
+    def test_turno_con_limite_alcanzado_no_revela_si_el_mail_tiene_cuenta(self):
+        self._altas(20)
+        self.client.force_login(self.psicologo)
+        response = self.client.post(self.url, self._turno_nuevo(email=self.paciente_ajeno.email))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["form"].non_field_errors(), [MENSAJE_LIMITE_23_HORAS])
+        self.assertNotContains(response, "ya tiene una cuenta")
+        self.assertFalse(self.psicologo.pacientes.filter(pk=self.paciente_ajeno.pk).exists())
+
+    def test_serie_con_paciente_nuevo_y_limite_alcanzado_no_crea_nada(self):
+        self._altas(20)
+        self.client.force_login(self.psicologo)
+        response = self._confirmar_serie(self._serie_nueva())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["form"].non_field_errors(), [MENSAJE_LIMITE_23_HORAS])
+        self.assertFalse(Persona.objects.filter(email="limite.serie@example.com").exists())
+        self.assertFalse(Serie.objects.exists())
+        self.assertFalse(Turno.objects.filter(psicologo=self.psicologo).exists())
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 20)
+        self.assertEqual(mail.outbox, [])
+
+    def test_19_altas_mas_un_turno_con_paciente_nuevo_son_20(self):
+        self._altas(19)
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url, self._turno_nuevo())
+        self.assertRedirects(response, reverse("turnos:agenda"))
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 20)
+        self.assertEqual(len(mail.outbox), 1)
+        # La siguiente alta, por cualquier camino, se rechaza.
+        with self.assertRaises(planes_services.LimiteAltasAlcanzado):
+            services_mod.agregar_paciente_nuevo(
+                self.psicologo, self._datos_paciente("otra@example.com")
+            )
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self._confirmar_serie(self._serie_nueva())
+        self.assertIn("Llegaste al máximo", response.context["form"].non_field_errors()[0])
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_19_altas_mas_una_serie_con_paciente_nuevo_son_20(self):
+        self._altas(19)
+        self.client.force_login(self.psicologo)
+        response = self._confirmar_serie(self._serie_nueva())
+        self.assertRedirects(response, "/mi-agenda/", fetch_redirect_response=False)
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 20)
+        response = self.client.post(self.url, self._turno_nuevo())
+        self.assertEqual(response.context["form"].non_field_errors(), [MENSAJE_LIMITE_23_HORAS])
+        self.assertFalse(Persona.objects.filter(email="limite.turno@example.com").exists())
+
+    def test_agregar_paciente_cuenta_una_sola_vez(self):
+        services_mod.agregar_paciente_nuevo(
+            self.psicologo, self._datos_paciente("una@example.com")
+        )
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 1)
+
+    def test_con_paciente_existente_no_cuenta(self):
+        self._altas(20)
+        self.client.force_login(self.psicologo)
+        response = self.client.post(
+            self.url,
+            self._turno_nuevo(modo_paciente="existente", paciente=str(self.paciente.pk)),
+        )
+        self.assertRedirects(response, reverse("turnos:agenda"))
+        response = self._confirmar_serie(self._post())
+        self.assertRedirects(response, "/mi-agenda/", fetch_redirect_response=False)
+        self.assertTrue(Serie.objects.exists())
+        self.assertEqual(AltaPaciente.objects.filter(psicologo=self.psicologo).count(), 20)
+
+    def test_turno_que_falla_despues_de_crear_la_cuenta_no_deja_el_alta(self):
+        # El choque de horario se detecta después de crear la cuenta: se revierte todo.
+        self._turno(self.lunes, time(9))
+        with self.assertRaises(services_mod.TurnoNoDisponible):
+            services_mod.guardar_turno_con_paciente(
+                self.psicologo,
+                {"fecha": self.lunes, "hora": time(9), "modalidad": "presencial",
+                 "estado": Turno.ESTADO_PENDIENTE, "precio": Decimal("100.00")},
+                datos_paciente=self._datos_paciente("choque@example.com"),
+            )
+        self.assertFalse(Persona.objects.filter(email="choque@example.com").exists())
+        self.assertFalse(AltaPaciente.objects.exists())
+
+    def test_servicio_de_serie_rechaza_con_el_limite(self):
+        self._altas(20)
+        with self.assertRaises(planes_services.LimiteAltasAlcanzado):
+            crear_serie(
+                self.psicologo, self._datos(),
+                datos_paciente=self._datos_paciente("serie.servicio@example.com"),
+            )
+        self.assertFalse(Persona.objects.filter(email="serie.servicio@example.com").exists())
+        self.assertFalse(Serie.objects.exists())
+
+
+class TopeReenviosInvitacionTests(_AltaPacienteMixin, TestCase):
+    """A lo sumo 30 reenvíos por profesional en una hora móvil."""
+
+    def setUp(self):
+        super().setUp()
+        self.nuevo = self._agregar(0, ahora=self.ahora - timedelta(hours=1))
+        self.url_reenviar = reverse("turnos:reenviar_invitacion", args=[self.nuevo.pk])
+
+    def _reenvios(self, cantidad, hace, psicologo=None):
+        for _ in range(cantidad):
+            ReenvioInvitacion.objects.create(
+                psicologo=psicologo or self.psicologo, enviado_en=self.ahora - hace
+            )
+
+    def _reenviar(self, ahora=None):
+        return services_mod.reenviar_invitacion_paciente(
+            self.psicologo, self.nuevo, ahora=ahora or self.ahora
+        )
+
+    def test_constantes(self):
+        self.assertEqual(services_mod.MAX_REENVIOS_INVITACION, 30)
+        self.assertEqual(services_mod.VENTANA_REENVIOS_INVITACION, timedelta(hours=1))
+
+    def test_el_31_se_rechaza_con_los_minutos_que_faltan(self):
+        # 29 hace media hora + 1 ahora = 30; 11 minutos después (pasó la espera
+        # por paciente) se rechaza hasta que salga el más viejo.
+        self._reenvios(29, timedelta(minutes=30))
+        self._reenviar()
+        self.assertEqual(ReenvioInvitacion.objects.filter(psicologo=self.psicologo).count(), 30)
+        with self.assertRaisesMessage(
+            services_mod.InvitacionNoDisponible,
+            "Llegaste al máximo de 30 reenvíos de invitación por hora. Vas a poder "
+            "reenviar otra en 19 minutos.",
+        ):
+            self._reenviar(self.ahora + timedelta(minutes=11))
+        ficha = FichaPaciente.objects.get(psicologo=self.psicologo, paciente=self.nuevo)
+        self.assertEqual(ficha.invitacion_enviada_en, self.ahora)
+        self.assertEqual(ReenvioInvitacion.objects.filter(psicologo=self.psicologo).count(), 30)
+        # Cuando el más viejo sale de la ventana, hay lugar otra vez.
+        self._reenviar(self.ahora + timedelta(minutes=31))
+
+    def test_vista_con_el_tope_no_manda_mail(self):
+        self._reenvios(30, timedelta(minutes=59, seconds=30))
+        self.client.force_login(self.psicologo)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(self.url_reenviar, follow=True)
+        texto = " ".join(str(m) for m in response.context["messages"])
+        self.assertIn("Vas a poder reenviar otra en 1 minuto.", texto)
+        self.assertEqual(mail.outbox, [])
+
+    def test_viejos_no_cuentan_y_se_borran(self):
+        self._reenvios(30, timedelta(minutes=61))
+        self._reenvios(2, timedelta(hours=3), psicologo=self.otro_psicologo)
+        self._reenviar()
+        self.assertEqual(ReenvioInvitacion.objects.filter(psicologo=self.psicologo).count(), 1)
+        self.assertEqual(
+            ReenvioInvitacion.objects.filter(psicologo=self.otro_psicologo).count(), 2
+        )
+
+    def test_es_por_profesional(self):
+        self._reenvios(30, timedelta(minutes=5), psicologo=self.otro_psicologo)
+        self._reenviar()
+
+    def test_no_cuenta_para_el_limite_de_altas(self):
+        self._reenviar()
+        self.assertEqual(AltaPaciente.objects.count(), 1)
+        self.assertEqual(ReenvioInvitacion.objects.count(), 1)
+
+    def test_rechazos_no_se_registran(self):
+        # Espera por paciente.
+        with self.assertRaises(services_mod.InvitacionNoDisponible):
+            self._reenviar(self.ahora - timedelta(minutes=55))
+        # Ya tiene contraseña.
+        self.nuevo.set_password(CLAVE_NUEVA)
+        self.nuevo.save()
+        with self.assertRaises(services_mod.InvitacionNoDisponible):
+            self._reenviar()
+        self.assertFalse(ReenvioInvitacion.objects.exists())
+
+    def test_alta_y_correccion_no_cuentan_como_reenvio(self):
+        self._agregar(1)
+        services_mod.corregir_email_paciente(
+            self.psicologo, self.nuevo, "corregido@example.com", ahora=self.ahora
+        )
+        self.assertFalse(ReenvioInvitacion.objects.exists())
+
+
+class CorregirEmailLimitePrimeroTests(_AltaPacienteMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.nuevo = self._agregar(0, ahora=self.ahora - timedelta(hours=1))
+        self._altas(*[timedelta(hours=2)] * 19)
+        self.url_corregir = reverse("turnos:corregir_email_paciente", args=[self.nuevo.pk])
+
+    def test_con_el_limite_agotado_no_revela_si_el_mail_tiene_cuenta(self):
+        self.client.force_login(self.psicologo)
+        for email in (self.paciente_ajeno.email, self.paciente.email):
+            with self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(self.url_corregir, {"email": email}, follow=True)
+            texto = " ".join(str(m) for m in response.context["messages"])
+            self.assertIn("corregir un mail cuenta como un paciente nuevo", texto)
+            self.assertNotIn("ya tiene una cuenta", texto)
+            self.assertNotIn("ya es de un paciente de tu cartera", texto)
+        self.nuevo.refresh_from_db()
+        self.assertEqual(self.nuevo.email, "nueva0@example.com")
+        self.assertEqual(mail.outbox, [])
+
+    def test_agregar_paciente_con_el_limite_agotado_no_revela_si_el_mail_tiene_cuenta(self):
+        self.client.force_login(self.psicologo)
+        for email in (self.paciente_ajeno.email, self.paciente.email):
+            response = self.client.post(self.url, self._datos(5, **{"paciente-email": email}))
+            self.assertEqual(response.status_code, 200)
+            form = response.context["form_paciente"]
+            self.assertNotIn("email", form.errors)
+            self.assertIn("Llegaste al máximo", form.non_field_errors()[0])
+            self.assertNotContains(response, "ya tiene una cuenta")
+
+    def test_agregar_paciente_con_el_limite_agotado_no_revela_si_el_dni_tiene_cuenta(self):
+        Persona.objects.filter(pk=self.paciente_ajeno.pk).update(dni="40409999")
+        self.client.force_login(self.psicologo)
+        response = self.client.post(self.url, self._datos(5, **{"paciente-dni": "40409999"}))
+        self.assertEqual(response.status_code, 200)
+        form = response.context["form_paciente"]
+        self.assertNotIn("dni", form.errors)
+        self.assertIn("Llegaste al máximo", form.non_field_errors()[0])
+        self.assertNotContains(response, "Ya existe una cuenta con ese DNI")
+
+    def test_sin_el_limite_agotado_el_form_sigue_avisando_el_dni_existente(self):
+        AltaPaciente.objects.all().delete()
+        Persona.objects.filter(pk=self.paciente_ajeno.pk).update(dni="40409999")
+        self.client.force_login(self.psicologo)
+        response = self.client.post(self.url, self._datos(5, **{"paciente-dni": "40409999"}))
+        self.assertContains(response, "Ya existe una cuenta con ese DNI")
+
+    def test_sin_el_limite_agotado_el_form_sigue_avisando_la_cuenta_existente(self):
+        AltaPaciente.objects.all().delete()
+        self.client.force_login(self.psicologo)
+        response = self.client.post(
+            self.url, self._datos(5, **{"paciente-email": self.paciente_ajeno.email})
+        )
+        self.assertContains(response, "Ese mail ya tiene una cuenta en Psiquito")

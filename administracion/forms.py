@@ -3,12 +3,20 @@ from decimal import Decimal, InvalidOperation
 from django import forms
 
 from planes.admin_acciones import (
+    MENSAJE_HORAS_ALTAS_INVALIDAS,
+    MENSAJE_MAX_ALTAS_INVALIDO,
     COMISION_MAXIMA,
     MAXIMO_PRUEBA_POR_UNIDAD,
     MESES_PRO_MAXIMO,
     UNIDAD_DIAS,
     UNIDAD_MESES,
     comision_valida,
+)
+from planes.models import (
+    HORAS_VENTANA_ALTAS_MINIMO,
+    HORAS_VENTANA_ALTAS_TOPE,
+    MAX_ALTAS_MINIMO,
+    MAX_ALTAS_TOPE,
 )
 from planes.services import ETIQUETAS_ESTADO_ADMIN
 from usuarios.forms import EmailAuthenticationForm
@@ -156,3 +164,53 @@ class FijarComisionForm(_ConfirmarMixin):
 
 class QuitarComisionForm(_ConfirmarMixin):
     texto_confirmar = "Confirmo que vuelve a la comisión de su plan desde ahora."
+
+
+def _campo_max_altas(label):
+    return forms.IntegerField(
+        label=label,
+        min_value=MAX_ALTAS_MINIMO,
+        max_value=MAX_ALTAS_TOPE,
+        error_messages={
+            "required": "Indicá el máximo de pacientes nuevos.",
+            "invalid": MENSAJE_MAX_ALTAS_INVALIDO,
+            "min_value": MENSAJE_MAX_ALTAS_INVALIDO,
+            "max_value": MENSAJE_MAX_ALTAS_INVALIDO,
+        },
+    )
+
+
+class FijarLimiteAltasForm(_ConfirmarMixin):
+    """Own maximum of new patients of one professional (1 to 500)."""
+
+    texto_confirmar = "Confirmo que quiero fijarle este límite de altas propio."
+
+    maximo = _campo_max_altas("Máximo de pacientes nuevos")
+    field_order = ("maximo", "confirmar")
+
+
+class QuitarLimiteAltasForm(_ConfirmarMixin):
+    texto_confirmar = "Confirmo que vuelve al límite de altas global desde ahora."
+
+
+class ConfigurarLimiteAltasForm(_ConfirmarMixin):
+    """Global limit of new patients: maximum (1 to 500) every N hours (1 to 720)."""
+
+    texto_confirmar = (
+        "Confirmo que quiero cambiar el límite de altas para todos los profesionales "
+        "sin un límite propio."
+    )
+
+    maximo = _campo_max_altas("Máximo de pacientes nuevos")
+    horas = forms.IntegerField(
+        label="Cada cuántas horas",
+        min_value=HORAS_VENTANA_ALTAS_MINIMO,
+        max_value=HORAS_VENTANA_ALTAS_TOPE,
+        error_messages={
+            "required": "Indicá las horas de la ventana.",
+            "invalid": MENSAJE_HORAS_ALTAS_INVALIDAS,
+            "min_value": MENSAJE_HORAS_ALTAS_INVALIDAS,
+            "max_value": MENSAJE_HORAS_ALTAS_INVALIDAS,
+        },
+    )
+    field_order = ("maximo", "horas", "confirmar")

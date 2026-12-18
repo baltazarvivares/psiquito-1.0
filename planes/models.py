@@ -200,6 +200,60 @@ class CotizacionDolar(models.Model):
 # Tope de la comisión personalizada que fija el administrador (porcentaje).
 COMISION_PERSONALIZADA_MAXIMA = Decimal("50")
 
+# Límite de altas de pacientes nuevos por profesional ("Agregar paciente"):
+# rangos permitidos y valores por defecto (``ConfiguracionAltas``).
+MAX_ALTAS_MINIMO = 1
+MAX_ALTAS_TOPE = 500
+HORAS_VENTANA_ALTAS_MINIMO = 1
+HORAS_VENTANA_ALTAS_TOPE = 720
+MAX_ALTAS_POR_DEFECTO = 20
+HORAS_VENTANA_ALTAS_POR_DEFECTO = 24
+
+
+class ConfiguracionAltas(models.Model):
+    """Global limit of new patients a professional can add ("Agregar paciente").
+
+    At most ``max_altas`` in a moving window of ``horas_ventana`` hours,
+    whatever the plan (a per-professional ``AjustePlan.max_altas_pacientes``
+    overrides the maximum). A single row (pk 1, ``configuracion_altas_unica``);
+    while it does not exist the defaults apply
+    (``planes.services.configuracion_altas``). Edited only from the
+    administrator panel, which logs each change in ``AccionAdmin``.
+    """
+
+    PK_UNICA = 1
+
+    max_altas = models.PositiveSmallIntegerField(
+        default=MAX_ALTAS_POR_DEFECTO,
+        validators=[MinValueValidator(MAX_ALTAS_MINIMO), MaxValueValidator(MAX_ALTAS_TOPE)],
+    )
+    horas_ventana = models.PositiveSmallIntegerField(
+        default=HORAS_VENTANA_ALTAS_POR_DEFECTO,
+        validators=[
+            MinValueValidator(HORAS_VENTANA_ALTAS_MINIMO),
+            MaxValueValidator(HORAS_VENTANA_ALTAS_TOPE),
+        ],
+    )
+    actualizado_en = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "configuración de altas de pacientes"
+        verbose_name_plural = "configuración de altas de pacientes"
+        constraints = [
+            models.CheckConstraint(condition=Q(id=1), name="configuracion_altas_unica"),
+            models.CheckConstraint(
+                condition=Q(max_altas__gte=1, max_altas__lte=500),
+                name="configuracion_altas_max_1_500",
+            ),
+            models.CheckConstraint(
+                condition=Q(horas_ventana__gte=1, horas_ventana__lte=720),
+                name="configuracion_altas_horas_1_720",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Hasta {self.max_altas} altas cada {self.horas_ventana} horas"
+
 
 class AjustePlan(models.Model):
     """What the site administrator changed by hand on a psychologist's plan.
@@ -211,6 +265,9 @@ class AjustePlan(models.Model):
     - ``comision_porcentaje``: fixed fee for this psychologist (0 to
       ``COMISION_PERSONALIZADA_MAXIMA``); when set it overrides the plan's
       (``planes.services.comision_porcentaje_de``).
+    - ``max_altas_pacientes``: own maximum of new patients in the window of
+      ``ConfiguracionAltas`` (1 to ``MAX_ALTAS_TOPE``); empty = the global
+      one (``planes.services.limite_altas_de``).
 
     None of this touches Mercado Pago: an existing subscription keeps being
     charged on its own. CASCADE: it is a setting with no meaning without
@@ -233,6 +290,11 @@ class AjustePlan(models.Model):
             MaxValueValidator(COMISION_PERSONALIZADA_MAXIMA),
         ],
     )
+    max_altas_pacientes = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(MAX_ALTAS_MINIMO), MaxValueValidator(MAX_ALTAS_TOPE)],
+    )
     actualizado_en = models.DateTimeField(auto_now=True)
 
     class Meta:
@@ -244,6 +306,11 @@ class AjustePlan(models.Model):
                 | Q(comision_porcentaje__gte=0, comision_porcentaje__lte=50),
                 name="ajuste_plan_comision_0_50",
             ),
+            models.CheckConstraint(
+                condition=Q(max_altas_pacientes__isnull=True)
+                | Q(max_altas_pacientes__gte=1, max_altas_pacientes__lte=500),
+                name="ajuste_plan_max_altas_1_500",
+            ),
         ]
 
     def __str__(self):
@@ -252,6 +319,9 @@ class AjustePlan(models.Model):
 
 class AccionAdmin(models.Model):
     """Audit trail of what the administrator did on a psychologist's plan (append-only).
+
+    ``psicologo`` is empty for global changes (``ACCION_CONFIGURAR_ALTAS``,
+    the limit of new patients of ``ConfiguracionAltas``).
 
     ``detalle`` must never carry personal data (only dates, percentages,
     short notes). PROTECT: the audit trail is never deleted in cascade.
@@ -263,6 +333,9 @@ class AccionAdmin(models.Model):
     ACCION_FIJAR_COMISION = "fijar_comision"
     ACCION_QUITAR_COMISION = "quitar_comision"
     ACCION_QUITAR_PRO_MANUAL = "quitar_pro_manual"
+    ACCION_FIJAR_LIMITE_ALTAS = "fijar_limite_altas"
+    ACCION_QUITAR_LIMITE_ALTAS = "quitar_limite_altas"
+    ACCION_CONFIGURAR_ALTAS = "configurar_altas"
     ACCION_CHOICES = (
         (ACCION_EXTENDER_PRUEBA, "Extender la prueba gratis"),
         (ACCION_DAR_PRO, "Dar Pro manual"),
@@ -272,10 +345,18 @@ class AccionAdmin(models.Model):
         (ACCION_QUITAR_BENEFICIO, "Quitar el beneficio"),
         (ACCION_FIJAR_COMISION, "Fijar una comisión"),
         (ACCION_QUITAR_COMISION, "Quitar la comisión fija"),
+        (ACCION_FIJAR_LIMITE_ALTAS, "Fijar un límite de altas propio"),
+        (ACCION_QUITAR_LIMITE_ALTAS, "Quitar el límite de altas propio"),
+        (ACCION_CONFIGURAR_ALTAS, "Cambiar el límite global de altas"),
     )
 
+    # Vacío: cambio global (sin profesional).
     psicologo = models.ForeignKey(
-        "turnos.Psicologo", on_delete=models.PROTECT, related_name="acciones_admin"
+        "turnos.Psicologo",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="acciones_admin",
     )
     # SET_NULL: si se borra la cuenta del administrador, la acción queda.
     admin = models.ForeignKey(
@@ -295,4 +376,4 @@ class AccionAdmin(models.Model):
         verbose_name_plural = "acciones del administrador"
 
     def __str__(self):
-        return f"{self.get_accion_display()} · {self.psicologo}"
+        return f"{self.get_accion_display()} · {self.psicologo or 'Configuración global'}"

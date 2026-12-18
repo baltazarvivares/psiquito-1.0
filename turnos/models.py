@@ -327,6 +327,10 @@ class FichaPaciente(models.Model):
         blank=True,
         related_name="fichas",
     )
+    # Último mail de invitación para crear la contraseña que le mandó este
+    # profesional ("Agregar paciente", "Reenviar invitación", "Corregir el
+    # mail"): para la espera mínima entre reenvíos.
+    invitacion_enviada_en = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -350,6 +354,59 @@ class FichaPaciente(models.Model):
 
     def __str__(self):
         return f"Ficha de {self.paciente} ({self.psicologo})"
+
+
+class AltaPaciente(models.Model):
+    """One new patient account a professional created from "Agregar paciente".
+
+    Only for the limit of new patients per moving window
+    (``planes.services.exigir_limite_altas``): it keeps no reference to the
+    patient (data minimization) and so it still counts if the patient is
+    later removed from the roster. A correction of the email of a patient
+    who never used their account also logs one (it invites a new address).
+    Rows older than the longest possible window are deleted when new ones
+    are logged.
+    """
+
+    psicologo = models.ForeignKey(
+        Psicologo, on_delete=models.CASCADE, related_name="altas_pacientes"
+    )
+    creada_en = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        verbose_name = "alta de paciente"
+        verbose_name_plural = "altas de pacientes"
+        indexes = [
+            models.Index(fields=("psicologo", "creada_en"), name="alta_paciente_psico_idx"),
+        ]
+
+    def __str__(self):
+        return f"Alta de paciente de {self.psicologo_id} ({self.creada_en:%d/%m %H:%M})"
+
+
+class ReenvioInvitacion(models.Model):
+    """One "Reenviar invitación" of a professional (the email to create the password).
+
+    Only for the total limit of resends per professional in a moving hour
+    (``services.MAX_REENVIOS_INVITACION``); it does not count for the limit
+    of new patients and keeps no reference to the patient. Rows outside the
+    window are deleted when new ones are logged.
+    """
+
+    psicologo = models.ForeignKey(
+        Psicologo, on_delete=models.CASCADE, related_name="reenvios_invitacion"
+    )
+    enviado_en = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        verbose_name = "reenvío de invitación"
+        verbose_name_plural = "reenvíos de invitación"
+        indexes = [
+            models.Index(fields=("psicologo", "enviado_en"), name="reenvio_invit_psico_idx"),
+        ]
+
+    def __str__(self):
+        return f"Reenvío de invitación de {self.psicologo_id} ({self.enviado_en:%d/%m %H:%M})"
 
 
 class Horario(models.Model):

@@ -5,6 +5,8 @@
 Para ver y gestionar tus turnos, creá tu contraseña:
 {{ url_definir_contrasena }}
 
+El link vale por {{ vigencia_link }} y sirve una sola vez.
+
 Después vas a poder ingresar a Psiquito con este email y la contraseña que elijas.
 
 Si el link ya no funciona, pedí uno nuevo desde "Olvidé mi contraseña":
