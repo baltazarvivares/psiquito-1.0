@@ -83,6 +83,16 @@ urlpatterns = [
         name="quitar_paciente",
     ),
     path(
+        "turnos/pacientes/<int:id_paciente>/reenviar-invitacion/",
+        views.reenviar_invitacion_vista,
+        name="reenviar_invitacion",
+    ),
+    path(
+        "turnos/pacientes/<int:id_paciente>/corregir-mail/",
+        views.corregir_email_paciente_vista,
+        name="corregir_email_paciente",
+    ),
+    path(
         "turnos/obras-sociales/<int:id_obra_social>/renombrar/",
         views.renombrar_obra_social_vista,
         name="renombrar_obra_social",

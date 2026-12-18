@@ -4,8 +4,9 @@
 
 Pantalla interna (`/panel-admin/`) para el **único administrador** del
 sitio: ver las cuentas de profesionales con su plan y su actividad, darles
-beneficios (prueba extendida, Pro sin cargo) y fijarles una comisión
-personalizada. No muestra datos de pacientes.
+beneficios (prueba extendida, Pro sin cargo), fijarles una comisión
+personalizada y manejar el límite de altas de pacientes nuevos (global y
+por profesional). No muestra datos de pacientes.
 
 Código: `administracion/` (vistas finas, formularios, plantillas, comando),
 `planes/admin_acciones.py` (las acciones) y `planes/services.py`
@@ -104,6 +105,8 @@ Mercado Pago y su próximo cobro, alta y cantidades. Abajo, los historiales:
 | Quitar la prueba extendida | Solo si está vigente | La termina ahora. |
 | Fijar una comisión | 0–50 %, hasta 2 decimales (acepta coma) | Reemplaza la comisión del plan para los cobros nuevos. |
 | Quitar la comisión personalizada | Solo si tiene una | Vuelve a la comisión del plan. |
+| Fijar un límite de altas propio | 1–500 pacientes nuevos | Reemplaza el máximo global para este profesional (la ventana de horas sigue siendo la global). |
+| Quitar el límite de altas propio | Solo si tiene uno | Vuelve al máximo global. |
 
 - **Todas piden confirmación** (una casilla que nombra la cuenta) y valen
   desde ese momento.
@@ -116,6 +119,60 @@ Mercado Pago y su próximo cobro, alta y cantidades. Abajo, los historiales:
 - Mientras tenga un beneficio vigente el profesional es Pro: pacientes
   ilimitados y la comisión del plan Pro, salvo que tenga comisión
   personalizada.
+
+## Límite de altas de pacientes
+
+Cuántos pacientes nuevos puede crear cada profesional, **con cualquier
+plan**: frena que una cuenta cree muchas cuentas y mande muchos mails de
+invitación. Cuenta en **todos** los caminos que crean una cuenta de
+paciente desde el profesional: "Agregar paciente" (pestaña Pacientes), un
+turno con paciente nuevo y una serie con paciente nuevo (con un paciente
+que ya existe no cuenta; la reserva pública del paciente es otro flujo y
+no cuenta). Es aparte del
+máximo de pacientes del plan Gratis (los dos se chequean).
+
+- **Global**: `/panel-admin/configuracion/` (botón "Límite de altas de
+  pacientes" de la lista). Máximo (1–500) y horas de la ventana (1–720);
+  por defecto **20 cada 24 horas**. Se guarda en `ConfiguracionAltas` (una
+  sola fila; mientras no exista valen los valores por defecto). Pide
+  confirmación, queda en `AccionAdmin` **sin profesional** ("Cambiar el
+  límite global de altas", con el valor anterior) y la página muestra ese
+  historial. Si los valores no cambian, no se registra nada.
+- **Propio**: desde la ficha ("Fijar un límite de altas propio" / "Quitar
+  el límite de altas propio"), en `AjustePlan.max_altas_pacientes` (vacío =
+  el global). La ficha muestra el límite vigente, si es propio o el global y
+  cuántas altas hizo en la ventana actual (solo la cantidad).
+- **Cómo cuenta**: ventana móvil; cada alta queda en `turnos.AltaPaciente`
+  (profesional y fecha, sin el paciente) y **cuenta aunque después se quite
+  al paciente**. Corregir el mail de un paciente (manda la invitación a otra
+  dirección) también cuenta; reenviar la invitación no. Los registros de más
+  de 720 horas se borran solos. Si el turno o la serie fallan después de
+  crear la cuenta (por ejemplo, el horario se ocupó), se revierte todo y el
+  alta no cuenta.
+- **Al llegar al máximo** el alta se rechaza sin crear nada ni mandar mail:
+  "Llegaste al máximo de 20 pacientes nuevos en 24 horas. Vas a poder
+  agregar más en 5 horas." (horas redondeadas hacia arriba; con menos de una
+  hora, "en menos de una hora"). Si se bajó el máximo, espera a que salgan
+  de la ventana las altas necesarias. El panel del profesional muestra el
+  aviso dentro de "Agregar paciente" antes de completar el formulario; en
+  el alta de turno o de serie aparece como error del formulario.
+- **Con el límite agotado no se revela si un mail tiene cuenta**: el límite
+  se chequea antes de buscar el mail (en los formularios de "Agregar
+  paciente" y de turno, y al corregir el mail), así que el mensaje es el
+  del límite y no "ese mail ya tiene una cuenta".
+- El chequeo corre bajo el lock del profesional (el mismo del cupo del
+  plan), así dos altas simultáneas no pasan el máximo.
+- Los cambios valen desde ahora: las altas ya hechas siguen contando.
+
+**Reenvíos de la invitación** ("Reenviar invitación", pestaña Pacientes):
+aparte de la espera de 10 minutos por paciente, cada profesional puede
+reenviar **como mucho 30 en una hora móvil** (a cualquier paciente;
+constantes `MAX_REENVIOS_INVITACION` y `VENTANA_REENVIOS_INVITACION` en
+`turnos/services.py`, no se configuran desde el panel). Cada reenvío queda
+en `turnos.ReenvioInvitacion` (profesional y fecha, sin el paciente) y no
+cuenta para el límite de altas; los de más de una hora se borran solos. Al
+superarlo: "Llegaste al máximo de 30 reenvíos de invitación por hora. Vas
+a poder reenviar otra en N minutos." y no se manda nada.
 
 ## Cuando vence el Pro manual
 
@@ -165,7 +222,9 @@ El detalle de `AccionAdmin` tampoco lleva datos personales.
 
 Cada acción crea un `AccionAdmin` con el profesional, el administrador, la
 acción, la fecha y un detalle corto (por ejemplo "+30 días, hasta
-18/01/2027" o "Comisión 1,50%"). Se ve en la ficha ("Historial de
+18/01/2027", "Comisión 1,50%" o "Máximo propio 5 (era el global)"). Los
+cambios del límite global de altas quedan sin profesional y se ven en
+`/panel-admin/configuracion/`. Se ve en la ficha ("Historial de
 acciones") y en el admin de Django. Si se borra la cuenta del
 administrador, el registro queda ("Cuenta borrada").
 
@@ -182,6 +241,18 @@ administrador, el registro queda ("Cuenta borrada").
    renombrala) y reiniciar la app.
 4. Crear la cuenta si no existe y correr
    `python manage.py habilitar_admin_panel`.
+
+Límite de altas (`turnos.0027_altas_pacientes_e_invitacion` y
+`planes.0005_limite_altas_pacientes`): backup antes de migrar
+(`pg_dump -Fc -f psiquito-antes-limite-altas.dump <base>`) y
+`python manage.py migrate`. Crean `AltaPaciente`, `ReenvioInvitacion` y
+`ConfiguracionAltas`, agregan `FichaPaciente.invitacion_enviada_en` y
+`AjustePlan.max_altas_pacientes`, y hacen opcional `AccionAdmin.psicologo`.
+Revertir `planes.0005` borra las `AccionAdmin` sin profesional (el
+historial de cambios del límite global) antes de volver a hacer
+obligatorio `AccionAdmin.psicologo`.
+No hace falta ninguna variable nueva: los valores por defecto (20 cada 24
+horas) valen hasta que se cambien desde el panel.
 
 ## Qué no incluye
 

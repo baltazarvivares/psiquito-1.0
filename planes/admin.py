@@ -1,6 +1,13 @@
 from django.contrib import admin
 
-from .models import AccionAdmin, AjustePlan, CotizacionDolar, EventoSuscripcion, Suscripcion
+from .models import (
+    AccionAdmin,
+    AjustePlan,
+    ConfiguracionAltas,
+    CotizacionDolar,
+    EventoSuscripcion,
+    Suscripcion,
+)
 
 
 class SoloLecturaAdmin(admin.ModelAdmin):
@@ -70,7 +77,7 @@ class AjustePlanAdmin(SoloLecturaAdmin):
 
     list_display = (
         "psicologo", "prueba_extendida_hasta", "pro_regalado_hasta",
-        "comision_porcentaje", "actualizado_en",
+        "comision_porcentaje", "max_altas_pacientes", "actualizado_en",
     )
     list_select_related = ("psicologo",)
 
@@ -82,3 +89,10 @@ class AccionAdminAdmin(SoloLecturaAdmin):
     list_display = ("psicologo", "accion", "admin", "detalle", "creado_en")
     list_select_related = ("psicologo", "admin")
     list_filter = ("accion",)
+
+
+@admin.register(ConfiguracionAltas)
+class ConfiguracionAltasAdmin(SoloLecturaAdmin):
+    """Written only from the administrator panel (with its audit trail)."""
+
+    list_display = ("max_altas", "horas_ventana", "actualizado_en")

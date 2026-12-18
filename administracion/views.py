@@ -6,7 +6,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 from django.contrib import messages
 from django.contrib.auth.views import LoginView, LogoutView
 from django.core.paginator import Paginator
-from django.http import Http404, QueryDict
+from django.http import Http404, HttpResponseNotAllowed, QueryDict
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse, reverse_lazy
 from django.utils import timezone
@@ -14,19 +14,22 @@ from django.views.decorators.http import require_GET, require_POST
 
 from planes import admin_acciones
 from planes.models import AjustePlan, Suscripcion
-from planes.services import estado_admin
+from planes.services import altas_en_ventana, configuracion_altas, estado_admin, limite_altas_de
 from turnos.models import Psicologo
 
 from . import services
 from .decorators import admin_requerido, es_admin_panel, panel_habilitado
 from .forms import (
     BuscarProfesionalForm,
+    ConfigurarLimiteAltasForm,
     DarProForm,
     EntrarPanelForm,
     ExtenderPruebaForm,
     FijarComisionForm,
+    FijarLimiteAltasForm,
     QuitarBeneficioForm,
     QuitarComisionForm,
+    QuitarLimiteAltasForm,
     QuitarProManualForm,
 )
 
@@ -165,6 +168,8 @@ FORMS_DE_ACCION = {
     "quitar_beneficio_form": QuitarBeneficioForm,
     "comision_form": FijarComisionForm,
     "quitar_comision_form": QuitarComisionForm,
+    "limite_altas_form": FijarLimiteAltasForm,
+    "quitar_limite_altas_form": QuitarLimiteAltasForm,
 }
 
 # Para el resumen del error en la ficha: título de la acción (el del <h3>),
@@ -200,6 +205,16 @@ ACCIONES_DE_LA_FICHA = {
         "accion-quitar-comision",
         {"confirmar": "quitar-comision-confirmar"},
     ),
+    FijarLimiteAltasForm: (
+        "Fijar un límite de altas propio",
+        "accion-limite-altas",
+        {"maximo": "limite-altas-maximo", "confirmar": "limite-altas-confirmar"},
+    ),
+    QuitarLimiteAltasForm: (
+        "Quitar el límite de altas propio",
+        "accion-quitar-limite-altas",
+        {"confirmar": "quitar-limite-altas-confirmar"},
+    ),
 }
 
 
@@ -233,6 +248,7 @@ def _ficha(request, pk, volver, form_fallido=None, status=200):
     except AjustePlan.DoesNotExist:
         ajuste = None
     suscripcion = admin_acciones.suscripcion_para_mostrar(psicologo)
+    limite_altas = limite_altas_de(psicologo)
     tiene_pro_manual = (
         ajuste is not None
         and ajuste.pro_regalado_hasta is not None
@@ -263,6 +279,9 @@ def _ficha(request, pk, volver, form_fallido=None, status=200):
             "suscripciones": list(psicologo.suscripciones.all()),
             "eventos": services.eventos_de_suscripcion(psicologo),
             "historial": admin_acciones.historial(psicologo),
+            "limite_altas": limite_altas,
+            # Solo una cantidad (sin datos de los pacientes).
+            "altas_en_ventana": altas_en_ventana(psicologo, limite_altas, ahora),
             "accion_fallida": _accion_fallida(form_fallido),
             **forms,
         },
@@ -341,3 +360,71 @@ quitar_comision = _accion(
     QuitarComisionForm,
     lambda psicologo, datos, admin: admin_acciones.quitar_comision(psicologo, admin),
 )
+fijar_limite_altas = _accion(
+    FijarLimiteAltasForm,
+    lambda psicologo, datos, admin: admin_acciones.fijar_limite_altas(
+        psicologo, datos["maximo"], admin
+    ),
+)
+quitar_limite_altas = _accion(
+    QuitarLimiteAltasForm,
+    lambda psicologo, datos, admin: admin_acciones.quitar_limite_altas(psicologo, admin),
+)
+
+# Id del input de cada campo del límite global (para el resumen del error).
+CAMPOS_CONFIGURACION = {
+    "maximo": "config-altas-maximo",
+    "horas": "config-altas-horas",
+    "confirmar": "config-altas-confirmar",
+}
+
+
+def _render_configuracion(request, form=None, status=200):
+    configuracion = configuracion_altas()
+    if form is None:
+        form = ConfigurarLimiteAltasForm(
+            initial={"maximo": configuracion.max_altas, "horas": configuracion.horas_ventana}
+        )
+    ancla = None
+    if form.is_bound and form.errors:
+        ancla = next(
+            (CAMPOS_CONFIGURACION[n] for n in form.fields if n in form.errors),
+            "config-altas",
+        )
+    return render(
+        request,
+        "administracion/configuracion.html",
+        {
+            "configuracion": configuracion,
+            "form": form,
+            "ancla_error": ancla,
+            "historial": admin_acciones.historial_global(),
+        },
+        status=status,
+    )
+
+
+@admin_requerido
+def configuracion(request):
+    """Global settings: the limit of new patients per professional (maximum and window).
+
+    GET shows the current values and the history of changes. POST
+    validates (invalid: the page again, status 400, nothing changes), runs
+    ``configurar_limite_altas`` and redirects back with a message.
+    """
+    if request.method == "POST":
+        form = ConfigurarLimiteAltasForm(request.POST)
+        if not form.is_valid():
+            return _render_configuracion(request, form, status=400)
+        try:
+            resultado = admin_acciones.configurar_limite_altas(
+                form.cleaned_data["maximo"], form.cleaned_data["horas"], request.user
+            )
+        except admin_acciones.AccionNoAplicable as exc:
+            messages.error(request, str(exc))
+        else:
+            messages.success(request, resultado.mensaje)
+        return redirect("administracion:configuracion")
+    if request.method != "GET":
+        return HttpResponseNotAllowed(["GET", "POST"])
+    return _render_configuracion(request)

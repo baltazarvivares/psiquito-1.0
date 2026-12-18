@@ -97,6 +97,21 @@ def url_definir_contrasena(persona):
     return url_absoluta(path)
 
 
+def texto_vigencia_link():
+    """How long the link of ``url_definir_contrasena`` lasts, from ``PASSWORD_RESET_TIMEOUT``.
+
+    ``259200`` -> ``"3 días"``; whole hours -> ``"N horas"``; otherwise
+    minutes (rounded down, at least 1).
+    """
+    segundos = int(settings.PASSWORD_RESET_TIMEOUT)
+    for unidad, singular, plural in ((86400, "día", "días"), (3600, "hora", "horas")):
+        if segundos >= unidad and segundos % unidad == 0:
+            cantidad = segundos // unidad
+            return f"{cantidad} {singular if cantidad == 1 else plural}"
+    minutos = max(1, segundos // 60)
+    return f"{minutos} {'minuto' if minutos == 1 else 'minutos'}"
+
+
 def _enviar(asunto, plantilla, contexto, destinatario):
     """Render and send one email; raises on SMTP errors."""
     # Fixed language: mails must not depend on the visitor's browser.
@@ -481,9 +496,11 @@ def avisar_alta_paciente_por_profesional(turno):
 def avisar_paciente_agregado(psicologo, paciente):
     """Welcome a patient the professional added from "Pacientes", without a turno.
 
-    Only the link to create the password (the account has none). Sent after
-    the commit; an SMTP failure is logged and does not undo the account (the
-    patient can ask for a new link with "Olvidé mi contraseña").
+    Only the link to create the password (the account has none) and how
+    long it lasts. Also for "Reenviar invitación" and after "Corregir el
+    mail" (call it after the email was saved: the token depends on it).
+    Sent after the commit; an SMTP failure is logged and does not undo the
+    account (the patient can ask for a new link with "Olvidé mi contraseña").
     """
     _programar(
         f"{psicologo} te agregó como paciente en Psiquito",
@@ -492,6 +509,7 @@ def avisar_paciente_agregado(psicologo, paciente):
             "paciente": paciente,
             "psicologo": psicologo,
             "url_definir_contrasena": url_definir_contrasena(paciente),
+            "vigencia_link": texto_vigencia_link(),
             "url_recuperar": url_absoluta(reverse("usuarios:password_reset")),
         },
         paciente.email,

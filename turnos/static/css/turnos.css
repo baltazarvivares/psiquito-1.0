@@ -2995,6 +2995,32 @@ form fieldset.field legend {
   font-size: var(--texto-xs);
 }
 
+/* Paciente sin contraseña: "Reenviar invitación" y "Corregir el mail". */
+.paciente-item__invitacion {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
+.paciente-item__corregir summary {
+  cursor: pointer;
+  min-height: var(--toque-min);
+  display: flex;
+  align-items: center;
+  color: var(--primario);
+  font-weight: 600;
+}
+
+.paciente-item__corregir[open] summary {
+  margin-bottom: var(--esp-2);
+}
+
+.paciente-item__corregir .etiqueta-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
 @media (max-width: 720px) {
   .paciente-item {
     grid-template-columns: minmax(0, 1fr);

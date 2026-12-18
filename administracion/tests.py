@@ -388,7 +388,8 @@ class FichaTests(_PanelMixin, TestCase):
         for dato in ("Zoraida", "Reservadísima", "zoraida.secreta", "61000001", "1199990000"):
             self.assertNotContains(respuesta, dato)
         # Cada formulario con su CSRF (más el de cerrar sesión).
-        self.assertContains(respuesta, "csrfmiddlewaretoken", count=5)
+        # Salir + 5 acciones (las de quitar que no aplican no tienen form).
+        self.assertContains(respuesta, "csrfmiddlewaretoken", count=6)
 
     def test_formularios_de_quitar_solo_si_aplican(self):
         urls = {
@@ -417,11 +418,12 @@ class FichaTests(_PanelMixin, TestCase):
         AjustePlan.objects.create(
             psicologo=self.psicologo, pro_regalado_hasta=self.ahora + timedelta(days=5),
             prueba_extendida_hasta=self.ahora + timedelta(days=5), comision_porcentaje=Decimal("2"),
+            max_altas_pacientes=5,
         )
         respuesta = self.client.get(self.url_ficha)
-        # 6 acciones, cada una con su casilla "required" y el nombre de la cuenta.
-        self.assertContains(respuesta, 'type="checkbox" name="confirmar"', count=6)
-        self.assertContains(respuesta, "Cuenta: Ana Horarios (psico1@example.com).", count=6)
+        # 8 acciones, cada una con su casilla "required" y el nombre de la cuenta.
+        self.assertContains(respuesta, 'type="checkbox" name="confirmar"', count=8)
+        self.assertContains(respuesta, "Cuenta: Ana Horarios (psico1@example.com).", count=8)
         for texto in (
             "Confirmo que quiero extenderle la prueba gratis.",
             "Confirmo que quiero darle Pro manual (sin cargo).",
@@ -429,6 +431,8 @@ class FichaTests(_PanelMixin, TestCase):
             "Confirmo que quiero quitarle la prueba extendida desde ahora.",
             "Confirmo que quiero fijarle esta comisión para los cobros nuevos.",
             "Confirmo que vuelve a la comisión de su plan desde ahora.",
+            "Confirmo que quiero fijarle este límite de altas propio.",
+            "Confirmo que vuelve al límite de altas global desde ahora.",
         ):
             self.assertContains(respuesta, texto)
 
@@ -1467,7 +1471,7 @@ class InterfazTests(_PanelMixin, TestCase):
         respuesta = self.client.get(self.url_ficha + sufijo)
         self.assertEqual(respuesta.context["volver"], volver)
         self.assertContains(respuesta, f'<a href="{escape(volver)}">', count=1)
-        self.assertContains(respuesta, f'name="volver" value="{escape(volver)}"', count=3)
+        self.assertContains(respuesta, f'name="volver" value="{escape(volver)}"', count=4)
         # Las acciones vuelven a la ficha con los filtros.
         respuesta = self.client.post(
             reverse("administracion:dar_pro", args=[self.psicologo.pk]),
@@ -1509,13 +1513,15 @@ class InterfazTests(_PanelMixin, TestCase):
         self.assertContains(respuesta, "No aplica: no tiene un Pro manual vigente.")
         self.assertContains(respuesta, "No aplica: no tiene una prueba extendida vigente.")
         self.assertContains(respuesta, "No aplica: ya tiene la comisión de su plan.")
+        self.assertContains(respuesta, "No aplica: ya tiene el límite global.")
         AjustePlan.objects.create(
             psicologo=self.psicologo, pro_regalado_hasta=self.ahora + timedelta(days=5),
             prueba_extendida_hasta=self.ahora + timedelta(days=5), comision_porcentaje=Decimal("2"),
+            max_altas_pacientes=5,
         )
         respuesta = self.client.get(self.url_ficha)
         self.assertNotContains(respuesta, "No aplica")
-        self.assertContains(respuesta, 'class="btn btn-danger"', count=3)
+        self.assertContains(respuesta, 'class="btn btn-danger"', count=4)
         self.assertContains(respuesta, "Volver a la lista")
 
 
@@ -1733,3 +1739,176 @@ class NombreYAccionesTests(_PanelMixin, TestCase):
             f'<span class="visually-hidden">&nbsp;la cuenta de Ana Horarios</span></a>',
             html=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# Límite de altas de pacientes: global (configuración) y propio (ficha).
+# ---------------------------------------------------------------------------
+
+from planes.models import ConfiguracionAltas  # noqa: E402
+from planes.services import limite_altas_de  # noqa: E402
+from turnos.models import AltaPaciente  # noqa: E402
+
+
+class LimiteAltasGlobalTests(_PanelMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.url_config = reverse("administracion:configuracion")
+
+    def test_permisos(self):
+        respuesta = self.client.get(self.url_config)
+        self.assertTrue(respuesta["Location"].startswith("/panel-admin/entrar/?next="))
+        respuesta = self.client.post(
+            self.url_config, {"maximo": 5, "horas": 24, "confirmar": "on"}
+        )
+        self.assertTrue(respuesta["Location"].startswith("/panel-admin/entrar/?next="))
+        self.client.force_login(self.psicologo)
+        self.assertEqual(self.client.get(self.url_config).status_code, 404)
+        self.assertEqual(
+            self.client.post(
+                self.url_config, {"maximo": 5, "horas": 24, "confirmar": "on"}
+            ).status_code,
+            404,
+        )
+        self.assertFalse(ConfiguracionAltas.objects.exists())
+        self.assertFalse(AccionAdmin.objects.exists())
+
+    def test_muestra_los_valores_por_defecto(self):
+        self.client.force_login(self.admin)
+        respuesta = self.client.get(self.url_config)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertContains(respuesta, "Hasta 20 pacientes nuevos cada 24 horas")
+        self.assertContains(respuesta, 'id="config-altas-maximo" value="20"')
+        self.assertContains(respuesta, 'id="config-altas-horas" value="24"')
+        # La lista tiene el link.
+        self.assertContains(self.client.get(self.url), self.url_config)
+
+    def test_cambia_el_global_y_lo_registra(self):
+        self.client.force_login(self.admin)
+        respuesta = self.client.post(
+            self.url_config, {"maximo": 30, "horas": 48, "confirmar": "on"}, follow=True
+        )
+        self.assertRedirects(respuesta, self.url_config)
+        configuracion = ConfiguracionAltas.objects.get()
+        self.assertEqual((configuracion.max_altas, configuracion.horas_ventana), (30, 48))
+        accion = AccionAdmin.objects.get()
+        self.assertIsNone(accion.psicologo)
+        self.assertEqual(accion.admin, self.admin)
+        self.assertEqual(accion.accion, AccionAdmin.ACCION_CONFIGURAR_ALTAS)
+        self.assertEqual(accion.detalle, "30 altas cada 48 horas (era 20 altas cada 24 horas)")
+        self.assertContains(respuesta, "Límite global de altas: 30 altas cada 48 horas.")
+        self.assertContains(respuesta, "Cambiar el límite global de altas")  # historial
+        limite = limite_altas_de(self.psicologo)
+        self.assertEqual((limite.maximo, limite.horas), (30, 48))
+        # No aparece en el historial de ningún profesional.
+        self.assertEqual(admin_acciones.historial(self.psicologo), [])
+
+    def test_sin_confirmar_o_fuera_de_rango_no_cambia_nada(self):
+        self.client.force_login(self.admin)
+        casos = (
+            {"maximo": 30, "horas": 48},
+            {"maximo": 0, "horas": 24, "confirmar": "on"},
+            {"maximo": 501, "horas": 24, "confirmar": "on"},
+            {"maximo": 20, "horas": 0, "confirmar": "on"},
+            {"maximo": 20, "horas": 721, "confirmar": "on"},
+            {"maximo": "x", "horas": 24, "confirmar": "on"},
+        )
+        for datos in casos:
+            with self.subTest(datos=datos):
+                respuesta = self.client.post(self.url_config, datos)
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertContains(respuesta, "revisá el campo marcado", status_code=400)
+        self.assertFalse(ConfiguracionAltas.objects.exists())
+        self.assertFalse(AccionAdmin.objects.exists())
+
+    def test_rangos_limite_aceptados(self):
+        self.client.force_login(self.admin)
+        self.client.post(self.url_config, {"maximo": 500, "horas": 720, "confirmar": "on"})
+        self.client.post(self.url_config, {"maximo": 1, "horas": 1, "confirmar": "on"})
+        configuracion = ConfiguracionAltas.objects.get()
+        self.assertEqual((configuracion.max_altas, configuracion.horas_ventana), (1, 1))
+        self.assertEqual(AccionAdmin.objects.count(), 2)
+
+    def test_mismos_valores_no_registra(self):
+        self.client.force_login(self.admin)
+        respuesta = self.client.post(
+            self.url_config, {"maximo": 20, "horas": 24, "confirmar": "on"}, follow=True
+        )
+        self.assertContains(respuesta, "no se cambió nada")
+        self.assertFalse(AccionAdmin.objects.exists())
+
+    def test_servicio_valida_rangos(self):
+        for maximo, horas in ((0, 24), (501, 24), (20, 0), (20, 721)):
+            with self.subTest(maximo=maximo, horas=horas):
+                with self.assertRaises(admin_acciones.AccionNoAplicable):
+                    admin_acciones.configurar_limite_altas(maximo, horas, self.admin)
+        self.assertFalse(AccionAdmin.objects.exists())
+
+
+class LimiteAltasPropioTests(_PanelMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.url_ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
+        self.url_fijar = reverse("administracion:fijar_limite_altas", args=[self.psicologo.pk])
+        self.url_quitar = reverse(
+            "administracion:quitar_limite_altas", args=[self.psicologo.pk]
+        )
+
+    def test_ficha_muestra_el_limite_y_las_altas_en_la_ventana(self):
+        AltaPaciente.objects.create(psicologo=self.psicologo)
+        AltaPaciente.objects.create(
+            psicologo=self.psicologo, creada_en=self.ahora - timedelta(hours=30)
+        )
+        self.client.force_login(self.admin)
+        respuesta = self.client.get(self.url_ficha)
+        self.assertContains(respuesta, "Límite de altas de pacientes")
+        self.assertContains(respuesta, "Hasta 20 cada 24 horas")
+        self.assertContains(respuesta, "El global · 1 en la ventana actual")
+        self.assertContains(respuesta, "No aplica: ya tiene el límite global.")
+
+    def test_fija_y_quita_el_limite_propio(self):
+        self.client.force_login(self.admin)
+        respuesta = self.client.post(self.url_fijar, {"maximo": 5, "confirmar": "on"})
+        self.assertRedirects(respuesta, self.url_ficha)
+        self.assertEqual(AjustePlan.objects.get().max_altas_pacientes, 5)
+        accion = AccionAdmin.objects.get()
+        self.assertEqual(accion.psicologo, self.psicologo)
+        self.assertEqual(accion.accion, AccionAdmin.ACCION_FIJAR_LIMITE_ALTAS)
+        self.assertEqual(accion.detalle, "Máximo propio 5 (era el global)")
+        self.assertEqual(limite_altas_de(self.psicologo).maximo, 5)
+        respuesta = self.client.get(self.url_ficha)
+        self.assertContains(respuesta, "Hasta 5 cada 24 horas")
+        self.assertContains(respuesta, "Propio")
+
+        respuesta = self.client.post(self.url_quitar, {"confirmar": "on"})
+        self.assertRedirects(respuesta, self.url_ficha)
+        self.assertIsNone(AjustePlan.objects.get().max_altas_pacientes)
+        ultima = AccionAdmin.objects.first()
+        self.assertEqual(ultima.accion, AccionAdmin.ACCION_QUITAR_LIMITE_ALTAS)
+        self.assertEqual(ultima.detalle, "Vuelve al global (era 5)")
+        self.assertEqual(limite_altas_de(self.psicologo).maximo, 20)
+
+    def test_quitar_sin_limite_propio_avisa(self):
+        self.client.force_login(self.admin)
+        respuesta = self.client.post(self.url_quitar, {"confirmar": "on"}, follow=True)
+        self.assertContains(respuesta, "No tiene un límite de altas propio")
+        self.assertFalse(AccionAdmin.objects.exists())
+
+    def test_invalido_400_sin_cambios(self):
+        self.client.force_login(self.admin)
+        for datos in ({"maximo": 5}, {"maximo": 0, "confirmar": "on"},
+                      {"maximo": 501, "confirmar": "on"}, {"confirmar": "on"}):
+            with self.subTest(datos=datos):
+                respuesta = self.client.post(self.url_fijar, datos)
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertContains(
+                    respuesta, "Fijar un límite de altas propio", status_code=400
+                )
+        self.assertFalse(AjustePlan.objects.exists())
+        self.assertFalse(AccionAdmin.objects.exists())
+
+    def test_no_admin_404(self):
+        self.client.force_login(self.psicologo)
+        respuesta = self.client.post(self.url_fijar, {"maximo": 500, "confirmar": "on"})
+        self.assertEqual(respuesta.status_code, 404)
+        self.assertFalse(AjustePlan.objects.exists())

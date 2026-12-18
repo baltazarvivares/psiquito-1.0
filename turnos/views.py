@@ -19,7 +19,13 @@ from pagos.forms import AceptarPoliticaForm
 from pagos.models import Pago
 from pagos.services import url_pagar
 from pagos.views import iniciar_pago_y_redirigir, politica_de_cancelacion
-from planes.services import LimitePacientesAlcanzado
+from planes.services import (
+    LimiteAltasAlcanzado,
+    LimitePacientesAlcanzado,
+    bloqueo_limite_altas,
+    mensaje_limite_pacientes,
+    puede_agregar_paciente,
+)
 
 from . import analisis
 from . import calendario as cal
@@ -27,6 +33,7 @@ from .forms import (
     ESTADO_LABELS,
     BloqueoForm,
     CompletarPerfilPsicologoForm,
+    CorregirEmailPacienteForm,
     ConfiguracionTurnosForm,
     DatosPacienteForm,
     DisponibilidadMesForm,
@@ -85,6 +92,7 @@ from .services import (
     CambioNoPermitido,
     CobroParaConfirmarNoDisponible,
     CuentaExistente,
+    InvitacionNoDisponible,
     ObraSocialInvalida,
     ObraSocialNoDisponible,
     PacienteConTurnosFuturos,
@@ -106,6 +114,7 @@ from .services import (
     anotar_cobro_pagado,
     anotar_pago_en_proceso,
     agregar_paciente_nuevo,
+    corregir_email_paciente,
     asignar_obra_social_paciente,
     cancelar_pendiente_pago_paciente,
     cancelar_serie,
@@ -139,6 +148,7 @@ from .services import (
     previsualizar_serie,
     puede_completar_perfil,
     quitar_paciente,
+    reenviar_invitacion_paciente,
     renombrar_obra_social,
     reprogramar_turno_paciente,
     reservar_turno_publico,
@@ -323,6 +333,7 @@ def crear_turno(request):
         except (
             CobroParaConfirmarNoDisponible,
             CuentaExistente,
+            LimiteAltasAlcanzado,
             LimitePacientesAlcanzado,
             PacienteEmailAmbiguo,
             PacienteFueraDeCartera,
@@ -434,6 +445,7 @@ def _alta_serie(request, psicologo, form, next_url):
             )
     except (
         CuentaExistente,
+        LimiteAltasAlcanzado,
         LimitePacientesAlcanzado,
         PacienteEmailAmbiguo,
         PacienteFueraDeCartera,
@@ -977,6 +989,13 @@ def eliminar_bloqueo(request, id_bloqueo):
 MENSAJE_SIN_PERMISO_PACIENTES = "No tenés permisos para administrar pacientes."
 
 
+def _bloqueo_alta_paciente(psicologo):
+    """Why "Agregar paciente" would be rejected now (shown inside the panel), or ``""``."""
+    if not puede_agregar_paciente(psicologo):
+        return mensaje_limite_pacientes()
+    return bloqueo_limite_altas(psicologo) or ""
+
+
 def _render_pacientes(request, psicologo, form=None, form_paciente=None):
     """Render the patients page: counts, filtered list, "Agregar paciente" and
     own health insurances."""
@@ -992,6 +1011,7 @@ def _render_pacientes(request, psicologo, form=None, form_paciente=None):
             "psicologo": psicologo,
             "form": form or ObraSocialForm(psicologo=psicologo),
             "form_paciente": form_paciente or PacienteNuevoForm(psicologo=psicologo),
+            "bloqueo_alta": _bloqueo_alta_paciente(psicologo),
             **datos,
             "conteo": conteo_pacientes_por_obra_social(psicologo),
             "filtro_sin": FILTRO_SIN_OBRA_SOCIAL,
@@ -1035,8 +1055,9 @@ def _agregar_paciente(request, psicologo):
     """Add a NEW patient to the psychologist's roster, without booking a turno.
 
     Creates the account (no usable password) and emails the patient the link
-    to create it. Errors (email already registered, plan limit...) show the
-    patients page again with the form open.
+    to create it. Errors (email already registered, plan limit, limit of new
+    patients...) show the patients page again with the form open and send
+    no email.
     """
     form = PacienteNuevoForm(request.POST, psicologo=psicologo)
     if form.is_valid():
@@ -1046,14 +1067,20 @@ def _agregar_paciente(request, psicologo):
                 form.cleaned_data,
                 obra_social=form.cleaned_data.get("obra_social"),
             )
-        except (CuentaExistente, LimitePacientesAlcanzado, ObraSocialNoDisponible) as exc:
+        except (
+            CuentaExistente,
+            LimitePacientesAlcanzado,
+            LimiteAltasAlcanzado,
+            ObraSocialNoDisponible,
+        ) as exc:
             form.add_error(None, str(exc))
         else:
             avisar_paciente_agregado(psicologo, paciente)
+            # El SMTP puede fallar o el mail estar mal tipeado: no se promete la entrega.
             messages.success(
                 request,
-                f"Se agregó a {paciente} a tus pacientes. Le enviamos un mail a "
-                f"{paciente.email} para que cree su contraseña.",
+                f"Se agregó a {paciente} a tus pacientes. Si el mail {paciente.email} "
+                "es correcto, le va a llegar un link para crear su contraseña.",
             )
             return redirect(_safe_next(request) or reverse("turnos:pacientes"))
     return _render_pacientes(request, psicologo, form_paciente=form)
@@ -1109,6 +1136,72 @@ def quitar_paciente_vista(request, id_paciente):
         messages.success(
             request,
             f"Quitaste a {paciente} de tus pacientes. Sus turnos anteriores no se borraron.",
+        )
+    return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+
+
+@login_required
+@require_POST
+def reenviar_invitacion_vista(request, id_paciente):
+    """Send again the email to create the password to a roster patient without one.
+
+    Only the authenticated psychologist's roster (else 404). Already has a
+    password or too soon after the previous one: a message, no email.
+    Does not count for the limit of new patients.
+    """
+    psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
+    if denegado:
+        return denegado
+
+    paciente = get_object_or_404(psicologo.pacientes.all(), pk=id_paciente)
+    try:
+        paciente = reenviar_invitacion_paciente(psicologo, paciente)
+    except (InvitacionNoDisponible, PacienteFueraDeCartera) as exc:
+        messages.error(request, str(exc))
+    else:
+        avisar_paciente_agregado(psicologo, paciente)
+        messages.success(
+            request,
+            f"Reenviamos la invitación a {paciente}. Si el mail {paciente.email} es "
+            "correcto, le va a llegar un link para crear su contraseña.",
+        )
+    return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+
+
+@login_required
+@require_POST
+def corregir_email_paciente_vista(request, id_paciente):
+    """Correct the email of a roster patient who never used their account.
+
+    Only the authenticated psychologist's roster (else 404). On success the
+    invitation goes to the new email. Any rejection (the account is in use,
+    the email has an account, limit of new patients...) is a message and
+    sends nothing.
+    """
+    psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
+    if denegado:
+        return denegado
+
+    paciente = get_object_or_404(psicologo.pacientes.all(), pk=id_paciente)
+    form = CorregirEmailPacienteForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, " ".join(form.errors.get("email", [])))
+        return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+    try:
+        paciente = corregir_email_paciente(psicologo, paciente, form.cleaned_data["email"])
+    except (
+        CuentaExistente,
+        InvitacionNoDisponible,
+        LimiteAltasAlcanzado,
+        PacienteFueraDeCartera,
+    ) as exc:
+        messages.error(request, str(exc))
+    else:
+        avisar_paciente_agregado(psicologo, paciente)
+        messages.success(
+            request,
+            f"Corregiste el mail de {paciente}. Si {paciente.email} es correcto, le "
+            "va a llegar un link para crear su contraseña (el link anterior ya no sirve).",
         )
     return redirect(_safe_next(request) or reverse("turnos:pacientes"))
 

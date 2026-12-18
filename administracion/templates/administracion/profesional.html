@@ -59,6 +59,10 @@
       <div><dt>Alta</dt><dd class="admin-numero">{{ psicologo.date_joined|date:"d/m/Y" }}</dd></div>
       <div><dt>Turnos</dt><dd class="admin-numero">{{ psicologo.cantidad_turnos }}</dd></div>
       <div><dt>Pacientes</dt><dd class="admin-numero">{{ psicologo.cantidad_pacientes }}</dd></div>
+      <div>
+        <dt>Límite de altas de pacientes</dt>
+        <dd>Hasta {{ limite_altas.maximo }} cada {{ limite_altas.horas }} hora{{ limite_altas.horas|pluralize }} <span class="estado-admin__detalle secondary-cell">{% if limite_altas.propio %}Propio{% else %}El global{% endif %} · {{ altas_en_ventana }} en la ventana actual</span></dd>
+      </div>
     </dl>
   </section>
 
@@ -212,6 +216,48 @@
           </form>
         {% else %}
           <p class="admin-accion__ayuda">No aplica: ya tiene la comisión de su plan.</p>
+        {% endif %}
+      </section>
+
+      <section class="admin-accion" id="accion-limite-altas" aria-labelledby="titulo-limite-altas">
+        <h3 class="admin-accion__titulo" id="titulo-limite-altas">Fijar un límite de altas propio</h3>
+        <p class="admin-accion__ayuda">Máximo de pacientes nuevos que puede agregar en la ventana global ({{ limite_altas.horas }} hora{{ limite_altas.horas|pluralize }}), en lugar del global. <a href="{% url 'administracion:configuracion' %}">Ver el límite global</a>.</p>
+        <form method="post" action="{% url 'administracion:fijar_limite_altas' psicologo.pk %}" novalidate>
+          {% csrf_token %}
+          {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+          <div class="admin-accion__campos">
+            {% with field=limite_altas_form.maximo %}
+              <div class="field">
+                <label for="limite-altas-maximo">{{ field.label }}</label>
+                <input type="number" name="{{ field.html_name }}" id="limite-altas-maximo" value="{{ field.value|default_if_none:'' }}" min="1" max="500" inputmode="numeric" required aria-describedby="limite-altas-maximo-ayuda{% if field.errors %} limite-altas-maximo-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+                <p class="secondary-cell" id="limite-altas-maximo-ayuda">De 1 a 500. Las altas que ya hizo siguen contando.</p>
+                {% if field.errors %}
+                  <div class="field-error" id="limite-altas-maximo-error" data-para="limite-altas-maximo">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+          </div>
+          {% include "administracion/_confirmar.html" with field=limite_altas_form.confirmar id="limite-altas-confirmar" %}
+          <div class="form-actions admin-accion__botones">
+            <button type="submit" class="btn btn-primary">Fijar el límite propio</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="admin-accion{% if limite_altas.propio %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" id="accion-quitar-limite-altas" aria-labelledby="titulo-quitar-limite-altas">
+        <h3 class="admin-accion__titulo" id="titulo-quitar-limite-altas">Quitar el límite de altas propio</h3>
+        {% if limite_altas.propio or quitar_limite_altas_form.is_bound %}
+          <p class="admin-accion__ayuda">Vuelve al límite global.</p>
+          <form method="post" action="{% url 'administracion:quitar_limite_altas' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=quitar_limite_altas_form.confirmar id="quitar-limite-altas-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Quitar el límite propio</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="admin-accion__ayuda">No aplica: ya tiene el límite global.</p>
         {% endif %}
       </section>
     </div>

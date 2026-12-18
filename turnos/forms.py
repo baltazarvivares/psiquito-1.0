@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from pagos.models import ConfiguracionCobro
 from pagos.services import ESTADOS_PAGO_INICIABLES
+from planes.services import bloqueo_limite_altas
 
 from .calendario import FECHA_MAXIMA, FECHA_MINIMA
 from .models import (
@@ -174,10 +175,15 @@ class DatosPacienteForm(forms.Form):
         """Normalize the email; staff: reject one that already has an account.
 
         Public: never looked up here (any answer would reveal whether the
-        email has an account); the service decides when confirming.
+        email has an account); the service decides when confirming. Staff at
+        their limit of new patients: not looked up either (the service
+        rejects it with the limit's message), so the form cannot be used to
+        keep checking emails once the professional cannot add anyone.
         """
         email = normalizar_email(self.cleaned_data["email"])
         if not email or not self.valida_paciente_nuevo() or self.es_reserva_publica:
+            return email
+        if self._al_limite_de_altas():
             return email
         if (
             self.psicologo is not None
@@ -189,6 +195,21 @@ class DatosPacienteForm(forms.Form):
             # account: same message, it never reveals which one.
             raise forms.ValidationError(MENSAJE_EMAIL_YA_REGISTRADO)
         return email
+
+    def _al_limite_de_altas(self):
+        """Staff at their limit of new patients (computed once per form).
+
+        Then neither the email nor the DNI is looked up: the service rejects
+        the sign-up with the limit's message, and the form cannot be used to
+        keep checking which emails or DNIs have an account.
+        """
+        if not hasattr(self, "_al_limite_de_altas_cache"):
+            self._al_limite_de_altas_cache = (
+                self.psicologo is not None
+                and not self.es_reserva_publica
+                and bloqueo_limite_altas(self.psicologo) is not None
+            )
+        return self._al_limite_de_altas_cache
 
     def clean_dni(self):
         """Normalize the DNI (no dots, spaces nor hyphens; empty -> None)."""
@@ -209,6 +230,8 @@ class DatosPacienteForm(forms.Form):
                     )
 
         dni = cleaned_data.get("dni")
+        if self._al_limite_de_altas():
+            return cleaned_data
         if cleaned_data.get("email") and dni and Persona.objects.filter(
             dni=dni
         ).exists():
@@ -977,6 +1000,26 @@ class PacienteNuevoForm(DatosPacienteForm):
         self.fields["obra_social"].queryset = ObraSocialProfesional.objects.filter(
             psicologo=psicologo
         )
+
+
+class CorregirEmailPacienteForm(forms.Form):
+    """New email for a patient whose account was never used ("Corregir el mail").
+
+    Only the format here: who can be corrected and whether the email is
+    free is checked under the locks (``services.corregir_email_paciente``).
+    """
+
+    email = forms.EmailField(
+        label="Mail correcto",
+        max_length=254,
+        error_messages={
+            "required": "Escribí el mail correcto.",
+            "invalid": "Escribí un mail válido, por ejemplo nombre@ejemplo.com.",
+        },
+    )
+
+    def clean_email(self):
+        return normalizar_email(self.cleaned_data["email"])
 
 
 class ReprogramarTurnoForm(forms.Form):
