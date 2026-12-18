@@ -1705,7 +1705,7 @@ class NombreYAccionesTests(_PanelMixin, TestCase):
             respuesta,
             f'<td role="cell" class="tabla-admin__acciones">'
             f'<a href="{self.url_ficha}" class="btn btn-secondary btn-sm">Ver y modificar'
-            f'<span class="visually-hidden"> la cuenta de Ana Horarios</span></a></td>',
+            f'<span class="visually-hidden">&nbsp;la cuenta de Ana Horarios</span></a></td>',
             html=True,
         )
         # "Acciones" va después de "Comisión".
@@ -1718,7 +1718,7 @@ class NombreYAccionesTests(_PanelMixin, TestCase):
         self.assertContains(
             respuesta,
             f'<a href="{url_ficha}" class="btn btn-secondary btn-sm">Ver y modificar'
-            f'<span class="visually-hidden"> la cuenta de psico2@example.com</span></a>',
+            f'<span class="visually-hidden">&nbsp;la cuenta de psico2@example.com</span></a>',
             html=True,
         )
 
@@ -1730,6 +1730,6 @@ class NombreYAccionesTests(_PanelMixin, TestCase):
         self.assertContains(
             respuesta,
             f'<a href="{self.url_ficha}{escape(sufijo)}" class="btn btn-secondary btn-sm">Ver y modificar'
-            f'<span class="visually-hidden"> la cuenta de Ana Horarios</span></a>',
+            f'<span class="visually-hidden">&nbsp;la cuenta de Ana Horarios</span></a>',
             html=True,
         )
