@@ -1,8 +1,9 @@
 {# Casilla obligatoria de confirmación de una acción (field: el BooleanField "confirmar"; id: el id del input). Con el form fallido conserva la marca y muestra el error ligado a la casilla. #}
+{% load administracion_tags %}
 <div class="field">
   <label class="aceptar-politica" for="{{ id }}">
     <input type="checkbox" name="{{ field.html_name }}" id="{{ id }}" required{% if field.value %} checked{% endif %}{% if field.errors %} aria-invalid="true" aria-describedby="{{ id }}-error"{% endif %}>
-    <span>{{ field.label }} <span class="secondary-cell">Cuenta: {{ psicologo.first_name }} {{ psicologo.last_name }} ({{ psicologo.email }}).</span></span>
+    <span>{{ field.label }} <span class="secondary-cell">Cuenta: {{ psicologo|nombre_profesional }} ({{ psicologo.email }}).</span></span>
   </label>
   {% if field.errors %}
     <div class="field-error" id="{{ id }}-error" data-para="{{ id }}">{{ field.errors|striptags }}</div>

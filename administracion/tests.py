@@ -1657,3 +1657,79 @@ class ErroresDeAccionTests(_PanelMixin, TestCase):
     def test_no_admin_sigue_siendo_404(self):
         self.client.force_login(self.psicologo)
         self.assertEqual(self._post("dar_pro", {"meses": "99"}).status_code, 404)
+
+
+class NombreYAccionesTests(_PanelMixin, TestCase):
+    """Profesional sin nombre cargado y columna "Acciones" de la lista."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.admin)
+        self.url_ficha = reverse("administracion:profesional", args=[self.psicologo.pk])
+
+    def _sin_nombre(self, numero=2, first_name="", last_name=""):
+        psicologo = self._psicologo(numero, first_name=first_name, last_name=last_name)
+        return psicologo, reverse("administracion:profesional", args=[psicologo.pk])
+
+    def test_sin_nombre_en_la_lista_linkea_a_la_ficha(self):
+        # Vacío o solo espacios: el link nunca queda sin texto.
+        for numero, nombre, apellido in ((2, "", ""), (3, "   ", " ")):
+            with self.subTest(nombre=nombre, apellido=apellido):
+                _, url_ficha = self._sin_nombre(numero, nombre, apellido)
+                respuesta = self.client.get(self.url)
+                self.assertContains(
+                    respuesta,
+                    f'<a href="{url_ficha}" class="tabla-admin__sin-nombre">Sin nombre cargado</a>',
+                    html=True,
+                )
+        # Con nombre: el nombre completo, sin la clase.
+        self.assertContains(
+            self.client.get(self.url),
+            f'<a href="{self.url_ficha}">Ana Horarios</a>',
+            html=True,
+        )
+
+    def test_sin_nombre_en_la_ficha(self):
+        _, url_ficha = self._sin_nombre()
+        respuesta = self.client.get(url_ficha)
+        self.assertContains(respuesta, "<title>Sin nombre cargado · Administración · Psiquito</title>", html=True)
+        self.assertContains(respuesta, "<h1>Sin nombre cargado</h1>", html=True)
+        # La casilla de confirmación de cada acción nombra la cuenta.
+        self.assertContains(respuesta, "Cuenta: Sin nombre cargado (psico2@example.com).")
+        self.assertNotContains(respuesta, "Cuenta:  (")
+
+    def test_columna_acciones(self):
+        respuesta = self.client.get(self.url)
+        self.assertContains(respuesta, '<th scope="col" role="columnheader">Acciones</th>', html=True)
+        self.assertContains(
+            respuesta,
+            f'<td role="cell" class="tabla-admin__acciones">'
+            f'<a href="{self.url_ficha}" class="btn btn-secondary btn-sm">Ver y modificar'
+            f'<span class="visually-hidden"> la cuenta de Ana Horarios</span></a></td>',
+            html=True,
+        )
+        # "Acciones" va después de "Comisión".
+        contenido = respuesta.content.decode()
+        self.assertLess(contenido.index(">Comisión</th>"), contenido.index(">Acciones</th>"))
+
+    def test_acciones_sin_nombre_usa_el_email(self):
+        _, url_ficha = self._sin_nombre()
+        respuesta = self.client.get(self.url)
+        self.assertContains(
+            respuesta,
+            f'<a href="{url_ficha}" class="btn btn-secondary btn-sm">Ver y modificar'
+            f'<span class="visually-hidden"> la cuenta de psico2@example.com</span></a>',
+            html=True,
+        )
+
+    def test_acciones_conserva_volver(self):
+        respuesta = self.client.get(self.url, {"q": "ana", "estado": "gratis"})
+        sufijo = "?" + urlencode({"volver": f"{self.url}?q=ana&estado=gratis"})
+        # El link del nombre y el botón "Ver y modificar", con el mismo sufijo.
+        self.assertContains(respuesta, f'href="{self.url_ficha}{escape(sufijo)}"', count=2)
+        self.assertContains(
+            respuesta,
+            f'<a href="{self.url_ficha}{escape(sufijo)}" class="btn btn-secondary btn-sm">Ver y modificar'
+            f'<span class="visually-hidden"> la cuenta de Ana Horarios</span></a>',
+            html=True,
+        )

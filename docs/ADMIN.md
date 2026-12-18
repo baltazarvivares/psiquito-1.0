@@ -70,9 +70,11 @@ cuyo último cobro fue rechazado (también durante la prueba).
   aparecer).
 - **Filtro** por estado del plan (los de la tabla de arriba).
 - **Paginación** de 50 por página; los filtros se conservan al paginar.
-- **Columnas**: nombre (link a la ficha), email, plan/estado (con "hasta"
-  o desde cuándo venció), alta, turnos, pacientes y comisión vigente (y si
-  es personalizada).
+- **Columnas**: nombre (link a la ficha; si no tiene nombre ni apellido
+  cargados dice "Sin nombre cargado"), email, plan/estado (con "hasta" o
+  desde cuándo venció), alta, turnos, pacientes, comisión vigente (y si es
+  personalizada) y **Acciones**: el botón "Ver y modificar", que abre la
+  ficha (donde están las acciones) conservando los filtros de la lista.
 
 En el celular las tablas pasan a tarjetas.
 

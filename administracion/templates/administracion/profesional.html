@@ -1,13 +1,14 @@
 {% extends "administracion/base.html" %}
+{% load administracion_tags %}
 
-{% block title %}{{ psicologo.first_name }} {{ psicologo.last_name }} · Administración · Psiquito{% endblock %}
+{% block title %}{{ psicologo|nombre_profesional }} · Administración · Psiquito{% endblock %}
 
 {% block content %}
   <p class="admin-volver"><a href="{{ volver }}"><span aria-hidden="true">←</span> Volver a la lista</a></p>
 
   <div class="page-header admin-ficha-header">
     <div>
-      <h1>{{ psicologo.first_name }} {{ psicologo.last_name }}</h1>
+      <h1>{{ psicologo|nombre_profesional }}</h1>
       <p class="page-subtitle admin-ficha-header__email">{{ psicologo.email }}</p>
       <div class="admin-ficha-header__estado">{% include "administracion/_estado.html" %}</div>
     </div>

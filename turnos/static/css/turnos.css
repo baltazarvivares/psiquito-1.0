@@ -3710,6 +3710,17 @@ form fieldset.field legend {
   white-space: nowrap;
 }
 
+/* Profesional sin nombre ni apellido: el link dice "Sin nombre cargado" en
+   cursiva, para que no se confunda con un nombre. */
+.tabla-admin__sin-nombre {
+  font-style: italic;
+}
+
+/* Columna Acciones: el botón (44px de alto por .btn) en una sola línea. */
+.tabla-admin__acciones {
+  white-space: nowrap;
+}
+
 /* Paginación: números con aria-current, cada link de 44px. */
 .paginacion-admin {
   flex-direction: column;
@@ -3937,6 +3948,16 @@ form fieldset.field legend {
 
   .tabla-admin--apilable th[scope="row"] a {
     margin: 0;
+  }
+
+  /* Acciones: sin etiqueta (el texto del botón alcanza) y a todo el ancho
+     de la tarjeta. */
+  .tabla-admin--apilable .tabla-admin__acciones {
+    padding-top: var(--esp-3);
+  }
+
+  .tabla-admin--apilable .tabla-admin__acciones .btn {
+    width: 100%;
   }
 
   /* Nombre de la columna arriba de cada dato (el nombre de la fila no lo
