@@ -6,6 +6,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -13,8 +15,6 @@
       <p class="page-subtitle">Tus datos profesionales y el link de tu agenda.</p>
     </div>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   {% if matricula_provisoria %}
     <div class="alert alert--error" role="alert">

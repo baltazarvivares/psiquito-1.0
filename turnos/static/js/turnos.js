@@ -938,3 +938,38 @@ if (menusAcciones.length) {
 
   actualizar();
 })();
+
+// Barra lateral: en celular/tablet se pliega detrás del botón "Menú", que
+// además muestra en qué sección estás. En PC el botón no se ve (CSS).
+document.querySelectorAll("[data-sidebar]").forEach((sidebar) => {
+  const boton = sidebar.querySelector("[data-sidebar-toggle]");
+  if (!boton) {
+    return;
+  }
+  const actual = sidebar.querySelector('[aria-current="page"] .sidebar__texto');
+  const etiqueta = sidebar.querySelector("[data-sidebar-actual]");
+  if (actual && etiqueta) {
+    etiqueta.textContent = actual.textContent;
+  }
+  boton.hidden = false;
+
+  const fijar = (abierta) => {
+    sidebar.classList.toggle("sidebar--abierta", abierta);
+    boton.setAttribute("aria-expanded", abierta ? "true" : "false");
+  };
+  boton.addEventListener("click", () => {
+    fijar(boton.getAttribute("aria-expanded") !== "true");
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && boton.getAttribute("aria-expanded") === "true") {
+      fijar(false);
+      boton.focus();
+    }
+  });
+  // Tocar afuera del menú lo cierra.
+  document.addEventListener("click", (event) => {
+    if (boton.getAttribute("aria-expanded") === "true" && !sidebar.contains(event.target)) {
+      fijar(false);
+    }
+  });
+});

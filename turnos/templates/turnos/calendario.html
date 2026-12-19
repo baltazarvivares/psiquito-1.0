@@ -7,6 +7,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   {% with volver=request.get_full_path|urlencode %}
   <div class="page-header">
@@ -19,8 +21,6 @@
       <a href="{% url 'turnos:bloqueos' %}?fecha={{ cal.fecha|date:'Y-m-d' }}&amp;next={{ volver }}" class="btn btn-secondary">Bloquear un horario</a>
     </div>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   <details class="card link-agenda-plegable">
     <summary class="link-agenda-plegable__resumen">Link para que tus pacientes reserven <span class="link-agenda-plegable__accion" aria-hidden="true"><span class="link-agenda-plegable__mostrar">Mostrar ▾</span><span class="link-agenda-plegable__ocultar">Ocultar ▴</span></span></summary>

@@ -7885,9 +7885,12 @@ class ObrasSocialesProfesionalTests(_PsicologoYPacienteMixin, TestCase):
     def test_tab_pacientes_en_la_navegacion(self):
         self.client.force_login(self.psicologo)
         response = self.client.get(self.url)
-        self.assertContains(response, 'aria-current="page">Pacientes</a>', html=False)
         contenido = response.content.decode()
-        self.assertLess(contenido.index(">Pacientes</a>"), contenido.index(">Mi perfil</a>"))
+        self.assertRegex(
+            contenido,
+            r'section-tabs__item--active" aria-current="page">.*?<span class="sidebar__texto">Pacientes</span>',
+        )
+        self.assertLess(contenido.index(">Pacientes</span>"), contenido.index(">Mi perfil</span>"))
 
     # --- La Lista (agenda) muestra la etiqueta ---
 
@@ -8566,14 +8569,18 @@ class AnalisisVistaTests(_AnalisisMixin, TestCase):
         )
         self._t(date(2026, 3, 12), 9, psicologo=self.otro_psicologo, estado=Turno.ESTADO_CANCELADO)
 
-    def test_pestana_despues_de_mi_perfil(self):
+    def test_pestana_despues_de_pagos(self):
         self.client.force_login(self.psicologo)
         r = self.client.get(reverse("turnos:analisis"))
         self.assertEqual(r.status_code, 200)
-        tabs = re.findall(r'href="([^"]+)" class="section-tabs__item', r.content.decode())
-        posicion = tabs.index(reverse("turnos:perfil"))
+        contenido = r.content.decode()
+        tabs = re.findall(r'href="([^"]+)" class="section-tabs__item', contenido)
+        posicion = tabs.index(reverse("pagos:panel"))
         self.assertEqual(tabs[posicion + 1], reverse("turnos:analisis"))
-        self.assertContains(r, 'section-tabs__item--active" aria-current="page">Análisis</a>')
+        self.assertRegex(
+            contenido,
+            r'section-tabs__item--active" aria-current="page">.*?<span class="sidebar__texto">Análisis</span>',
+        )
 
     def test_mes_actual_por_defecto(self):
         self.client.force_login(self.psicologo)
