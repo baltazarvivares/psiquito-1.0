@@ -3902,7 +3902,8 @@ def quitar_paciente(psicologo, paciente, ahora=None):
     adding to the roster). Raises ``PacienteFueraDeCartera`` if they were
     not in it, and ``PacienteConTurnosFuturos`` if they have upcoming
     appointments or an active series with the psychologist. Nothing else is
-    touched: past appointments, the ``FichaPaciente`` and the account stay
+    touched: past appointments, the ``FichaPaciente`` (with its clinical
+    notes, reachable from "Notas clínicas") and the account stay
     (with past appointments they keep showing in the patients page, see
     ``pacientes_del_psicologo``, but no longer count for the plan's limit).
     """
@@ -4277,7 +4278,7 @@ def listar_pacientes_psicologo(psicologo, obra_social="", busqueda=""):
     ``obra_social``: ``""`` (all), ``FILTRO_SIN_OBRA_SOCIAL`` or the id of
     one of the psychologist's health insurances (anything else is ignored).
     Each patient gets ``obra_social_id_ficha`` / ``obra_social_nombre``,
-    ``en_cartera`` and ``sin_contrasena`` (no usable password yet: they can
+    ``en_cartera``, ``tiene_notas`` (clinical notes in the file) and ``sin_contrasena`` (no usable password yet: they can
     be sent the invitation again) annotated: no extra query per patient.
     """
     ficha = FichaPaciente.objects.filter(
@@ -4291,6 +4292,8 @@ def listar_pacientes_psicologo(psicologo, obra_social="", busqueda=""):
         obra_social_nombre=Subquery(ficha.values("obra_social__nombre")[:1]),
         # False: quitado de la cartera, se lista por sus turnos pasados.
         en_cartera=Exists(en_cartera),
+        # Tiene notas clínicas de este profesional (app historia).
+        tiene_notas=Exists(ficha.filter(notas_clinicas__isnull=False)),
         sin_contrasena=ExpressionWrapper(
             Q(password__startswith=UNUSABLE_PASSWORD_PREFIX), output_field=BooleanField()
         ),

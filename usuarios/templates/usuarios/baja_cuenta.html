@@ -25,6 +25,20 @@
     </div>
   {% endif %}
 
+  {% if es_profesional and cantidad_notas %}
+    <div class="alert alert--error" id="aviso-notas-clinicas">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <div>
+        <p><strong>Al eliminar tu cuenta se borran todas tus notas clínicas ({{ cantidad_notas }} nota{{ cantidad_notas|pluralize }} de {{ pacientes_con_notas }} paciente{{ pacientes_con_notas|pluralize }}) y no se pueden recuperar.</strong></p>
+        <p>No es obligatorio, pero te recomendamos descargarlas antes: la historia clínica de tus pacientes se tiene que conservar durante 10 años (Ley 26.529).</p>
+        <form method="post" action="{% url 'historia:descargar_todas' %}">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-secondary">Descargar todas mis notas clínicas (.zip)</button>
+        </form>
+      </div>
+    </div>
+  {% endif %}
+
   <section class="card" aria-labelledby="titulo-que-pasa">
     <h2 class="card__title" id="titulo-que-pasa">Qué pasa si das de baja tu cuenta</h2>
     <ul>
@@ -35,9 +49,11 @@
         <li>Desvinculamos tu cuenta de Mercado Pago.</li>
         {% if suscripcion_vigente %}<li><strong>Cancelamos tu suscripción al plan Pro</strong> en Mercado Pago.</li>{% endif %}
         <li>Tus pacientes conservan sus propias cuentas; dejan de estar en tu lista.</li>
+        <li><strong>Borramos todas tus notas clínicas</strong> y sus agregados, también las de pacientes que dieron de baja su cuenta.</li>
         <li>Los turnos y pagos pasados quedan guardados sin tus datos personales (son también registros contables y de tus pacientes).</li>
       {% else %}
         <li>Los turnos y pagos pasados quedan guardados sin tus datos personales, porque también son registros de los profesionales que te atendieron. Ellos van a ver "Paciente dado de baja".</li>
+        <li>Si un profesional escribió notas clínicas de tus sesiones, las conserva como historia clínica (Ley 26.529), con tu nombre, apellido, DNI y fecha de nacimiento. Si querés una copia, pedísela a tu profesional antes.</li>
       {% endif %}
       <li>Te mandamos un mail de aviso a {{ request.user.email }}.</li>
       <li>Más adelante podés crear una cuenta nueva con el mismo mail, pero empieza de cero.</li>
@@ -64,6 +80,15 @@
           </label>
           {% include "usuarios/_campo_error.html" with errores=form.confirmar.errors para="baja-confirmar" %}
         </div>
+        {% if es_profesional and cantidad_notas %}
+          <div class="field">
+            <label class="aceptar-legal" for="baja-confirmar-notas">
+              <input type="checkbox" id="baja-confirmar-notas" name="confirmar_notas" required aria-describedby="aviso-notas-clinicas{% if form.confirmar_notas.errors %} baja-confirmar-notas-error{% endif %}"{% if form.confirmar_notas.errors %} aria-invalid="true"{% endif %}>
+              <span>{{ form.confirmar_notas.label }}</span>
+            </label>
+            {% include "usuarios/_campo_error.html" with errores=form.confirmar_notas.errors para="baja-confirmar-notas" %}
+          </div>
+        {% endif %}
         <div class="form-actions">
           <a href="{% url 'usuarios:mi_cuenta' %}" class="btn btn-secondary">No, volver</a>
           <button type="submit" class="btn btn-danger">Dar de baja mi cuenta definitivamente</button>

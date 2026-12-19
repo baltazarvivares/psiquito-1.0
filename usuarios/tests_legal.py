@@ -6,6 +6,7 @@ from datetime import date, time, timedelta
 from decimal import Decimal
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
 from django.contrib.messages import get_messages
 from django.contrib.sessions.models import Session
@@ -181,7 +182,7 @@ class PaginasLegalesTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "Política de privacidad")
-        self.assertContains(response, "Versión 1.0")
+        self.assertContains(response, f"Versión {settings.LEGAL_VERSION_PRIVACIDAD}")
         self.assertContains(response, "18 de diciembre de 2026")
         self.assertContains(response, "AGENCIA DE ACCESO A LA INFORMACIÓN PÚBLICA")
         self.assertContains(response, "10 días corridos")
@@ -285,8 +286,8 @@ class ConsentimientoRegistroTests(TestCase):
         psicologo = Psicologo.objects.get(email="nueva.psico@example.com")
         aceptacion = AceptacionLegal.objects.get(persona=psicologo)
         self.assertEqual(aceptacion.origen, AceptacionLegal.ORIGEN_REGISTRO)
-        self.assertEqual(aceptacion.version_privacidad, "1.0")
-        self.assertEqual(aceptacion.version_terminos, "1.0")
+        self.assertEqual(aceptacion.version_privacidad, settings.LEGAL_VERSION_PRIVACIDAD)
+        self.assertEqual(aceptacion.version_terminos, settings.LEGAL_VERSION_TERMINOS)
 
 
 class ConsentimientoReservaPublicaTests(_AgendaPublicaMixin, TestCase):
@@ -323,15 +324,15 @@ class ConsentimientoReservaPublicaTests(_AgendaPublicaMixin, TestCase):
             response = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertTemplateUsed(response, "turnos/reserva_revisa_tu_mail.html")
         retencion = Turno.objects.get(psicologo=self.psicologo)
-        self.assertEqual(retencion.reserva_version_privacidad, "1.0")
-        self.assertEqual(retencion.reserva_version_terminos, "1.0")
+        self.assertEqual(retencion.reserva_version_privacidad, settings.LEGAL_VERSION_PRIVACIDAD)
+        self.assertEqual(retencion.reserva_version_terminos, settings.LEGAL_VERSION_TERMINOS)
 
         self._confirmar_desde_el_mail()
 
         paciente = Paciente.objects.get(email="nueva.paciente@example.com")
         aceptacion = AceptacionLegal.objects.get(persona=paciente)
         self.assertEqual(aceptacion.origen, AceptacionLegal.ORIGEN_RESERVA_PUBLICA)
-        self.assertEqual(aceptacion.version_privacidad, "1.0")
+        self.assertEqual(aceptacion.version_privacidad, settings.LEGAL_VERSION_PRIVACIDAD)
         self.assertEqual(aceptacion.aceptada_en, retencion.creado_en)
         retencion.refresh_from_db()
         self.assertEqual(retencion.paciente_id, paciente.pk)
@@ -450,7 +451,8 @@ class MiddlewareAceptacionTests(TestCase):
 
     def test_una_version_nueva_pide_aceptar_otra_vez(self):
         AceptacionLegal.objects.create(
-            persona=self.psicologo, version_privacidad="1.0", version_terminos="1.0",
+            persona=self.psicologo, version_privacidad=settings.LEGAL_VERSION_PRIVACIDAD,
+            version_terminos=settings.LEGAL_VERSION_TERMINOS,
             origen=AceptacionLegal.ORIGEN_REGISTRO,
         )
         self.assertEqual(self.client.get(reverse("turnos:agenda")).status_code, 200)

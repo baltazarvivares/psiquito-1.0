@@ -72,6 +72,8 @@ def contexto_legal():
         "vigencia_privacidad": _fecha(settings.LEGAL_VIGENCIA_PRIVACIDAD),
         "version_terminos": settings.LEGAL_VERSION_TERMINOS,
         "vigencia_terminos": _fecha(settings.LEGAL_VIGENCIA_TERMINOS),
+        # Plazo para editar una nota clínica (los textos lo citan).
+        "horas_edicion_notas": settings.NOTAS_EDICION_HORAS,
     }
 
 

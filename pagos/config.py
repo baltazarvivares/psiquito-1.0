@@ -135,13 +135,15 @@ def origenes_csrf_confiables(site_url, extra=()):
     return origenes
 
 
-def validar_claves_tokens(valor):
+def validar_claves_tokens(valor, nombre="MP_TOKENS_CLAVE"):
     """Parse MP_TOKENS_CLAVE: one or more comma-separated Fernet keys.
 
     Returns the list of keys (empty if ``valor`` is empty). The first key
     encrypts and all of them decrypt (key rotation, see ``pagos.cifrado``).
     Raises ``ImproperlyConfigured`` if any item is not a valid Fernet key; the
-    message says which position, never the value.
+    message says which position, never the value. ``nombre`` is the
+    variable named in the message (also used for NOTAS_CLAVE, see
+    ``historia.config``).
     """
     claves = [clave.strip() for clave in (valor or "").split(",") if clave.strip()]
     for posicion, clave in enumerate(claves, start=1):
@@ -149,7 +151,7 @@ def validar_claves_tokens(valor):
             Fernet(clave)
         except (ValueError, TypeError):
             raise ImproperlyConfigured(
-                f"MP_TOKENS_CLAVE: la clave número {posicion} no es una clave "
+                f"{nombre}: la clave número {posicion} no es una clave "
                 "Fernet válida. Generá una con:\n"
                 '    python -c "from cryptography.fernet import Fernet; '
                 'print(Fernet.generate_key().decode())"'

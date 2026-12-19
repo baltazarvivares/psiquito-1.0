@@ -1137,7 +1137,8 @@ def quitar_paciente_vista(request, id_paciente):
     else:
         messages.success(
             request,
-            f"Quitaste a {paciente} de tus pacientes. Sus turnos anteriores no se borraron.",
+            f"Quitaste a {paciente} de tus pacientes. Sus turnos anteriores no se borraron "
+            "y, si le escribiste notas clínicas, siguen en \"Notas clínicas\".",
         )
     return redirect(_safe_next(request) or reverse("turnos:pacientes"))
 

@@ -11,6 +11,13 @@ porque son registros de su propia agenda (ya los ve en su panel y en el
 CSV de "Análisis"); NO van el mail, el DNI ni el teléfono de los pacientes,
 que son datos de ellos y no hacen falta para entender el registro.
 
+Notas clínicas (app historia): nunca su texto. El paciente ve, por cada
+profesional que le escribió notas, solo cuántas son y que para pedir una
+copia tiene que contactarlo (las notas son la historia clínica que lleva el
+profesional, Ley 26.529). El profesional ve solo cuántas escribió y la
+indicación de usar "Notas clínicas > Descargar todas" (son datos de salud de
+sus pacientes, no datos de su cuenta).
+
 Una exportación por cuenta cada ``INTERVALO_EXPORTACION`` (``ExportacionDatos``).
 """
 
@@ -20,6 +27,7 @@ from django.db import transaction
 from django.urls import reverse
 from django.utils import timezone
 
+from historia.services import notas_por_profesional, resumen_notas
 from pagos.cuentas import enmascarar_user_id
 from pagos.models import ConfiguracionCobro, CuentaMercadoPago, Pago
 from planes.models import Suscripcion
@@ -168,6 +176,19 @@ def _paciente(paciente):
         ],
         "turnos": [_turno(turno, con_profesional=True) for turno in turnos],
         "pagos": [_pago(pago, con_profesional=True) for pago in pagos],
+        # Solo la cantidad: nunca el texto de las notas.
+        "notas_clinicas": [
+            {
+                "profesional": str(psicologo),
+                "cantidad": cantidad,
+                "aviso": (
+                    f"Tu profesional ({psicologo}) registró {cantidad} "
+                    f"nota{'s' if cantidad != 1 else ''} clínica{'s' if cantidad != 1 else ''}. "
+                    "Para pedir una copia, contactalo/a."
+                ),
+            }
+            for psicologo, cantidad in notas_por_profesional(paciente)
+        ],
     }
 
 
@@ -244,6 +265,21 @@ def _profesional(psicologo):
         # mail, DNI ni teléfono.
         "turnos": [_turno(turno, con_paciente=True) for turno in turnos],
         "pagos": [_pago(pago, con_comision=True) for pago in pagos],
+        "notas_clinicas": _notas_profesional(psicologo),
+    }
+
+
+def _notas_profesional(psicologo):
+    """Only how many notes there are: they are health data of the patients."""
+    cantidad, pacientes = resumen_notas(psicologo)
+    return {
+        "cantidad": cantidad,
+        "pacientes": pacientes,
+        "aviso": (
+            "Las notas clínicas no van en este archivo: son datos de salud de tus "
+            "pacientes. Para descargarlas, entrá a \"Notas clínicas\" y tocá "
+            "\"Descargar todas las notas\"."
+        ),
     }
 
 

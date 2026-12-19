@@ -29,6 +29,15 @@ deadlock y aborta una transacción (se reintenta; nada queda inconsistente).
 Ver docs/PAGOS.md (concurrencia). Bajo el
 lock se vuelven a revisar las reglas. Nada de HTTP con el lock tomado.
 
+Notas clínicas (app historia, ver docs/PRIVACIDAD.md): las fichas de un
+paciente que tienen notas NO se borran: antes de anonimizar se copian en la
+ficha su nombre, apellido, DNI y fecha de nacimiento
+(``historia.services.conservar_historias_del_paciente``), porque la historia
+clínica se conserva (Ley 26.529, art. 18). Las fichas sin notas se borran
+como siempre. Las de un profesional se borran todas: primero sus notas, en
+forma explícita (``NotaClinica.ficha`` es PROTECT), y después las fichas; si la baja la pide el propio profesional y tiene notas, tiene que
+confirmar que entiende que se borran (``confirmo_borrar_notas``).
+
 Sesiones: no se borran filas de sesión. Quedan inválidas solas: la cuenta
 queda inactiva y con otro hash de contraseña, y ``ModelBackend.get_user`` las
 rechaza en el próximo request. Las filas vencidas las limpia
@@ -49,6 +58,12 @@ from django.urls import reverse
 from django.utils import timezone, translation
 from django.utils.crypto import get_random_string
 
+from historia.models import NotaClinica
+from historia.services import (
+    conservar_historias_del_paciente,
+    fichas_sin_notas,
+    resumen_notas,
+)
 from pagos.cuentas import DesvinculacionNoPermitida, desvincular, motivo_no_desvinculable
 from pagos.models import CuentaMercadoPago, Pago
 from pagos.services import borrar_textos_libres_de_eventos
@@ -110,6 +125,10 @@ MENSAJE_MP_NO_DESVINCULABLE = "La cuenta de Mercado Pago no se puede desvincular
 MENSAJE_SUSCRIPCION_NO_CANCELADA = (
     "No se pudo cancelar la suscripción al plan Pro ({motivo}). La cuenta no se dio de "
     "baja: probá de nuevo en unos minutos."
+)
+MENSAJE_CONFIRMAR_BORRADO_NOTAS = (
+    "Tenés notas clínicas: para dar de baja la cuenta, marcá la casilla que confirma "
+    "que entendés que se borran todas."
 )
 MENSAJE_SUSCRIPCION_VIGENTE = (
     "La suscripción al plan Pro todavía figura vigente. Probá de nuevo en unos minutos."
@@ -315,7 +334,9 @@ def _anonimizar_paciente(paciente, email_original):
         fechaNacimiento=None, obraSocial=None, aporte=None
     )
     # La etiqueta de obra social que le puso cada profesional y las carteras.
-    FichaPaciente.objects.filter(paciente_id=paciente.pk).delete()
+    # Las fichas con notas clínicas se conservan (ya con la copia de sus
+    # datos, ver conservar_historias_del_paciente en _dar_de_baja_bajo_lock).
+    fichas_sin_notas(FichaPaciente.objects.filter(paciente_id=paciente.pk)).delete()
     Psicologo.pacientes.through.objects.filter(paciente_id=paciente.pk).delete()
     Serie.objects.filter(paciente_id=paciente.pk).update(activa=False)
     # Reservas por verificar (nunca tienen pagos): con su cuenta o con su mail.
@@ -337,6 +358,10 @@ def _anonimizar_profesional(psicologo):
     Horario.objects.filter(psicologo_id=psicologo.pk).delete()
     # El motivo de un bloqueo es texto libre (puede nombrar personas).
     Bloqueo.objects.filter(psicologo_id=psicologo.pk).delete()
+    # Sus notas clínicas (los agregados caen por CASCADE), también las de
+    # pacientes que ya habían dado de baja su cuenta. Explícito y antes de las
+    # fichas: NotaClinica.ficha es PROTECT, así ningún otro borrado se las lleva.
+    NotaClinica.objects.filter(ficha__psicologo_id=psicologo.pk).delete()
     FichaPaciente.objects.filter(psicologo_id=psicologo.pk).delete()
     ObraSocialProfesional.objects.filter(psicologo_id=psicologo.pk).delete()
     # Sus pacientes conservan sus cuentas: solo salen de la cartera.
@@ -409,12 +434,39 @@ def _avisar_baja(email, nombre, tipo):
         logger.error("No se pudo enviar el aviso de baja de una cuenta (%s).", type(exc).__name__)
 
 
-def dar_de_baja(persona, origen=BajaCuenta.ORIGEN_USUARIO, admin=None, ahora=None):
+def tiene_notas_clinicas(roles):
+    """``(notas, pacientes)`` the professional wrote, or ``(0, 0)`` (not a professional)."""
+    if roles.psicologo is None:
+        return 0, 0
+    return resumen_notas(roles.psicologo)
+
+
+def _motivos_notas(roles, origen, confirmo_borrar_notas):
+    """The checkbox about deleting the clinical notes (own baja of a professional with notes)."""
+    if (
+        origen == BajaCuenta.ORIGEN_USUARIO
+        and not confirmo_borrar_notas
+        and tiene_notas_clinicas(roles)[0]
+    ):
+        return [MENSAJE_CONFIRMAR_BORRADO_NOTAS]
+    return []
+
+
+def dar_de_baja(
+    persona,
+    origen=BajaCuenta.ORIGEN_USUARIO,
+    admin=None,
+    ahora=None,
+    confirmo_borrar_notas=False,
+):
     """Close the account: anonymize it, keep its appointments and payments.
 
     Raises ``BajaNoPermitida`` (nothing changes) when ``motivos_baja`` gives
     any reason, when the Pro subscription cannot be cancelled, or when the
-    Mercado Pago account cannot be unlinked. Steps:
+    Mercado Pago account cannot be unlinked. A professional closing their own
+    account (``origen`` usuario) who has clinical notes must also pass
+    ``confirmo_borrar_notas`` (checked again under the lock): the notes are
+    deleted. From the admin panel they are deleted all the same. Steps:
 
     1. ``motivos_baja`` (read only, no lock).
     2. Professional with a current Pro subscription: ``cancelar_suscripcion``
@@ -431,7 +483,11 @@ def dar_de_baja(persona, origen=BajaCuenta.ORIGEN_USUARIO, admin=None, ahora=Non
     """
     ahora = ahora or timezone.now()
     roles = roles_de(persona)
-    motivos = motivos_baja(persona, ahora, roles)
+    # La casilla de las notas también va ANTES de cancelar la suscripción en
+    # Mercado Pago (y se revisa otra vez bajo el lock).
+    motivos = motivos_baja(persona, ahora, roles) + _motivos_notas(
+        roles, origen, confirmo_borrar_notas
+    )
     if motivos:
         raise BajaNoPermitida(motivos)
     suscripcion_cancelada = False
@@ -444,14 +500,16 @@ def dar_de_baja(persona, origen=BajaCuenta.ORIGEN_USUARIO, admin=None, ahora=Non
         suscripcion_cancelada = True
 
     try:
-        return _dar_de_baja_bajo_lock(persona, origen, admin, ahora, roles)
+        return _dar_de_baja_bajo_lock(
+            persona, origen, admin, ahora, roles, confirmo_borrar_notas
+        )
     except BajaNoPermitida as exc:
         if suscripcion_cancelada:
             raise BajaNoPermitida([MENSAJE_SUSCRIPCION_YA_CANCELADA, *exc.motivos]) from None
         raise
 
 
-def _dar_de_baja_bajo_lock(persona, origen, admin, ahora, roles):
+def _dar_de_baja_bajo_lock(persona, origen, admin, ahora, roles, confirmo_borrar_notas=False):
     """Step 3 of ``dar_de_baja`` (one transaction); returns the ``BajaCuenta``."""
     with transaction.atomic():
         if roles.psicologo is not None:
@@ -461,6 +519,7 @@ def _dar_de_baja_bajo_lock(persona, origen, admin, ahora, roles):
         motivos = motivos_baja(persona, ahora, roles)
         if roles.psicologo is not None and suscripcion_vigente_de(roles.psicologo) is not None:
             motivos.append(MENSAJE_SUSCRIPCION_VIGENTE)
+        motivos += _motivos_notas(roles, origen, confirmo_borrar_notas)
         if motivos:
             raise BajaNoPermitida(motivos)
         if roles.psicologo is not None:
@@ -470,6 +529,11 @@ def _dar_de_baja_bajo_lock(persona, origen, admin, ahora, roles):
                 raise BajaNoPermitida([str(exc)]) from None
 
         email_original, nombre = persona.email, persona.first_name
+        # Cuántas notas se borran (solo los números, para el historial del panel).
+        notas_borradas, pacientes_con_notas = tiene_notas_clinicas(roles)
+        if roles.paciente is not None:
+            # ANTES de anonimizar: copia sus datos en las fichas con notas.
+            conservar_historias_del_paciente(persona.pk, ahora)
         _anonimizar_persona(persona.pk, ahora)
         if roles.paciente is not None:
             _anonimizar_paciente(roles.paciente, email_original)
@@ -492,7 +556,11 @@ def _dar_de_baja_bajo_lock(persona, origen, admin, ahora, roles):
                 psicologo_id=persona.pk,
                 admin=admin,
                 accion=AccionAdmin.ACCION_DAR_DE_BAJA,
-                detalle="Cuenta dada de baja y anonimizada.",
+                detalle=(
+                    "Cuenta dada de baja y anonimizada. Notas clínicas borradas: "
+                    f"{notas_borradas} (de {pacientes_con_notas} "
+                    f"paciente{'' if pacientes_con_notas == 1 else 's'})."
+                ),
             )
         tipo = roles.tipo
         transaction.on_commit(lambda: _avisar_baja(email_original, nombre, tipo))

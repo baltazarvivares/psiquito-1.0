@@ -208,16 +208,21 @@ def baja_cuenta(request):
 
     POST runs ``bajas.dar_de_baja``; on success, logout of this request
     (the account's other sessions already stopped working) and the "dada de
-    baja" page. Blocked: the same page with the reasons (status 400). After
+    baja" page. A professional with clinical notes sees how many will be
+    deleted, a link to download them and a required checkbox. Blocked: the
+    same page with the reasons (status 400). After
     ``bajas.MAX_INTENTOS_BAJA`` wrong passwords in the window, the password
     is not even checked (status 429).
     """
     usuario = request.user
     roles = bajas.roles_de(usuario)
+    # Notas clínicas del profesional: se borran con la baja (aviso + casilla).
+    cantidad_notas, pacientes_con_notas = bajas.tiene_notas_clinicas(roles)
     form = ConfirmarBajaForm(
         request.POST or None,
         usuario=usuario,
         intentos_agotados=request.method == "POST" and bajas.intentos_baja_agotados(usuario),
+        con_notas=cantidad_notas > 0,
     )
     motivos = bajas.motivos_baja(usuario, roles=roles)
     status = 200
@@ -230,7 +235,11 @@ def baja_cuenta(request):
             status = 429
         if valido and not motivos:
             try:
-                bajas.dar_de_baja(usuario, origen=BajaCuenta.ORIGEN_USUARIO)
+                bajas.dar_de_baja(
+                    usuario,
+                    origen=BajaCuenta.ORIGEN_USUARIO,
+                    confirmo_borrar_notas=form.cleaned_data.get("confirmar_notas", False),
+                )
             except bajas.BajaNoPermitida as exc:
                 motivos = exc.motivos
             else:
@@ -245,6 +254,8 @@ def baja_cuenta(request):
             "es_profesional": roles.psicologo is not None,
             "es_paciente": roles.paciente is not None,
             "suscripcion_vigente": bajas.tiene_suscripcion_vigente(usuario, roles),
+            "cantidad_notas": cantidad_notas,
+            "pacientes_con_notas": pacientes_con_notas,
             "seccion": "perfil",
         },
         status=status,

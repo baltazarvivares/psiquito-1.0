@@ -4151,3 +4151,104 @@ form fieldset.field legend {
 .form-stack .form-actions {
   flex-wrap: wrap;
 }
+
+/* ---------- Notas clínicas (historia/paciente.html) ---------- */
+
+.notas-clinicas {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.nota-clinica {
+  padding: var(--esp-4) 0;
+  border-bottom: 1px solid var(--borde);
+}
+
+.nota-clinica:last-child {
+  border-bottom: none;
+}
+
+.nota-clinica--editable {
+  border-left: var(--borde-acento) solid var(--primario);
+  padding-left: var(--esp-4);
+}
+
+.nota-clinica__titulo {
+  margin: 0 0 var(--esp-1);
+  font-size: var(--texto-md);
+}
+
+.nota-clinica__meta {
+  margin: 0 0 var(--esp-3);
+  font-size: var(--texto-sm);
+  color: var(--texto-secundario);
+}
+
+.nota-clinica__estado {
+  font-weight: 600;
+  color: var(--texto);
+}
+
+/* El texto se muestra tal como se escribió (saltos de línea incluidos). */
+.nota-clinica__texto {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--texto-base);
+  line-height: 1.6;
+}
+
+.nota-clinica__texto--ilegible {
+  color: var(--peligro);
+  font-style: italic;
+}
+
+.nota-clinica__agregados {
+  list-style: none;
+  margin: var(--esp-4) 0 0;
+  padding: 0 0 0 var(--esp-4);
+  border-left: var(--borde-grueso) solid var(--borde);
+}
+
+.nota-clinica__agregado + .nota-clinica__agregado {
+  margin-top: var(--esp-4);
+}
+
+.nota-clinica__acciones {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--esp-3);
+  margin-top: var(--esp-4);
+}
+
+.nota-clinica__detalle {
+  margin-top: var(--esp-4);
+  flex: 1 1 320px;
+}
+
+.nota-clinica__acciones .nota-clinica__detalle {
+  margin-top: 0;
+}
+
+.nota-clinica__detalle > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  font-weight: 600;
+  color: var(--primario);
+  cursor: pointer;
+}
+
+.nota-clinica__detalle > summary:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.nota-clinica textarea,
+#nueva-nota textarea {
+  width: 100%;
+  min-height: 12em;
+  font: inherit;
+  line-height: 1.5;
+}

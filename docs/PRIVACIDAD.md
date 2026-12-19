@@ -12,7 +12,8 @@ llega por mail.
 > la página pública.
 
 Código: app `usuarios` (`legal.py`, `middleware.py`, `exportacion.py`,
-`bajas.py`, `models.py`, `config.py`).
+`bajas.py`, `models.py`, `config.py`); notas clínicas, app `historia` (ver
+[sección 6](#6-notas-clínicas-app-historia)).
 
 ---
 
@@ -127,6 +128,14 @@ devuelve un JSON (`mis-datos-psiquito-AAAAMMDD.json`) con:
 **Nunca** incluye: contraseña (ni su hash), tokens de Mercado Pago, ids de
 preferencia, links de pago, la cuenta cobradora, ni datos de otras cuentas.
 
+**Notas clínicas**: nunca su texto. El paciente recibe, por cada profesional
+que le escribió notas, solo la cantidad y el aviso "Tu profesional (X)
+registró N notas clínicas. Para pedir una copia, contactalo/a." (la copia
+de la historia clínica la entrega el profesional, que es el responsable).
+El profesional recibe solo cuántas notas escribió y de cuántos pacientes, y
+la indicación de usar "Notas clínicas → Descargar todas las notas": son
+datos de salud de sus pacientes, no datos de su cuenta.
+
 **Decisión sobre los pacientes en la exportación del profesional**: sus
 turnos van con el **nombre y apellido** del paciente, porque son registros
 de su propia agenda (ya los ve en su panel y en el CSV de "Análisis") y sin
@@ -214,7 +223,9 @@ impide la baja (`motivos_baja`).
 |---|---|---|
 | `Persona` | `first_name`, `last_name`, `genero`, `telefono` vacíos; `dni` NULL; `email` = `baja-<id>@invalid` (único; `invalid` sin punto no pasa la validación de los formularios, así nadie puede registrarlo); `username` = `baja.<id>` (con punto: el generador de usernames nunca lo produce); contraseña inutilizable; `is_active`, `is_staff`, `is_superuser` en False; `last_login` NULL; grupos y permisos vacíos; `dado_de_baja_en` = ahora. | Datos personales y acceso. El mail original queda **libre** para registrarse de nuevo. |
 | `Paciente` | `fechaNacimiento`, `obraSocial` y `aporte` NULL. | Datos personales. |
-| `FichaPaciente` (del paciente o del profesional) | Se borran (la obra social que le puso cada profesional). | Dato del paciente; sin valor para los registros. |
+| `FichaPaciente` del paciente | Las **sin notas clínicas** se borran (la obra social que le puso cada profesional). Las **con notas** se conservan: antes de anonimizar se copian en la ficha `baja_nombre`, `baja_apellido`, `baja_dni`, `baja_fecha_nacimiento` y `paciente_dado_de_baja_en`, y se vacían su obra social y la fecha de invitación (`historia.services.conservar_historias_del_paciente`). | La historia clínica se conserva 10 años (Ley 26.529, art. 18); el resto no tiene valor para los registros. |
+| `FichaPaciente` del profesional, `NotaClinica`, `AgregadoNota` | Se borran **todas**, también las fichas conservadas de pacientes dados de baja: primero las notas, explícitamente (los agregados caen por CASCADE), y después las fichas (`NotaClinica.ficha` es PROTECT). Si la baja la pide el profesional y tiene notas, la página lo avisa ("se borran todas tus notas clínicas (N notas de M pacientes)"), ofrece la descarga completa (no obligatoria) y exige la casilla "Entiendo que se borran todas mis notas clínicas" (`confirmo_borrar_notas`), que se revisa junto a `motivos_baja` **antes** de cancelar la suscripción Pro en Mercado Pago y otra vez bajo el lock. Desde el panel del administrador se borran igual, sin casilla, y el `AccionAdmin` guarda cuántas notas y de cuántos pacientes (solo los números). | Decisión del usuario: la historia la lleva el profesional; sin cuenta, nadie puede verla. |
+| `DescargaNotas` | **Se conservan** (profesional, fecha y si fue completa; la ficha queda NULL si se borró). | Auditoría sin contenido. |
 | Cartera (`Psicologo.pacientes`) | El paciente sale de todas; el profesional se queda sin pacientes. Las **cuentas de los pacientes** de un profesional dado de baja **se conservan**. | No contar para límites, no ofrecer acciones sobre una cuenta anonimizada. |
 | `Serie` | Quedan inactivas (no generan más turnos). | — |
 | `Turno` | **Se conservan** (fecha, hora, estado, precio, profesional y paciente). Se vacían los `reserva_*` (mail, nombre, apellido, teléfono, IP, versiones). Las reservas "por verificar" del paciente (con su cuenta o su mail) y las vencidas del profesional se borran. | Registro del profesional y contable. |
@@ -291,13 +302,89 @@ mail tiene cuenta o es paciente de alguien.
 
 ---
 
-## 6. Pendientes legales
+## 6. Notas clínicas (app `historia`)
+
+Cada profesional (plan Gratis y Pro) puede escribir notas de las sesiones
+de cada paciente: **datos de salud, dato sensible** (Ley 25.326, arts. 2 y
+7) que forman la **historia clínica** (Ley 26.529). Psiquito actúa como
+**encargado del tratamiento** (art. 25): el responsable de la historia es
+el profesional. Modelos: `historia.NotaClinica` (ficha, turno opcional,
+fecha de la sesión, texto cifrado, `creada_en`, `editada_en`),
+`historia.AgregadoNota` (nota, texto cifrado, `creado_en`) y
+`historia.DescargaNotas` (auditoría de descargas, sin contenido). Las notas
+cuelgan de la `FichaPaciente` del profesional.
+
+Decisiones (tomadas con el dueño del producto):
+
+1. **Visibilidad**: solo el profesional de la ficha. Ni el paciente (no las
+   ve en la web; "Descargar mis datos" solo trae la cantidad), ni otros
+   profesionales, ni el panel `/panel-admin/`, ni el admin de Django (los
+   modelos no están registrados). Una historia ajena o inexistente da 404,
+   no 403, para no revelar si existe. El profesional puede descargar las
+   notas de un paciente (.txt) para entregarle una copia (art. 14 de la Ley
+   26.529), o todas (.zip). Cada descarga queda en `DescargaNotas`.
+2. **Edición**: una nota se edita o se borra durante
+   `NOTAS_EDICION_HORAS` (default 24, variable opcional del .env, entre 1 y
+   72) desde que se creó; editar no reinicia el plazo. Después queda fija:
+   solo admite **agregados**, con fecha y hora, que nunca se editan ni se
+   borran. El plazo se valida en `historia.services` bajo lock (profesional
+   → fila de `Persona` del paciente con `of=("self",)`, la misma que toma
+   la baja → nota), no solo en la pantalla. Mientras una
+   nota es editable no admite agregados (se corrige directamente), así que
+   borrar una nota nunca borra agregados. La hora contra la que se compara
+   el plazo se toma **después** de obtener los locks: si un pedido esperó un
+   lock y mientras tanto venció el plazo, se rechaza. Los saltos de línea
+   (`\r\n` del navegador) se guardan como `\n` y el límite de 20.000
+   caracteres se cuenta así.
+3. **Baja del paciente**: la ficha con notas se conserva con la copia de
+   sus datos identificatorios (ver 4.2) y aparece en "Notas clínicas →
+   Pacientes dados de baja con notas clínicas", solo lectura (ver y
+   descargar; sin notas ni agregados nuevos). El paciente igual sale de la
+   cartera.
+4. **Baja del profesional**: se borran todas sus notas (ver 4.2). La
+   descarga no es obligatoria; la página de baja lo avisa y pide la casilla.
+5. **Quitar un paciente de la cartera** (`turnos.services.quitar_paciente`)
+   nunca borró la `FichaPaciente`, así que no toca las notas: el paciente
+   sale de la cartera y sus notas siguen en "Notas clínicas" (puede seguir
+   escribiéndole notas). Una ficha fuera de la cartera **no cuenta** para el
+   límite de pacientes del plan Gratis (se cuenta la cartera,
+   `planes.services.pacientes_que_cuentan`). Ningún otro flujo borra
+   fichas: solo las bajas (arriba). Además `NotaClinica.ficha` es
+   **PROTECT**: borrar una ficha, un `Paciente` o un `Psicologo` con notas
+   (shell, admin, código nuevo) falla con `ProtectedError` en vez de
+   llevárselas en silencio. Borrar un turno deja la nota sin turno
+   (`SET_NULL`).
+
+**Cifrado**: Fernet/MultiFernet con la clave **NOTAS_CLAVE** (variable de
+entorno; en settings queda como `NOTAS_FERNET_KEYS`, un nombre que Django
+enmascara en los reportes de error), distinta de `MP_TOKENS_CLAVE` (el
+arranque falla si repite una). Obligatoria con
+`DEBUG=false`; en desarrollo puede faltar y las pantallas avisan que las
+notas no están configuradas. Rotación: clave nueva adelante
+(`nueva,vieja`), `python manage.py recifrar_notas_clinicas --dry-run`, sin
+`--dry-run`, y sacar la vieja con 0 pendientes. Si un texto no se puede
+descifrar, la página muestra "[No se pudo descifrar esta nota]" y se loguea
+solo el modelo y el id. **Si se pierde la clave se pierden las notas**: se
+respalda aparte de los backups de la base (DESPLIEGUE.md).
+
+**Reportes de error**: las vistas que reciben el texto llevan
+`sensitive_post_parameters("texto")` y los servicios
+`sensitive_variables("texto")`; además el mail de 500
+(`psiquito/reporte_errores.py`) nunca lleva valores del POST ni la versión
+HTML con variables locales. El texto no se loguea nunca. Las páginas de
+notas y las descargas van con `Cache-Control: no-store`.
+
+---
+
+## 7. Pendientes legales
 
 En el checklist final de [DESPLIEGUE.md](DESPLIEGUE.md#16-checklist-final):
-consultar con un abogado la inscripción de la base en el Registro Nacional
-de Bases de Datos de la AAIP (art. 21), si los turnos (quién se atiende con
-un psicólogo y con qué frecuencia) cuentan como dato sensible, y hacer
-revisar los textos de `/privacidad/` y `/terminos/`. Conviene sumar a esa
+**inscribir la base en el Registro Nacional de Bases de Datos de la AAIP
+(art. 21)**, que ahora es obligatorio porque se guardan notas clínicas
+(datos de salud), con la consulta al abogado; además, si los turnos (quién
+se atiende con un psicólogo y con qué frecuencia) cuentan como dato
+sensible, el rol de encargado de tratamiento para las notas clínicas, y
+hacer revisar los textos de `/privacidad/` y `/terminos/`. Conviene sumar a esa
 consulta la transferencia internacional (el servidor está en San Pablo,
 Brasil, región `sa-east-1`; la política lo informa en su sección de
 transferencias, art. 12).

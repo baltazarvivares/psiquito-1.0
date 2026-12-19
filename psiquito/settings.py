@@ -31,6 +31,11 @@ from pagos.config import (
     validar_site_url_sin_debug,
     validar_statement_descriptor,
 )
+from historia.config import (
+    NOTAS_EDICION_HORAS_MAX,
+    NOTAS_EDICION_HORAS_MIN,
+    validar_claves_notas,
+)
 from planes.config import (
     validar_casa_dolar,
     validar_precio_usd,
@@ -105,6 +110,7 @@ INSTALLED_APPS = [
     'pagos',
     'planes',
     'administracion',
+    'historia',
 ]
 
 MIDDLEWARE = [
@@ -343,6 +349,30 @@ MP_TOKENS_CLAVES = validar_claves_tokens(os.getenv("MP_TOKENS_CLAVE", ""))
 MP_HABILITADO = validar_config_mp(
     MP_ENTORNO, MP_CLIENT_ID, MP_CLIENT_SECRET, MP_WEBHOOK_SECRET, MP_TOKENS_CLAVES
 )
+
+# Notas clínicas (app historia, ver docs/PRIVACIDAD.md). NOTAS_CLAVE: una o
+# varias claves Fernet separadas por coma, DISTINTAS de las de
+# MP_TOKENS_CLAVE; la primera cifra y todas descifran (para rotarla, agregá
+# la nueva adelante y corré recifrar_notas_clinicas). Obligatoria sin DEBUG:
+# no arranca sin ella. En desarrollo y en los tests puede faltar (las
+# pantallas de notas avisan que no están configuradas; los tests usan
+# override_settings). Si se pierde la clave, se pierden las notas.
+# El nombre lleva "KEYS" para que Django lo enmascare en los reportes de
+# error (SafeExceptionReporterFilter oculta los settings con KEY/TOKEN/...).
+NOTAS_FERNET_KEYS = validar_claves_notas(
+    os.getenv("NOTAS_CLAVE", ""),
+    exigir=not DEBUG and not EJECUTANDO_TESTS,
+    claves_mp=MP_TOKENS_CLAVES,
+)
+# Horas desde que se escribe una nota durante las que se puede editar o
+# borrar; después queda fija y solo admite agregados (Ley 26.529: la
+# historia clínica no se altera sin dejar rastro).
+NOTAS_EDICION_HORAS = validar_entero(
+    "NOTAS_EDICION_HORAS",
+    os.getenv("NOTAS_EDICION_HORAS", "24"),
+    minimo=NOTAS_EDICION_HORAS_MIN,
+    maximo=NOTAS_EDICION_HORAS_MAX,
+)
 # Mismo valor: la vinculación de cuentas (OAuth) necesita lo mismo que cobrar.
 MP_MARKETPLACE_CONFIGURADO = MP_HABILITADO
 # Texto que ve el paciente en el resumen de la tarjeta (máx. 22 caracteres).
@@ -567,9 +597,9 @@ if not DEBUG and not EJECUTANDO_TESTS:
 # Versión y fecha de vigencia de cada texto (no son variables de entorno:
 # cambian junto con el texto, en el mismo commit). Subir la versión hace que
 # cada usuario tenga que aceptar la nueva al entrar (usuarios/middleware.py).
-LEGAL_VERSION_PRIVACIDAD = "1.0"
+LEGAL_VERSION_PRIVACIDAD = "1.1"
 LEGAL_VIGENCIA_PRIVACIDAD = "2026-12-18"
-LEGAL_VERSION_TERMINOS = "1.0"
+LEGAL_VERSION_TERMINOS = "1.1"
 LEGAL_VIGENCIA_TERMINOS = "2026-12-18"
 # Pedir la aceptación de la versión vigente a quien inició sesión. Apagado al
 # correr los tests (sus usuarios de prueba no tienen aceptaciones); los tests

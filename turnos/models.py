@@ -365,6 +365,16 @@ class FichaPaciente(models.Model):
     # profesional ("Agregar paciente", "Reenviar invitación", "Corregir el
     # mail"): para la espera mínima entre reenvíos.
     invitacion_enviada_en = models.DateTimeField(null=True, blank=True)
+    # Paciente que dio de baja su cuenta con notas clínicas de este
+    # profesional (historia.services.conservar_historias_del_paciente): la
+    # ficha no se borra (Ley 26.529, art. 18: la historia clínica se conserva)
+    # y guarda cómo se identificaba al paciente ANTES de anonimizar su cuenta.
+    # Vacíos mientras el paciente tenga su cuenta.
+    baja_nombre = models.CharField(max_length=150, blank=True, editable=False)
+    baja_apellido = models.CharField(max_length=150, blank=True, editable=False)
+    baja_dni = models.CharField(max_length=20, blank=True, editable=False)
+    baja_fecha_nacimiento = models.DateField(null=True, blank=True, editable=False)
+    paciente_dado_de_baja_en = models.DateTimeField(null=True, blank=True, editable=False)
 
     class Meta:
         constraints = [
@@ -373,6 +383,30 @@ class FichaPaciente(models.Model):
                 name="ficha_paciente_unica_por_psicologo",
             ),
         ]
+
+    @property
+    def paciente_dado_de_baja(self):
+        """Whether the patient closed their account (the file is read-only history)."""
+        return self.paciente_dado_de_baja_en is not None
+
+    def nombre_paciente(self):
+        """How the professional identifies the patient (snapshot after a baja)."""
+        if self.paciente_dado_de_baja:
+            nombre = f"{self.baja_nombre} {self.baja_apellido}".strip()
+            return nombre or Paciente.TEXTO_DADO_DE_BAJA
+        return str(self.paciente)
+
+    def dni_paciente(self):
+        """The patient's DNI (snapshot after a baja), or ``""``."""
+        if self.paciente_dado_de_baja:
+            return self.baja_dni
+        return self.paciente.dni or ""
+
+    def fecha_nacimiento_paciente(self):
+        """The patient's birth date (snapshot after a baja), or ``None``."""
+        if self.paciente_dado_de_baja:
+            return self.baja_fecha_nacimiento
+        return self.paciente.fechaNacimiento
 
     def clean(self):
         """The health insurance must be one of the same psychologist's."""

@@ -561,11 +561,28 @@ Generá los secretos **en el servidor** (no los copies de desarrollo):
 sudo -u psiquito /srv/psiquito/venv/bin/python -c "from django.core.management.utils import get_random_secret_key as g; print(g())"
 # MP_TOKENS_CLAVE (nueva para producción: NO la de prueba)
 sudo -u psiquito /srv/psiquito/venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# NOTAS_CLAVE (otra distinta: cifra las notas clínicas)
+sudo -u psiquito /srv/psiquito/venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
 Guardá `MP_TOKENS_CLAVE` también en un gestor de contraseñas: si se pierde,
 todos los profesionales tienen que volver a vincular su cuenta de Mercado
 Pago.
+
+**`NOTAS_CLAVE` es todavía más crítica: si se pierde, se pierden todas las
+notas clínicas** (son historia clínica que hay que conservar 10 años y no
+hay forma de recuperarlas sin la clave). Respaldala **aparte de los backups
+de la base**: en un gestor de contraseñas y en una segunda copia offline
+(p. ej. impresa en un lugar seguro). **No** la guardes en el bucket S3 de
+backups ni junto a los dumps: quien tenga un backup y la clave puede leer
+las notas. Tiene que ser distinta de `MP_TOKENS_CLAVE` (si repite una, la
+app no arranca). Sin ella, con `DEBUG=false`, la app no arranca. Para
+rotarla: clave nueva adelante (`nueva,vieja`), reiniciar,
+`recifrar_notas_clinicas --dry-run`, `recifrar_notas_clinicas` y sacar la
+vieja cuando el `--dry-run` informe 0 pendientes (docs/PRIVACIDAD.md,
+sección 6). Si restaurás un backup viejo, necesitás la clave (o las claves)
+con que estaban cifradas las notas en ese momento: no saques una clave
+vieja del gestor hasta que venzan los backups cifrados con ella.
 
 Creá el archivo con permisos 600 y editalo:
 
@@ -620,6 +637,12 @@ MP_WEBHOOK_SECRET=
 MP_TOKENS_CLAVE=LA-GENERADA
 MP_PSIQUITO_ACCESS_TOKEN=
 MP_STATEMENT_DESCRIPTOR=PSIQUITO
+
+# --- Notas clínicas (obligatoria; docs/PRIVACIDAD.md, sección 6) ---
+# Respaldala aparte de los backups de la base (ver arriba).
+NOTAS_CLAVE=LA-GENERADA
+# Horas para editar o borrar una nota (opcional; default 24).
+# NOTAS_EDICION_HORAS=24
 
 # --- Planes (opcionales: estos son los defaults) ---
 PLAN_GRATIS_COMISION_PORCENTAJE=3
@@ -1239,6 +1262,10 @@ Seguridad del servidor:
       ni CREATEDB.
 - [ ] `.env` con permisos 600, secretos generados en el servidor y
       `MP_TOKENS_CLAVE` guardada en un gestor de contraseñas.
+- [ ] `NOTAS_CLAVE` generada en el servidor, distinta de `MP_TOKENS_CLAVE`,
+      respaldada en un gestor de contraseñas **y** en una copia offline,
+      **fuera** del bucket de backups (sin ella se pierden las notas
+      clínicas).
 - [ ] Bucket sin acceso público, con versionado, cifrado, ciclo de vida y
       política de solo https.
 
@@ -1260,7 +1287,7 @@ Aplicación:
       [PAGOS.md, sección 7](PAGOS.md#7-pasaje-a-producción).
 - [ ] Variables `LEGAL_*` completas: `/privacidad/` y `/terminos/` sin
       `[completar]` y sin el aviso `DatosLegalesIncompletosWarning` en el log.
-- [ ] Consultar con un abogado: si corresponde inscribir la base en el Registro Nacional de Bases de Datos de la AAIP (Ley 25.326, art. 21) y si los turnos (quién se atiende con un psicólogo y con qué frecuencia) cuentan como dato sensible; y hacer revisar los textos de /privacidad/ y /terminos/.
+- [ ] **Obligatorio antes de lanzar: inscribir la base en el Registro Nacional de Bases de Datos de la AAIP** (Ley 25.326, art. 21). Ya no es "si corresponde": Psiquito guarda notas clínicas, que son datos de salud (dato sensible, arts. 2 y 7). Hacerlo con la consulta al abogado, que además revise si los turnos (quién se atiende con un psicólogo y con qué frecuencia) cuentan como dato sensible, el rol de encargado de tratamiento para las notas clínicas (art. 25) y los textos de /privacidad/ y /terminos/.
 
 ---
 

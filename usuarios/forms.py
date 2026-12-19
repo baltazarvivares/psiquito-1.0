@@ -248,6 +248,13 @@ TEXTO_CONFIRMAR_BAJA = (
 )
 
 
+TEXTO_CONFIRMAR_BORRADO_NOTAS = "Entiendo que se borran todas mis notas clínicas."
+MENSAJE_CONFIRMAR_BORRADO_NOTAS = (
+    "Para dar de baja la cuenta, marcá la casilla que confirma que entendés que se "
+    "borran todas tus notas clínicas."
+)
+
+
 MENSAJE_INTENTOS_BAJA_AGOTADOS = (
     "Escribiste mal la contraseña demasiadas veces. Por seguridad, esperá una hora "
     "y volvé a intentarlo."
@@ -268,11 +275,23 @@ class ConfirmarBajaForm(forms.Form):
         error_messages={"required": "Para dar de baja la cuenta, marcá la casilla de confirmación."},
     )
 
-    def __init__(self, *args, usuario=None, intentos_agotados=False, **kwargs):
+    confirmar_notas = forms.BooleanField(
+        label=TEXTO_CONFIRMAR_BORRADO_NOTAS,
+        required=False,
+        error_messages={"required": MENSAJE_CONFIRMAR_BORRADO_NOTAS},
+    )
+
+    def __init__(
+        self, *args, usuario=None, intentos_agotados=False, con_notas=False, **kwargs
+    ):
         super().__init__(*args, **kwargs)
         self.usuario = usuario
         # Límite de contraseñas incorrectas (``usuarios.bajas``): ni se prueba.
         self.intentos_agotados = intentos_agotados
+        # Profesional con notas clínicas: la casilla de que se borran es
+        # obligatoria (``bajas.dar_de_baja`` lo vuelve a exigir bajo el lock).
+        self.con_notas = con_notas
+        self.fields["confirmar_notas"].required = con_notas
 
     @sensitive_variables("password")
     def clean_password(self):

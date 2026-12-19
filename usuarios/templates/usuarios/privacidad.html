@@ -3,9 +3,11 @@
   BORRADOR para revisión de un abogado (no es texto definitivo). Antes de
   publicar en producción: hacerlo revisar (ver docs/PRIVACIDAD.md y el
   checklist de docs/DESPLIEGUE.md), en particular la transferencia
-  internacional a Brasil, si corresponde inscribir la base en el Registro
-  Nacional de Bases de Datos (art. 21) y si los turnos con un psicólogo
-  cuentan como dato sensible. Cada cambio del texto: subir
+  internacional a Brasil, la inscripción de la base en el Registro Nacional
+  de Bases de Datos (art. 21: ahora es NECESARIA, porque se guardan notas
+  clínicas, que son datos de salud), si los turnos con un psicólogo cuentan
+  como dato sensible y el rol de encargado de tratamiento (art. 25) para las
+  notas clínicas. Cada cambio del texto: subir
   LEGAL_VERSION_PRIVACIDAD y LEGAL_VIGENCIA_PRIVACIDAD en settings.
   Los datos del responsable salen del .env (LEGAL_*); vacíos, "[completar]".
 {% endcomment %}
@@ -24,7 +26,7 @@
       <h2 id="titulo-indice-privacidad">Contenido</h2>
       <ol>
         <li><a href="#responsable">Quién es responsable de tus datos</a></li>
-        <li><a href="#datos">Qué datos guardamos</a></li>
+        <li><a href="#datos">Qué datos guardamos</a> (incluye las <a href="#notas-clinicas">notas clínicas</a>)</li>
         <li><a href="#finalidad">Para qué los usamos</a></li>
         <li><a href="#base-legal">Por qué podemos usarlos</a></li>
         <li><a href="#destinatarios">Con quién los compartimos</a></li>
@@ -46,6 +48,7 @@
         <div><dt>Mail para consultas y pedidos</dt><dd>{% if responsable.email_definido %}<a href="mailto:{{ responsable.email }}">{{ responsable.email }}</a>{% else %}{{ responsable.email }}{% endif %}</dd></div>
       </dl>
       <p>Psiquito es una herramienta para que profesionales de la psicología organicen su agenda, reciban reservas online y cobren sus turnos. Somos responsables de la base de datos de las cuentas de Psiquito. Los datos que cada profesional carga sobre sus pacientes (por ejemplo, al agendarles un turno) los tratamos por cuenta de ese profesional y solo para prestarle el servicio (art. 25 de la Ley 25.326).</p>
+      <p>En particular, de las <a href="#notas-clinicas">notas clínicas</a> que escribe cada profesional, el responsable es ese profesional: forman parte de la historia clínica que lleva de sus pacientes (Ley 26.529). Psiquito solo las guarda por cuenta del profesional, como encargado del tratamiento (art. 25 de la Ley 25.326): no las lee, no las usa para nada más y no las comparte.</p>
     </section>
 
     <section aria-labelledby="datos">
@@ -61,7 +64,15 @@
       </ul>
       <h3>Turnos</h3>
       <p>De cada turno: profesional, paciente, fecha, hora, duración, modalidad (presencial o virtual), precio y estado (pendiente, confirmado, cancelado, realizado o ausente; es decir, si asististe). También las series de turnos recurrentes. El hecho de tener turnos con un profesional de la psicología puede revelar información sobre tu salud: por eso solo lo ven vos y ese profesional, y lo protegemos con las medidas de la sección 9.</p>
-      <p><strong>No guardamos</strong> notas de las sesiones, diagnósticos ni historias clínicas: Psiquito no tiene dónde cargarlos.</p>
+      <h3 id="notas-clinicas">Notas clínicas</h3>
+      <p>Los profesionales pueden escribir en Psiquito notas de sus sesiones con cada paciente (y agregados a esas notas). Son <strong>datos de salud, un dato sensible</strong> (arts. 2 y 7 de la Ley 25.326), y forman parte de la historia clínica del paciente (Ley 26.529).</p>
+      <ul>
+        <li>Las escribe y las ve <strong>solo el profesional</strong> que las escribió: ni el paciente desde su cuenta, ni otros profesionales, ni el equipo de Psiquito.</li>
+        <li>Se guardan <strong>cifradas</strong>, con una clave propia, distinta de la del resto de los datos.</li>
+        <li>Cada nota se puede corregir o borrar durante las {{ horas_edicion_notas }} horas siguientes a escribirla; después queda fija y solo se le pueden sumar agregados con fecha y hora, para que la historia clínica no se altere sin dejar rastro.</li>
+        <li>El profesional puede descargarlas para entregarle una copia a su paciente. Cada descarga queda registrada (quién y cuándo, nunca el contenido).</li>
+        <li>El responsable de la historia clínica es el profesional; Psiquito actúa como encargado del tratamiento (sección 1).</li>
+      </ul>
       <h3>Obra social</h3>
       <p>El profesional puede anotar a qué obra social pertenece cada paciente (solo el nombre, para organizar su lista; no el número de afiliado).</p>
       <h3>Pagos</h3>
@@ -106,7 +117,7 @@
     <section aria-labelledby="destinatarios">
       <h2 id="destinatarios">5. Con quién los compartimos</h2>
       <ul>
-        <li><strong>El profesional que elegís:</strong> ve tus datos de contacto y tus turnos con él. Otro profesional no ve nada de tus turnos con otros.</li>
+        <li><strong>El profesional que elegís:</strong> ve tus datos de contacto y tus turnos con él, y las notas clínicas que él mismo escribe. Otro profesional no ve nada de tus turnos ni de tus notas con otros.</li>
         <li><strong>Mercado Pago</strong> (MercadoLibre S.R.L.), cuando pagás un turno o el plan Pro: el pago se hace en su sitio, bajo su propia política de privacidad.</li>
         <li><strong>El proveedor de envío de mails</strong>, que recibe tu dirección y el texto de cada mail solo para entregarlo.</li>
         <li><strong>Amazon Web Services</strong>, donde está alojado Psiquito (servidores y copias de seguridad), en su región de San Pablo, Brasil. Esto es una transferencia internacional de datos (art. 12 de la Ley 25.326), que hacemos con tu consentimiento y con las garantías contractuales de seguridad y confidencialidad del proveedor.</li>
@@ -119,6 +130,7 @@
       <ul>
         <li>Los datos de tu cuenta, mientras la cuenta exista.</li>
         <li>Al dar de baja la cuenta borramos tus datos personales: nombre, apellido, mail, DNI, teléfono, género, fecha de nacimiento, obra social y (profesionales) matrícula y agenda pública. Los turnos y pagos pasados quedan sin datos que te identifiquen, porque también son registros del profesional y registros contables, durante los plazos que exigen las normas contables y fiscales. Los comentarios escritos a mano en el historial de esos pagos (por ejemplo, cómo se hizo una devolución) también se borran.</li>
+        <li><strong>Notas clínicas:</strong> si el paciente da de baja su cuenta, las notas que le escribió cada profesional <strong>se conservan</strong>, porque la historia clínica se tiene que guardar al menos 10 años (art. 18 de la Ley 26.529). Para que el profesional pueda seguir identificándola, junto a esas notas quedan el nombre, el apellido, el DNI y la fecha de nacimiento que tenía el paciente al darse de baja; solo los ve ese profesional. Si el <strong>profesional</strong> da de baja su cuenta, se borran todas las notas que escribió (antes le ofrecemos descargarlas).</li>
         <li>Las reservas que no se confirman se borran al vencer (30 minutos); el registro de los mails de verificación, a la hora.</li>
         <li>Los registros técnicos del servidor (accesos, errores y tareas programadas), hasta dos semanas.</li>
         <li>Las copias de seguridad se renuevan y se borran según su propio ciclo; una cuenta dada de baja desaparece de ellas cuando vencen las copias anteriores a la baja.</li>
@@ -132,6 +144,7 @@
         <li><strong>Rectificación y actualización</strong> (art. 16): corregir datos equivocados o desactualizados.</li>
         <li><strong>Supresión</strong> (art. 16): pedir que borremos tus datos. La rectificación y la supresión las hacemos dentro de los 5 días hábiles de recibido el pedido.</li>
       </ul>
+      <p><strong>Notas clínicas:</strong> como paciente, tenés derecho a una copia de tu historia clínica (art. 14 de la Ley 26.529). Pedísela a tu profesional, que es el responsable y puede descargarla desde Psiquito. "Descargar mis datos" te dice cuántas notas registró cada profesional, pero no su contenido. La supresión de las notas no se puede pedir mientras corra el plazo de conservación de la historia clínica.</p>
       <p>Cómo ejercerlos:</p>
       <ul>
         <li><strong>Desde tu cuenta</strong>, en <a href="{% url 'usuarios:mi_cuenta' %}">Mi cuenta</a>: "Descargar mis datos" (un archivo con todo lo que guardamos de tu cuenta) y "Dar de baja mi cuenta". Los profesionales corrigen sus datos en "Mi perfil"; si sos paciente, pedile la corrección a tu profesional o escribinos.</li>
@@ -147,7 +160,7 @@
 
     <section aria-labelledby="seguridad">
       <h2 id="seguridad">9. Seguridad</h2>
-      <p>Todo el sitio funciona con conexión cifrada (https). Las contraseñas se guardan con hash y los permisos de Mercado Pago, cifrados. La base de datos no es accesible desde internet, el acceso al servidor está restringido y las copias de seguridad están cifradas. Los mails y los registros técnicos no llevan los códigos de los links personales.</p>
+      <p>Todo el sitio funciona con conexión cifrada (https). Las contraseñas se guardan con hash; los permisos de Mercado Pago y las notas clínicas, cifrados (cada uno con su propia clave, guardada aparte de las copias de seguridad). La base de datos no es accesible desde internet, el acceso al servidor está restringido y las copias de seguridad están cifradas. Los mails y los registros técnicos no llevan los códigos de los links personales.</p>
     </section>
 
     <section aria-labelledby="menores">

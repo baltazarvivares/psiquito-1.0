@@ -4,6 +4,8 @@
   particular: límites de responsabilidad frente a la Ley 24.240 de Defensa
   del Consumidor, jurisdicción y cancelación del plan Pro. Cada cambio del
   texto: subir LEGAL_VERSION_TERMINOS y LEGAL_VIGENCIA_TERMINOS en settings.
+  También: responsabilidad sobre la historia clínica (notas clínicas, Ley
+  26.529) y su borrado con la baja del profesional.
   Comisiones, precio y límites del plan salen de settings (PLAN_*), nunca
   escritos acá. Los datos del responsable salen del .env (LEGAL_*).
 {% endcomment %}
@@ -32,6 +34,16 @@
         <li>Cuidá tu contraseña: lo que se haga con tu cuenta es tu responsabilidad.</li>
         <li>Los profesionales declaran tener una matrícula vigente y ser los titulares de la cuenta de Mercado Pago que vinculan.</li>
         <li>Los profesionales pueden crear cuentas para sus pacientes ("Agregar paciente"); el paciente acepta estos términos al crear su contraseña.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="t-notas">
+      <h2 id="t-notas">2 bis. Notas clínicas</h2>
+      <ul>
+        <li>Los profesionales pueden escribir notas clínicas de sus sesiones, en todos los planes. Las ve solo quien las escribe y se guardan cifradas (ver la <a href="{% url 'usuarios:privacidad' %}#notas-clinicas">política de privacidad</a>).</li>
+        <li>El profesional es el responsable de la historia clínica de sus pacientes (Ley 26.529): de su contenido, de entregar copia a quien tenga derecho a pedirla y de conservarla durante el plazo legal. Psiquito solo la guarda por su cuenta.</li>
+        <li>Cada nota se puede editar o borrar durante {{ horas_edicion_notas }} horas; después queda fija y solo admite agregados con fecha y hora.</li>
+        <li>Si el paciente da de baja su cuenta, las notas se conservan para el profesional. Si el profesional da de baja la suya, las notas se borran y no se pueden recuperar: descargarlas antes es responsabilidad del profesional.</li>
       </ul>
     </section>
 
@@ -70,7 +82,7 @@
 
     <section aria-labelledby="t-baja">
       <h2 id="t-baja">8. Baja de la cuenta</h2>
-      <p>Podés dar de baja tu cuenta cuando quieras desde <a href="{% url 'usuarios:mi_cuenta' %}">Mi cuenta</a>, siempre que no tengas turnos próximos ni pagos en curso. Los profesionales, además, tienen que poder desvincular su cuenta de Mercado Pago; su suscripción Pro se cancela al darse de baja. La baja borra tus datos personales como explica la <a href="{% url 'usuarios:privacidad' %}#conservacion">política de privacidad</a> y no se puede deshacer.</p>
+      <p>Podés dar de baja tu cuenta cuando quieras desde <a href="{% url 'usuarios:mi_cuenta' %}">Mi cuenta</a>, siempre que no tengas turnos próximos ni pagos en curso. Los profesionales, además, tienen que poder desvincular su cuenta de Mercado Pago; su suscripción Pro se cancela al darse de baja y sus notas clínicas se borran. La baja borra tus datos personales como explica la <a href="{% url 'usuarios:privacidad' %}#conservacion">política de privacidad</a> y no se puede deshacer.</p>
     </section>
 
     <section aria-labelledby="t-cambios">
