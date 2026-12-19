@@ -1,0 +1,13 @@
+{% autoescape off %}Hola,
+
+Alguien intentó reservar un turno online con {{ psicologo }} usando este email:
+
+Día: {{ turno.fecha|date:"l j \d\e F \d\e Y" }}
+Hora: {{ turno.hora|time:"H:i" }} hs
+
+Este profesional no está tomando pacientes nuevos por el momento, así que no se reservó nada.
+
+Si no fuiste vos, ignorá este mail.
+
+Psiquito
+{% endautoescape %}

@@ -78,6 +78,21 @@ urlpatterns = [
         name="asignar_obra_social_paciente",
     ),
     path(
+        "turnos/pacientes/<int:id_paciente>/quitar/",
+        views.quitar_paciente_vista,
+        name="quitar_paciente",
+    ),
+    path(
+        "turnos/pacientes/<int:id_paciente>/reenviar-invitacion/",
+        views.reenviar_invitacion_vista,
+        name="reenviar_invitacion",
+    ),
+    path(
+        "turnos/pacientes/<int:id_paciente>/corregir-mail/",
+        views.corregir_email_paciente_vista,
+        name="corregir_email_paciente",
+    ),
+    path(
         "turnos/obras-sociales/<int:id_obra_social>/renombrar/",
         views.renombrar_obra_social_vista,
         name="renombrar_obra_social",
@@ -103,6 +118,16 @@ urlpatterns = [
         "turnos/configuracion/",
         views.actualizar_configuracion_turnos,
         name="actualizar_configuracion_turnos",
+    ),
+    path(
+        "turnos/estado-seleccionados/",
+        views.cambiar_estado_turnos_seleccionados,
+        name="cambiar_estado_turnos_seleccionados",
+    ),
+    path(
+        "turnos/eliminar-seleccionados/",
+        views.eliminar_turnos_seleccionados,
+        name="eliminar_turnos_seleccionados",
     ),
     path("turnos/series/", views.series, name="series"),
     path(

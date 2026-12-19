@@ -1,0 +1,10 @@
+{% extends "errores/base_error.html" %}
+
+{% block title %}Pedido inválido · Psiquito{% endblock %}
+{% block estado %}Error 400: pedido inválido{% endblock %}
+{% block titulo %}No pudimos procesar el pedido{% endblock %}
+
+{% block content %}
+  <p class="page-subtitle">Algo en el pedido que llegó no es válido.</p>
+  <p>Volvé a la página anterior y probá de nuevo. Si usaste un link, revisá que esté completo.</p>
+{% endblock %}

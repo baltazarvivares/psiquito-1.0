@@ -1,0 +1,20 @@
+{% autoescape off %}Hola {{ paciente.first_name|default:paciente }},
+
+{{ psicologo }} te agregó como paciente en Psiquito con este email ({{ paciente.email }}).
+
+Para ver y gestionar tus turnos, creá tu contraseña:
+{{ url_definir_contrasena }}
+
+El link vale por {{ vigencia_link }} y sirve una sola vez.
+
+Después vas a poder ingresar a Psiquito con este email y la contraseña que elijas.
+
+Si el link ya no funciona, pedí uno nuevo desde "Olvidé mi contraseña":
+{{ url_recuperar }}
+
+Si no conocés a {{ psicologo }}, ignorá este mail.
+
+Al crear tu contraseña te vamos a pedir que aceptes los términos y condiciones ({{ url_terminos }}) y la política de privacidad de Psiquito ({{ url_privacidad }}).
+
+Psiquito
+{% endautoescape %}

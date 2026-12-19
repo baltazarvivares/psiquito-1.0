@@ -1,0 +1,24 @@
+{% extends "usuarios/base_cuenta.html" %}
+
+{% block title %}Aceptar términos y privacidad · Psiquito{% endblock %}
+
+{% block content %}
+  <h1>{% if acepto_antes %}Actualizamos nuestros textos legales{% else %}Antes de seguir{% endif %}</h1>
+  <p class="page-subtitle">{% if acepto_antes %}Cambiaron los términos y condiciones o la política de privacidad. Para seguir usando Psiquito, leelos y aceptalos.{% else %}Para usar Psiquito necesitamos que leas y aceptes los términos y condiciones y la política de privacidad.{% endif %}</p>
+
+  <ul class="lista-documentos">
+    <li><a href="{% url 'usuarios:terminos' %}" target="_blank" rel="noopener">Términos y condiciones<span class="visually-hidden"> (se abre en otra pestaña)</span></a> · versión {{ version_terminos }}, vigente desde el {{ vigencia_terminos|date:"d/m/Y" }}</li>
+    <li><a href="{% url 'usuarios:privacidad' %}" target="_blank" rel="noopener">Política de privacidad<span class="visually-hidden"> (se abre en otra pestaña)</span></a> · versión {{ version_privacidad }}, vigente desde el {{ vigencia_privacidad|date:"d/m/Y" }}</li>
+  </ul>
+
+  <form method="post" action="{% url 'usuarios:aceptar_legal' %}" class="cuenta__form">
+    {% csrf_token %}
+    <input type="hidden" name="next" value="{{ next }}">
+    {% include "usuarios/_aceptar_legal.html" with field=form.acepta_legal %}
+    <button type="submit" class="btn btn-primary btn-lg">Aceptar y seguir</button>
+  </form>
+
+  <ul class="cuenta__links">
+    <li>¿No estás de acuerdo? Podés <a href="{% url 'usuarios:mi_cuenta' %}">descargar tus datos o dar de baja tu cuenta</a>.</li>
+  </ul>
+{% endblock %}

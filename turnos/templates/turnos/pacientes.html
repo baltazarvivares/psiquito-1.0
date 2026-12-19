@@ -12,9 +12,57 @@
   <div class="page-header">
     <div>
       <h1>Pacientes</h1>
-      <p class="page-subtitle">Buscá a tus pacientes, mirá sus turnos y organizalos por obra social. Las obras sociales son solo tuyas: tus pacientes y otros profesionales no las ven.</p>
+      <p class="page-subtitle">Buscá a tus pacientes, agregá pacientes nuevos, mirá sus turnos y organizalos por obra social. Las obras sociales son solo tuyas: tus pacientes y otros profesionales no las ven.</p>
     </div>
+    <a href="#agregar-paciente" class="btn btn-primary" data-abrir-panel="agregar-paciente" aria-controls="agregar-paciente">Agregar paciente</a>
   </div>
+
+  {% load planes_panel %}{% aviso_limite_pacientes %}
+
+  <details class="create-panel" id="agregar-paciente"{% if form_paciente.errors %} open{% endif %}>
+    <summary>
+      <span>Agregar paciente</span>
+      <span class="create-panel__hint">{% if bloqueo_alta %}Ahora no podés agregar pacientes nuevos{% else %}Sin agendarle un turno{% endif %}</span>
+    </summary>
+    <div class="create-panel__body">
+      {# Cupo del plan agotado o límite de altas alcanzado: se avisa antes de completar (si además hay error, el error ya lo dice). #}
+      {% if bloqueo_alta and not form_paciente.non_field_errors %}
+        <div class="alert alert--error" id="agregar-paciente-bloqueo" data-aviso-panel tabindex="-1">
+          <span class="alert__icono" aria-hidden="true">⚠</span>
+          <span>{{ bloqueo_alta }}</span>
+        </div>
+      {% endif %}
+      <form method="post" action="{% url 'turnos:pacientes' %}">
+        {% csrf_token %}
+        <input type="hidden" name="accion" value="agregar_paciente">
+        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+        {% if form_paciente.non_field_errors %}
+          <div class="form-errors" role="alert" tabindex="-1">
+            <ul>
+              {% for error in form_paciente.non_field_errors %}<li>{{ error }}</li>{% endfor %}
+            </ul>
+          </div>
+        {% endif %}
+        <div class="form-grid">
+          {% for field in form_paciente %}
+            <div class="field">
+              <label for="{{ field.id_for_label }}">{{ field.label }}{% if not field.field.required %} <span class="secondary-cell">(opcional)</span>{% endif %}</label>
+              {{ field }}
+              {% if field.errors %}
+                <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+        <div class="alert alert--info">
+          Se crea la cuenta del paciente con este mail y le enviamos un mail para que cree su contraseña y pueda ver sus turnos. Después vas a poder elegirlo como "Paciente existente" al agendarle un turno.
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Agregar paciente</button>
+        </div>
+      </form>
+    </div>
+  </details>
 
   <section class="card" aria-labelledby="titulo-buscar">
     <div class="card__header">
@@ -72,16 +120,24 @@
           <li class="paciente-item">
             <div class="paciente-item__datos">
               <h3 class="paciente-item__nombre">{{ paciente }}</h3>
+              {% if paciente.dado_de_baja_en %}
+              <p class="secondary-cell">Dio de baja su cuenta: sus datos personales se borraron. Sus turnos pasados con vos se conservan.</p>
+              {% else %}
               <dl class="paciente-item__contacto">
                 <div><dt>Mail</dt><dd>{{ paciente.email }}</dd></div>
                 <div><dt>DNI</dt><dd>{{ paciente.dni|default:"No cargado" }}</dd></div>
                 <div><dt>Teléfono</dt><dd>{% if paciente.telefono %}<a href="tel:{{ paciente.telefono }}">{{ paciente.telefono }}</a>{% else %}No cargado{% endif %}</dd></div>
               </dl>
+              {% endif %}
             </div>
 
             <div class="paciente-item__acciones">
               <a href="{% url 'turnos:agenda' %}?q={{ paciente.email|urlencode }}#titulo-todos" class="btn btn-secondary">Ver turnos<span class="visually-hidden"> de {{ paciente }}</span></a>
+              {% if not paciente.dado_de_baja_en or paciente.tiene_notas %}
+                <a href="{% url 'historia:paciente' paciente.pk %}" class="btn btn-secondary">Notas clínicas<span class="visually-hidden"> de {{ paciente }}</span></a>
+              {% endif %}
 
+              {% if not paciente.dado_de_baja_en %}
               <form method="post" action="{% url 'turnos:asignar_obra_social_paciente' paciente.pk %}" class="etiqueta-form paciente-item__obra-social">
                 {% csrf_token %}
                 <input type="hidden" name="next" value="{{ request.get_full_path }}">
@@ -98,6 +154,43 @@
                   </div>
                 </div>
               </form>
+              {% endif %}
+
+              {% if paciente.en_cartera and paciente.sin_contrasena %}
+                <div class="paciente-item__invitacion">
+                  <p class="paciente-item__fuera"><span aria-hidden="true">✉</span> Todavía no creó su contraseña.</p>
+                  <form method="post" action="{% url 'turnos:reenviar_invitacion' paciente.pk %}" class="paciente-item__quitar">
+                    {% csrf_token %}
+                    <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                    <button type="submit" class="btn btn-secondary">Reenviar invitación<span class="visually-hidden"> a {{ paciente }}</span></button>
+                  </form>
+                  {% if not paciente.last_login %}
+                    <details class="paciente-item__corregir">
+                      <summary>Corregir el mail<span class="visually-hidden"> de {{ paciente }}</span></summary>
+                      <form method="post" action="{% url 'turnos:corregir_email_paciente' paciente.pk %}" class="etiqueta-form">
+                        {% csrf_token %}
+                        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                        <div class="field">
+                          <label for="mail-paciente-{{ paciente.pk }}">Mail correcto<span class="visually-hidden"> de {{ paciente }}</span></label>
+                          <input type="email" id="mail-paciente-{{ paciente.pk }}" name="email" maxlength="254" autocomplete="off" required aria-describedby="mail-paciente-{{ paciente.pk }}-ayuda">
+                          <p class="secondary-cell" id="mail-paciente-{{ paciente.pk }}-ayuda">Solo mientras no haya empezado a usar su cuenta. Le mandamos la invitación al mail nuevo y el link anterior deja de servir.</p>
+                        </div>
+                        <button type="submit" class="btn btn-secondary">Corregir y enviar invitación</button>
+                      </form>
+                    </details>
+                  {% endif %}
+                </div>
+              {% endif %}
+
+              {% if paciente.en_cartera %}
+                <form method="post" action="{% url 'turnos:quitar_paciente' paciente.pk %}" class="paciente-item__quitar">
+                  {% csrf_token %}
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                  <button type="submit" class="btn btn-secondary" data-confirm="¿Quitar a {{ paciente }} de tus pacientes? Sus turnos anteriores, sus notas clínicas y su cuenta no se borran. Si tiene turnos próximos, primero hay que cancelarlos.">Quitar de mis pacientes<span class="visually-hidden">: {{ paciente }}</span></button>
+                </form>
+              {% else %}
+                <p class="paciente-item__fuera">Ya no está en tu lista de pacientes: aparece acá por sus turnos anteriores.</p>
+              {% endif %}
             </div>
           </li>
         {% endfor %}
@@ -109,7 +202,7 @@
           <p>Revisá cómo está escrito o buscá solo por el apellido. Para ver a todos tus pacientes, tocá <a href="{{ request.path }}">Limpiar búsqueda</a>.</p>
         {% else %}
           <strong>Todavía no tenés pacientes.</strong>
-          <p>Aparecen acá solos cuando les agendás un turno o cuando reservan desde tu agenda online.</p>
+          <p>Agregalos con <a href="#agregar-paciente" data-abrir-panel="agregar-paciente" aria-controls="agregar-paciente">Agregar paciente</a>, o aparecen acá solos cuando les agendás un turno o cuando reservan desde tu agenda online.</p>
           <p><a href="{% url 'turnos:crear_turno' %}?next={{ request.get_full_path|urlencode }}" class="btn btn-secondary">Agendar un turno</a></p>
         {% endif %}
       </div>

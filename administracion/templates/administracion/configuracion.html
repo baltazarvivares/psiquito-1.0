@@ -1,0 +1,102 @@
+{% extends "administracion/base.html" %}
+
+{% block title %}Límite de altas de pacientes · Administración · Psiquito{% endblock %}
+
+{% block content %}
+  <p class="admin-volver"><a href="{% url 'administracion:usuarios' %}"><span aria-hidden="true">←</span> Volver a la lista</a></p>
+
+  <div class="page-header">
+    <div>
+      <h1>Límite de altas de pacientes</h1>
+      <p class="page-subtitle">Cuántos pacientes nuevos puede agregar cada profesional desde "Agregar paciente", con cualquier plan. Al llegar al máximo, no puede agregar más hasta que la alta más vieja salga de la ventana.</p>
+    </div>
+  </div>
+
+  {% if ancla_error %}
+    <div class="alert alert--error admin-error-accion" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span>No se pudo cambiar el límite: <a href="#{{ ancla_error }}">revisá el campo marcado</a>.</span>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-limite-global">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-limite-global">Límite global</h2>
+    </div>
+    <dl class="datos-turno admin-datos">
+      <div>
+        <dt>Vigente</dt>
+        <dd>Hasta {{ configuracion.max_altas }} paciente{{ configuracion.max_altas|pluralize:"s" }} nuevo{{ configuracion.max_altas|pluralize:"s" }} cada {{ configuracion.horas_ventana }} hora{{ configuracion.horas_ventana|pluralize }}</dd>
+      </div>
+    </dl>
+    <p class="secondary-cell">Vale para todos los profesionales que no tienen un límite propio (se fija desde su ficha). Las horas valen para todos. Las altas cuentan aunque después se quite al paciente; reenviar una invitación no cuenta y corregir un mail sí.</p>
+
+    <section class="admin-accion" id="config-altas" aria-labelledby="titulo-config-altas">
+      <h3 class="admin-accion__titulo" id="titulo-config-altas">Cambiar el límite global</h3>
+      <form method="post" action="{% url 'administracion:configuracion' %}" novalidate>
+        {% csrf_token %}
+        <div class="admin-accion__campos">
+          {% with field=form.maximo %}
+            <div class="field">
+              <label for="config-altas-maximo">{{ field.label }}</label>
+              <input type="number" name="{{ field.html_name }}" id="config-altas-maximo" value="{{ field.value|default_if_none:'' }}" min="1" max="500" inputmode="numeric" required aria-describedby="config-altas-maximo-ayuda{% if field.errors %} config-altas-maximo-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+              <p class="secondary-cell" id="config-altas-maximo-ayuda">De 1 a 500.</p>
+              {% if field.errors %}
+                <div class="field-error" id="config-altas-maximo-error" data-para="config-altas-maximo">{{ field.errors|striptags }}</div>
+              {% endif %}
+            </div>
+          {% endwith %}
+          {% with field=form.horas %}
+            <div class="field">
+              <label for="config-altas-horas">{{ field.label }}</label>
+              <input type="number" name="{{ field.html_name }}" id="config-altas-horas" value="{{ field.value|default_if_none:'' }}" min="1" max="720" inputmode="numeric" required aria-describedby="config-altas-horas-ayuda{% if field.errors %} config-altas-horas-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+              <p class="secondary-cell" id="config-altas-horas-ayuda">De 1 a 720 (30 días). Ventana móvil: cuenta las altas de las últimas horas.</p>
+              {% if field.errors %}
+                <div class="field-error" id="config-altas-horas-error" data-para="config-altas-horas">{{ field.errors|striptags }}</div>
+              {% endif %}
+            </div>
+          {% endwith %}
+        </div>
+        {% include "administracion/_confirmar.html" with field=form.confirmar id="config-altas-confirmar" %}
+        <div class="form-actions admin-accion__botones">
+          <button type="submit" class="btn btn-primary">Cambiar el límite global</button>
+        </div>
+      </form>
+    </section>
+  </section>
+
+  <section class="card" aria-labelledby="titulo-historial-global">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-historial-global">Historial de cambios</h2>
+    </div>
+    {% if historial %}
+      <div class="table-wrap admin-tabla-wrap" role="group" aria-labelledby="titulo-historial-global" tabindex="0">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
+          <caption>Cambios del límite global (hasta los últimos 50), los más nuevos primero.</caption>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Fecha</th>
+              <th scope="col" role="columnheader">Acción</th>
+              <th scope="col" role="columnheader">Detalle</th>
+              <th scope="col" role="columnheader">Hecha por</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            {% for accion in historial %}
+              <tr role="row">
+                <td role="cell" data-label="Fecha" class="admin-numero">{{ accion.creado_en|date:"d/m/Y H:i" }} hs</td>
+                <td role="cell" data-label="Acción">{{ accion.get_accion_display }}</td>
+                <td role="cell" data-label="Detalle">{{ accion.detalle|default:"—" }}</td>
+                <td role="cell" data-label="Hecha por" class="tabla-admin__email">{% if accion.admin %}{{ accion.admin.email }}{% else %}Cuenta borrada{% endif %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>Todavía no se cambió: valen los valores por defecto.</strong>
+      </div>
+    {% endif %}
+  </section>
+{% endblock %}

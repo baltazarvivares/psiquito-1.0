@@ -13,7 +13,7 @@ from django.contrib.auth.views import (
 from django.urls import path, reverse_lazy
 
 from . import views
-from .forms import EmailAuthenticationForm, RecuperarContrasenaForm
+from .forms import DefinirContrasenaForm, EmailAuthenticationForm, RecuperarContrasenaForm
 
 app_name = "usuarios"
 
@@ -56,6 +56,9 @@ urlpatterns = [
     path(
         "recuperar-contrasena/confirmar/<uidb64>/<token>/",
         PasswordResetConfirmView.as_view(
+            # Pide aceptar los textos legales al crear la contraseña desde la
+            # invitación del profesional (cuenta sin contraseña usable).
+            form_class=DefinirContrasenaForm,
             template_name="usuarios/password_reset_confirm.html",
             success_url=reverse_lazy("usuarios:password_reset_complete"),
         ),
@@ -84,4 +87,13 @@ urlpatterns = [
         ),
         name="password_change_done",
     ),
+    # Textos legales (públicos) y aceptación de una versión nueva.
+    path("privacidad/", views.privacidad, name="privacidad"),
+    path("terminos/", views.terminos, name="terminos"),
+    path("aceptar-condiciones/", views.aceptar_legal, name="aceptar_legal"),
+    # Mi cuenta (pacientes y profesionales): mis datos y baja.
+    path("mi-cuenta/", views.mi_cuenta, name="mi_cuenta"),
+    path("mi-cuenta/mis-datos/", views.descargar_mis_datos, name="descargar_mis_datos"),
+    path("mi-cuenta/baja/", views.baja_cuenta, name="baja_cuenta"),
+    path("cuenta-dada-de-baja/", views.cuenta_dada_de_baja, name="cuenta_dada_de_baja"),
 ]

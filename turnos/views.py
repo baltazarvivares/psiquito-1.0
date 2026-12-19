@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.db import transaction
 from django.db.models import ProtectedError
 from django.http import Http404, HttpResponse, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -19,6 +20,15 @@ from pagos.forms import AceptarPoliticaForm
 from pagos.models import Pago
 from pagos.services import url_pagar
 from pagos.views import iniciar_pago_y_redirigir, politica_de_cancelacion
+from planes.services import (
+    LimiteAltasAlcanzado,
+    LimitePacientesAlcanzado,
+    bloqueo_limite_altas,
+    mensaje_limite_pacientes,
+    puede_agregar_paciente,
+)
+from usuarios.forms import AceptarLegalForm
+from usuarios.legal import versiones_vigentes
 
 from . import analisis
 from . import calendario as cal
@@ -26,6 +36,7 @@ from .forms import (
     ESTADO_LABELS,
     BloqueoForm,
     CompletarPerfilPsicologoForm,
+    CorregirEmailPacienteForm,
     ConfiguracionTurnosForm,
     DatosPacienteForm,
     DisponibilidadMesForm,
@@ -33,6 +44,7 @@ from .forms import (
     EtiquetaPacienteForm,
     HorarioForm,
     ObraSocialForm,
+    PacienteNuevoForm,
     PerfilPsicologoForm,
     PrecargaBloqueoForm,
     PrecargaTurnoForm,
@@ -48,6 +60,7 @@ from .notificaciones import (
     avisar_cancelacion_paciente,
     avisar_cancelacion_por_profesional,
     avisar_cuenta_creada,
+    avisar_paciente_agregado,
     avisar_pago_para_confirmar,
     avisar_reprogramacion_paciente,
     avisar_reserva_publica,
@@ -68,6 +81,7 @@ from .services import (
     VERIFICACION_EMAIL_NO_UTILIZABLE,
     VERIFICACION_PENDIENTE,
     VERIFICACION_PENDIENTE_PAGO_CUENTA_NUEVA,
+    VERIFICACION_SIN_CUPO,
     VERIFICACION_VENCIDA,
     VERIFICACIONES_PENDIENTE_PAGO,
     VERIFICACIONES_EXITOSAS,
@@ -81,8 +95,10 @@ from .services import (
     CambioNoPermitido,
     CobroParaConfirmarNoDisponible,
     CuentaExistente,
+    InvitacionNoDisponible,
     ObraSocialInvalida,
     ObraSocialNoDisponible,
+    PacienteConTurnosFuturos,
     PacienteEmailAmbiguo,
     PacienteFueraDeCartera,
     PerfilEnConflicto,
@@ -100,6 +116,8 @@ from .services import (
     actualizar_slug_agenda,
     anotar_cobro_pagado,
     anotar_pago_en_proceso,
+    agregar_paciente_nuevo,
+    corregir_email_paciente,
     asignar_obra_social_paciente,
     cancelar_pendiente_pago_paciente,
     cancelar_serie,
@@ -132,6 +150,8 @@ from .services import (
     preparar_pago_para_confirmar,
     previsualizar_serie,
     puede_completar_perfil,
+    quitar_paciente,
+    reenviar_invitacion_paciente,
     renombrar_obra_social,
     reprogramar_turno_paciente,
     reservar_turno_publico,
@@ -316,6 +336,8 @@ def crear_turno(request):
         except (
             CobroParaConfirmarNoDisponible,
             CuentaExistente,
+            LimiteAltasAlcanzado,
+            LimitePacientesAlcanzado,
             PacienteEmailAmbiguo,
             PacienteFueraDeCartera,
             TurnoEnElPasado,
@@ -426,6 +448,8 @@ def _alta_serie(request, psicologo, form, next_url):
             )
     except (
         CuentaExistente,
+        LimiteAltasAlcanzado,
+        LimitePacientesAlcanzado,
         PacienteEmailAmbiguo,
         PacienteFueraDeCartera,
         SerieDemasiadoLarga,
@@ -968,8 +992,16 @@ def eliminar_bloqueo(request, id_bloqueo):
 MENSAJE_SIN_PERMISO_PACIENTES = "No tenés permisos para administrar pacientes."
 
 
-def _render_pacientes(request, psicologo, form=None):
-    """Render the patients page: counts, filtered list and own health insurances."""
+def _bloqueo_alta_paciente(psicologo):
+    """Why "Agregar paciente" would be rejected now (shown inside the panel), or ``""``."""
+    if not puede_agregar_paciente(psicologo):
+        return mensaje_limite_pacientes()
+    return bloqueo_limite_altas(psicologo) or ""
+
+
+def _render_pacientes(request, psicologo, form=None, form_paciente=None):
+    """Render the patients page: counts, filtered list, "Agregar paciente" and
+    own health insurances."""
     datos = listar_pacientes_psicologo(
         psicologo,
         obra_social=request.GET.get("os", ""),
@@ -981,6 +1013,8 @@ def _render_pacientes(request, psicologo, form=None):
         {
             "psicologo": psicologo,
             "form": form or ObraSocialForm(psicologo=psicologo),
+            "form_paciente": form_paciente or PacienteNuevoForm(psicologo=psicologo),
+            "bloqueo_alta": _bloqueo_alta_paciente(psicologo),
             **datos,
             "conteo": conteo_pacientes_por_obra_social(psicologo),
             "filtro_sin": FILTRO_SIN_OBRA_SOCIAL,
@@ -991,11 +1025,14 @@ def _render_pacientes(request, psicologo, form=None):
 
 @login_required
 def pacientes(request):
-    """List the psychologist's patients and create their own health insurances."""
+    """List the psychologist's patients, add new ones and create their own
+    health insurances."""
     psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
     if denegado:
         return denegado
 
+    if request.method == "POST" and request.POST.get("accion") == ACCION_AGREGAR_PACIENTE:
+        return _agregar_paciente(request, psicologo)
     if request.method == "POST":
         form = ObraSocialForm(request.POST, psicologo=psicologo)
         if form.is_valid():
@@ -1009,6 +1046,47 @@ def pacientes(request):
         return _render_pacientes(request, psicologo, form)
 
     return _render_pacientes(request, psicologo)
+
+
+# POST de la página de pacientes con este "accion": "Agregar paciente" (sin
+# él, el alta de una obra social). Misma URL, así un error vuelve a mostrar
+# la página con los links y el "next" de siempre.
+ACCION_AGREGAR_PACIENTE = "agregar_paciente"
+
+
+def _agregar_paciente(request, psicologo):
+    """Add a NEW patient to the psychologist's roster, without booking a turno.
+
+    Creates the account (no usable password) and emails the patient the link
+    to create it. Errors (email already registered, plan limit, limit of new
+    patients...) show the patients page again with the form open and send
+    no email.
+    """
+    form = PacienteNuevoForm(request.POST, psicologo=psicologo)
+    if form.is_valid():
+        try:
+            paciente = agregar_paciente_nuevo(
+                psicologo,
+                form.cleaned_data,
+                obra_social=form.cleaned_data.get("obra_social"),
+            )
+        except (
+            CuentaExistente,
+            LimitePacientesAlcanzado,
+            LimiteAltasAlcanzado,
+            ObraSocialNoDisponible,
+        ) as exc:
+            form.add_error(None, str(exc))
+        else:
+            avisar_paciente_agregado(psicologo, paciente)
+            # El SMTP puede fallar o el mail estar mal tipeado: no se promete la entrega.
+            messages.success(
+                request,
+                f"Se agregó a {paciente} a tus pacientes. Si el mail {paciente.email} "
+                "es correcto, le va a llegar un link para crear su contraseña.",
+            )
+            return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+    return _render_pacientes(request, psicologo, form_paciente=form)
 
 
 @login_required
@@ -1034,6 +1112,101 @@ def asignar_obra_social_paciente_vista(request, id_paciente):
             )
     else:
         messages.error(request, " ".join(form.errors.get("obra_social", [])))
+    return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+
+
+@login_required
+@require_POST
+def quitar_paciente_vista(request, id_paciente):
+    """Remove one of the psychologist's patients from their roster.
+
+    Only one of the authenticated psychologist's patients (roster or real
+    appointments, as in the patients page; else 404): one already removed
+    (e.g. a double POST) gets ``MENSAJE_QUITAR_PACIENTE_YA_QUITADO``.
+    Blocked, with a message, while they have upcoming appointments or an
+    active series (``services.quitar_paciente``).
+    """
+    psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
+    if denegado:
+        return denegado
+
+    paciente = get_object_or_404(pacientes_del_psicologo(psicologo), pk=id_paciente)
+    try:
+        quitar_paciente(psicologo, paciente)
+    except (PacienteConTurnosFuturos, PacienteFueraDeCartera) as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(
+            request,
+            f"Quitaste a {paciente} de tus pacientes. Sus turnos anteriores no se borraron "
+            "y, si le escribiste notas clínicas, siguen en \"Notas clínicas\".",
+        )
+    return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+
+
+@login_required
+@require_POST
+def reenviar_invitacion_vista(request, id_paciente):
+    """Send again the email to create the password to a roster patient without one.
+
+    Only the authenticated psychologist's roster (else 404). Already has a
+    password or too soon after the previous one: a message, no email.
+    Does not count for the limit of new patients.
+    """
+    psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
+    if denegado:
+        return denegado
+
+    paciente = get_object_or_404(psicologo.pacientes.all(), pk=id_paciente)
+    try:
+        paciente = reenviar_invitacion_paciente(psicologo, paciente)
+    except (InvitacionNoDisponible, PacienteFueraDeCartera) as exc:
+        messages.error(request, str(exc))
+    else:
+        avisar_paciente_agregado(psicologo, paciente)
+        messages.success(
+            request,
+            f"Reenviamos la invitación a {paciente}. Si el mail {paciente.email} es "
+            "correcto, le va a llegar un link para crear su contraseña.",
+        )
+    return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+
+
+@login_required
+@require_POST
+def corregir_email_paciente_vista(request, id_paciente):
+    """Correct the email of a roster patient who never used their account.
+
+    Only the authenticated psychologist's roster (else 404). On success the
+    invitation goes to the new email. Any rejection (the account is in use,
+    the email has an account, limit of new patients...) is a message and
+    sends nothing.
+    """
+    psicologo, denegado = _psicologo_o_403(request, MENSAJE_SIN_PERMISO_PACIENTES)
+    if denegado:
+        return denegado
+
+    paciente = get_object_or_404(psicologo.pacientes.all(), pk=id_paciente)
+    form = CorregirEmailPacienteForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, " ".join(form.errors.get("email", [])))
+        return redirect(_safe_next(request) or reverse("turnos:pacientes"))
+    try:
+        paciente = corregir_email_paciente(psicologo, paciente, form.cleaned_data["email"])
+    except (
+        CuentaExistente,
+        InvitacionNoDisponible,
+        LimiteAltasAlcanzado,
+        PacienteFueraDeCartera,
+    ) as exc:
+        messages.error(request, str(exc))
+    else:
+        avisar_paciente_agregado(psicologo, paciente)
+        messages.success(
+            request,
+            f"Corregiste el mail de {paciente}. Si {paciente.email} es correcto, le "
+            "va a llegar un link para crear su contraseña (el link anterior ya no sirve).",
+        )
     return redirect(_safe_next(request) or reverse("turnos:pacientes"))
 
 
@@ -1434,7 +1607,11 @@ def _reservar_anonimo(request, psicologo, reserva, datos_turno):
         return redirect("turnos:reserva_datos", slug=psicologo.slug)
     try:
         turno, tipo = reservar_turno_publico(
-            psicologo, datos_turno, datos_paciente, ip=_ip_cliente(request)
+            psicologo,
+            datos_turno,
+            datos_paciente,
+            ip=_ip_cliente(request),
+            versiones_legales=versiones_vigentes(),
         )
     except ReservaLimitada as exc:
         messages.error(request, str(exc))
@@ -1481,16 +1658,24 @@ def reserva_confirmar(request, slug):
         request.session.pop(RESERVA_PUBLICA_SESSION_KEY, None)
         return redirect("turnos:agenda_publica", slug=psicologo.slug)
 
-    if request.method == "POST":
-        datos_turno = {
-            "fecha": fecha,
-            "hora": hora,
-            "modalidad": reserva["modalidad"],
-            "estado": Turno.ESTADO_PENDIENTE,
-            "precio": psicologo.precio_turno,
-        }
-        if paciente_logueado is None:
+    # Sin sesión, la reserva puede crear la cuenta: casilla obligatoria de
+    # aceptación de los términos y la privacidad (no hace falta con cuenta).
+    legal_form = AceptarLegalForm(
+        request.POST if request.method == "POST" and paciente_logueado is None else None
+    )
+    status = 200
+    datos_turno = {
+        "fecha": fecha,
+        "hora": hora,
+        "modalidad": reserva["modalidad"],
+        "estado": Turno.ESTADO_PENDIENTE,
+        "precio": psicologo.precio_turno,
+    }
+    if request.method == "POST" and paciente_logueado is None:
+        if legal_form.is_valid():
             return _reservar_anonimo(request, psicologo, reserva, datos_turno)
+        status = 400
+    elif request.method == "POST":
         try:
             turno = guardar_turno_con_paciente(
                 psicologo,
@@ -1499,7 +1684,12 @@ def reserva_confirmar(request, slug):
                 validar_horario=True,
                 reserva_online=True,
             )
-        except (PacienteEmailAmbiguo, TurnoEnElPasado, TurnoNoDisponible) as exc:
+        except (
+            LimitePacientesAlcanzado,
+            PacienteEmailAmbiguo,
+            TurnoEnElPasado,
+            TurnoNoDisponible,
+        ) as exc:
             messages.error(request, str(exc))
             return redirect("turnos:agenda_publica", slug=psicologo.slug)
 
@@ -1528,8 +1718,10 @@ def reserva_confirmar(request, slug):
             "datos_paciente": datos_paciente,
             "usa_cuenta_propia": paciente_logueado is not None,
             "precio": psicologo.precio_turno,
+            "legal_form": legal_form,
             "paso": 3,
         },
+        status=status,
     )
 
 
@@ -1591,7 +1783,10 @@ def verificar_reserva(request, id_turno, token):
             "url_pagar": url_pagar(turno_final, con_token=True) if pendiente_pago else "",
             "exito": resultado in VERIFICACIONES_EXITOSAS,
             "mensaje": MENSAJES_VERIFICACION.get(resultado, ""),
-            "url_agenda": _url_agenda_por_id(psicologo_id),
+            # Sin cupo: elegir otro horario no cambia nada.
+            "url_agenda": (
+                "" if resultado == VERIFICACION_SIN_CUPO else _url_agenda_por_id(psicologo_id)
+            ),
             "minutos": int(RETENCION_VERIFICACION.total_seconds() // 60),
         },
     )
@@ -1794,6 +1989,149 @@ def eliminar_turno(request, id_turno):
         f"Se eliminó el turno de {paciente_nombre} ({fecha_str}).",
     )
     return _safe_redirect_back(request)
+
+
+# Tope de turnos por acción masiva: acota la consulta y el trabajo por pedido.
+MAX_TURNOS_ELEGIDOS = 200
+MENSAJE_DEMASIADOS_TURNOS = (
+    f"Elegiste demasiados turnos: podés cambiar o borrar hasta "
+    f"{MAX_TURNOS_ELEGIDOS} por vez. Filtrá la tabla y probá de nuevo."
+)
+
+
+class DemasiadosTurnosElegidos(Exception):
+    """More ids than ``MAX_TURNOS_ELEGIDOS`` in a bulk action."""
+
+
+def _turnos_elegidos(request):
+    """Own appointments ticked in the "Todos los turnos" table.
+
+    Ids of other psychologists, that no longer exist or that are not plain
+    ASCII digits ("²" passes ``isdigit``) are ignored. Raises
+    ``DemasiadosTurnosElegidos`` if more than ``MAX_TURNOS_ELEGIDOS`` were sent.
+    """
+    valores = request.POST.getlist("turnos")
+    if len(valores) > MAX_TURNOS_ELEGIDOS:
+        raise DemasiadosTurnosElegidos
+    ids = {valor for valor in valores if valor.isascii() and valor.isdigit()}
+    return list(
+        turnos_reales()
+        .filter(psicologo=request.user.psicologo, idTurno__in=ids)
+        .select_related("paciente", "psicologo")
+        .order_by("fecha", "hora")
+    )
+
+
+def _avisar_cancelaciones_por_paciente(turnos):
+    """One cancellation email per patient, with all of their dates."""
+    por_paciente = {}
+    for turno in turnos:
+        por_paciente.setdefault(turno.paciente_id, []).append(turno)
+    for turnos_paciente in por_paciente.values():
+        avisar_cancelacion_por_profesional(turnos_paciente)
+
+
+def _cantidad_turnos(cantidad):
+    return "1 turno" if cantidad == 1 else f"{cantidad} turnos"
+
+
+@login_required
+@require_POST
+def cambiar_estado_turnos_seleccionados(request):
+    """Change the status of several appointments of the psychologist at once."""
+    if not hasattr(request.user, "psicologo"):
+        return HttpResponseForbidden("No tenés permisos para administrar turnos.")
+
+    nuevo_estado = request.POST.get("estado", "").strip()
+    if nuevo_estado not in set(Turno.ESTADOS_TURNO):
+        messages.error(request, "Elegí a qué estado querés pasar los turnos.")
+        return _safe_redirect_back(request)
+    try:
+        turnos = _turnos_elegidos(request)
+    except DemasiadosTurnosElegidos:
+        messages.error(request, MENSAJE_DEMASIADOS_TURNOS)
+        return _safe_redirect_back(request)
+    if not turnos:
+        messages.error(request, "No elegiste ningún turno.")
+        return _safe_redirect_back(request)
+
+    # Same rules as ``cambiar_estado_turno`` (one ``actualizar_estado_turno``
+    # per appointment). Rejections are grouped by their message: an overlap
+    # and a patient whose account is no longer active (``PacienteNoDisponible``)
+    # are different reasons.
+    cambiados, rechazos = [], {}
+    for turno in turnos:
+        try:
+            cambiados.append(actualizar_estado_turno(turno, nuevo_estado))
+        except TurnoNoDisponible as exc:
+            rechazos[str(exc)] = rechazos.get(str(exc), 0) + 1
+        except Turno.DoesNotExist:
+            # Borrado entre la lectura y el lock (p. ej. otra pestaña).
+            continue
+    if nuevo_estado == Turno.ESTADO_CANCELADO:
+        _avisar_cancelaciones_por_paciente(cambiados)
+
+    etiqueta = ESTADO_LABELS.get(nuevo_estado, nuevo_estado)
+    if cambiados:
+        verbo = "quedó" if len(cambiados) == 1 else "quedaron"
+        messages.success(
+            request,
+            f"Listo: {_cantidad_turnos(len(cambiados))} {verbo} como '{etiqueta}'.",
+        )
+    for motivo, cantidad in rechazos.items():
+        no_se = "no se pudo cambiar" if cantidad == 1 else "no se pudieron cambiar"
+        messages.error(request, f"{_cantidad_turnos(cantidad)} {no_se}. {motivo}")
+    return _safe_redirect_back(request)
+
+
+@login_required
+@require_POST
+def eliminar_turnos_seleccionados(request):
+    """Delete several appointments of the psychologist at once.
+
+    The ones with payments are kept (same rule as ``eliminar_turno``) and the
+    psychologist is told how many were left and why.
+    """
+    if not hasattr(request.user, "psicologo"):
+        return HttpResponseForbidden("No tenés permisos para administrar turnos.")
+
+    try:
+        turnos = _turnos_elegidos(request)
+    except DemasiadosTurnosElegidos:
+        messages.error(request, MENSAJE_DEMASIADOS_TURNOS)
+        return _safe_redirect_back(request)
+    if not turnos:
+        messages.error(request, "No elegiste ningún turno para borrar.")
+        return _safe_redirect_back(request)
+
+    borrados, con_pagos = [], 0
+    for turno in turnos:
+        if turno.pagos.exists():
+            con_pagos += 1
+            continue
+        try:
+            with transaction.atomic():
+                turno.delete()
+        except ProtectedError:
+            # Se registró un pago entre el control y el borrado.
+            con_pagos += 1
+            continue
+        borrados.append(turno)
+
+    if borrados:
+        _avisar_cancelaciones_por_paciente(borrados)
+        if len(borrados) == 1:
+            messages.success(request, "Se borró 1 turno.")
+        else:
+            messages.success(request, f"Se borraron {len(borrados)} turnos.")
+    if con_pagos:
+        if con_pagos == 1:
+            texto = "1 turno no se borró porque tiene pagos registrados"
+        else:
+            texto = f"{con_pagos} turnos no se borraron porque tienen pagos registrados"
+        messages.error(request, f"{texto}: cancelalos en lugar de borrarlos.")
+    return _safe_redirect_back(request)
+
 
 # --- El paciente cancela o cambia su turno desde "Mis turnos" ---
 

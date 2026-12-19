@@ -1,0 +1,8 @@
+{# Casilla obligatoria y nunca premarcada de aceptación de los términos y la política de privacidad (Ley 25.326: consentimiento expreso). Recibe: field (el BooleanField "acepta_legal" del form) y, opcional, form_id (si la casilla queda fuera del <form>). Los links abren en otra pestaña para no perder lo cargado. #}
+<div class="field campo-aceptacion">
+  <label class="aceptar-legal" for="acepta_legal">
+    <input type="checkbox" name="acepta_legal" id="acepta_legal" value="on" required{% if form_id %} form="{{ form_id }}"{% endif %}{% if field.value %} checked{% endif %}{% if field.errors %} aria-invalid="true" aria-describedby="acepta_legal-error"{% endif %}>
+    <span>Leí y acepto los <a href="{% url 'usuarios:terminos' %}" target="_blank" rel="noopener">términos y condiciones<span class="visually-hidden"> (se abre en otra pestaña)</span></a> y la <a href="{% url 'usuarios:privacidad' %}" target="_blank" rel="noopener">política de privacidad<span class="visually-hidden"> (se abre en otra pestaña)</span></a> de Psiquito.</span>
+  </label>
+  {% include "usuarios/_campo_error.html" with errores=field.errors para="acepta_legal" %}
+</div>

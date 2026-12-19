@@ -1,0 +1,62 @@
+{% extends "administracion/base.html" %}
+
+{% block title %}Bajas de cuentas · Administración · Psiquito{% endblock %}
+
+{% block content %}
+  <p class="admin-volver"><a href="{% url 'administracion:usuarios' %}"><span aria-hidden="true">←</span> Volver a la lista</a></p>
+
+  <div class="page-header">
+    <div>
+      <h1>Bajas de cuentas</h1>
+      <p class="page-subtitle">Para cuando alguien pide la baja por mail y no puede hacerla desde su cuenta (por ejemplo, no puede ingresar). Vale para pacientes y profesionales, con las mismas reglas que desde la cuenta. Ver docs/PRIVACIDAD.md.</p>
+    </div>
+  </div>
+
+  <section class="card card--peligro" aria-labelledby="titulo-baja-email">
+    <h2 class="card__title" id="titulo-baja-email">Dar de baja una cuenta</h2>
+    <p>Se borran sus datos personales (nombre, mail, DNI, teléfono, matrícula y agenda pública si es profesional), se bloquea el acceso y se cierran sus sesiones. Sus turnos y pagos pasados quedan sin datos personales. Le llega un mail de aviso. No se puede deshacer.</p>
+    <p class="secondary-cell">No se puede si tiene turnos próximos sin cancelar, series activas, reservas o pagos en curso, pagos "A devolver" o (profesional) una cuenta de Mercado Pago que todavía no se puede desvincular. Una suscripción Pro vigente se cancela antes.</p>
+    <form method="post" action="{% url 'administracion:bajas' %}" novalidate class="form-stack">
+      {% csrf_token %}
+      {% with field=form.email %}
+        <div class="field">
+          <label for="baja-email">{{ field.label }}</label>
+          <input type="email" name="{{ field.html_name }}" id="baja-email" value="{{ field.value|default_if_none:'' }}" maxlength="254" autocomplete="off" required{% if field.errors %} aria-invalid="true" aria-describedby="baja-email-error"{% endif %}>
+          {% if field.errors %}
+            <div class="field-error" id="baja-email-error" data-para="baja-email">{{ field.errors|striptags }}</div>
+          {% endif %}
+        </div>
+      {% endwith %}
+      {% include "administracion/_confirmar.html" with field=form.confirmar id="baja-email-confirmar" %}
+      <div class="form-actions">
+        <button type="submit" class="btn btn-danger">Dar de baja la cuenta</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="titulo-historial-bajas">
+    <h2 class="card__title" id="titulo-historial-bajas">Últimas bajas</h2>
+    {% if bajas %}
+      <div class="table-wrap">
+        <table class="tabla-admin">
+          <caption class="visually-hidden">Últimas bajas de cuentas (sin datos personales)</caption>
+          <thead>
+            <tr><th scope="col">Fecha</th><th scope="col">Cuenta</th><th scope="col">Tipo</th><th scope="col">Cómo</th></tr>
+          </thead>
+          <tbody>
+            {% for baja in bajas %}
+              <tr>
+                <td>{{ baja.realizada_en|date:"d/m/Y H:i" }} hs</td>
+                <td>N.º {{ baja.persona_id|default:"—" }}</td>
+                <td>{{ baja.get_tipo_display }}</td>
+                <td>{{ baja.get_origen_display }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p>Todavía no se dio de baja ninguna cuenta.</p>
+    {% endif %}
+  </section>
+{% endblock %}

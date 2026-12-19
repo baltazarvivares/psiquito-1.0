@@ -1,6 +1,6 @@
 {% load pagos_panel %}{% pagos_a_devolver as pagos_por_devolver %}
-{% url 'turnos:agenda' as url_inicio %}{% url 'turnos:calendario' as url_calendario %}{% url 'turnos:pacientes' as url_pacientes %}{% url 'pagos:panel' as url_pagos %}{% url 'turnos:analisis' as url_analisis %}
-{% url 'turnos:horarios' as url_horarios %}{% url 'turnos:bloqueos' as url_bloqueos %}{% url 'turnos:series' as url_series %}{% url 'pagos:configuracion_cobro' as url_cobro %}{% url 'turnos:perfil' as url_perfil %}
+{% url 'turnos:agenda' as url_inicio %}{% url 'turnos:calendario' as url_calendario %}{% url 'turnos:pacientes' as url_pacientes %}{% url 'pagos:panel' as url_pagos %}{% url 'historia:indice' as url_notas %}{% url 'turnos:analisis' as url_analisis %}
+{% url 'turnos:horarios' as url_horarios %}{% url 'turnos:bloqueos' as url_bloqueos %}{% url 'turnos:series' as url_series %}{% url 'pagos:configuracion_cobro' as url_cobro %}{% url 'planes:planes' as url_plan %}{% url 'turnos:perfil' as url_perfil %}
 {# Barra lateral del psicólogo. En PC queda fija a la izquierda; en celular y tablet #}
 {# se pliega detrás del botón "Menú" (turnos.js). Sin JS se ve siempre desplegada. #}
 <div class="sidebar" data-sidebar>
@@ -25,6 +25,7 @@
         {% include "turnos/_nav_item.html" with url=url_inicio clave="lista" texto="Inicio" icono="inicio" %}
         {% include "turnos/_nav_item.html" with url=url_calendario clave="calendario" texto="Calendario" icono="calendario" %}
         {% include "turnos/_nav_item.html" with url=url_pacientes clave="pacientes" texto="Pacientes" icono="pacientes" %}
+        {% include "turnos/_nav_item.html" with url=url_notas clave="notas" texto="Notas clínicas" icono="notas" %}
         {% include "turnos/_nav_item.html" with url=url_pagos clave="pagos" texto="Pagos" icono="pagos" contador=pagos_por_devolver %}
         {% include "turnos/_nav_item.html" with url=url_analisis clave="analisis" texto="Análisis" icono="analisis" %}
       </ul>
@@ -37,6 +38,7 @@
         {% include "turnos/_nav_item.html" with url=url_bloqueos clave="bloqueos" texto="Días bloqueados" icono="bloqueos" %}
         {% include "turnos/_nav_item.html" with url=url_series clave="series" texto="Series de turnos" icono="series" %}
         {% include "turnos/_nav_item.html" with url=url_cobro clave="cobro" texto="Cobro online" icono="cobro" %}
+        {% include "turnos/_nav_item.html" with url=url_plan clave="plan" texto="Plan" icono="plan" %}
         {% include "turnos/_nav_item.html" with url=url_perfil clave="perfil" texto="Mi perfil" icono="perfil" %}
       </ul>
     </div>

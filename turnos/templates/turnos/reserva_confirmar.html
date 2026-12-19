@@ -40,7 +40,8 @@
     {% if usa_cuenta_propia %}
       <p class="secondary-cell">El turno se reservará con tu cuenta.</p>
     {% else %}
-      <p class="secondary-cell">Te vamos a enviar un mail a esta dirección para que confirmes la reserva. Guardamos el horario 30 minutos.</p>
+      <p class="secondary-cell">Te vamos a enviar un mail a esta dirección para que confirmes la reserva. Guardamos el horario 30 minutos. Si todavía no tenés cuenta en Psiquito, al confirmar se crea una con estos datos.</p>
+      {% include "usuarios/_aceptar_legal.html" with field=legal_form.acepta_legal form_id="confirmar-reserva" %}
     {% endif %}
   </section>
 
@@ -50,7 +51,7 @@
     {% else %}
       <a href="{% url 'turnos:reserva_datos' psicologo.slug %}" class="btn btn-secondary">Volver a mis datos</a>
     {% endif %}
-    <form method="post" action="{% url 'turnos:reserva_confirmar' psicologo.slug %}" class="inline-form">
+    <form method="post" action="{% url 'turnos:reserva_confirmar' psicologo.slug %}" class="inline-form" id="confirmar-reserva">
       {% csrf_token %}
       <button type="submit" class="btn btn-primary">Confirmar reserva</button>
     </form>

@@ -1,0 +1,14 @@
+{% extends "usuarios/base_cuenta.html" %}
+
+{% block title %}Cuenta dada de baja · Psiquito{% endblock %}
+
+{% block content %}
+  <h1><span aria-hidden="true">✓</span> Tu cuenta fue dada de baja</h1>
+  <p>Borramos tus datos personales y cerramos todas tus sesiones. Ya no se puede ingresar con esa cuenta.</p>
+  <p>Los turnos y pagos pasados quedan guardados sin datos que te identifiquen. Te mandamos un mail de aviso a la dirección que tenía la cuenta.</p>
+  <p>Si más adelante querés volver a usar Psiquito, podés crear una cuenta nueva con el mismo mail.</p>
+
+  <ul class="cuenta__links">
+    <li><a href="{% url 'usuarios:privacidad' %}">Política de privacidad</a></li>
+  </ul>
+{% endblock %}

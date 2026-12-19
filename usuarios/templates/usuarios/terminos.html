@@ -1,0 +1,103 @@
+{% extends "usuarios/base_cuenta.html" %}
+{% comment %}
+  BORRADOR para revisión de un abogado (no es texto definitivo). En
+  particular: límites de responsabilidad frente a la Ley 24.240 de Defensa
+  del Consumidor, jurisdicción y cancelación del plan Pro. Cada cambio del
+  texto: subir LEGAL_VERSION_TERMINOS y LEGAL_VIGENCIA_TERMINOS en settings.
+  También: responsabilidad sobre la historia clínica (notas clínicas, Ley
+  26.529) y su borrado con la baja del profesional.
+  Comisiones, precio y límites del plan salen de settings (PLAN_*), nunca
+  escritos acá. Los datos del responsable salen del .env (LEGAL_*).
+{% endcomment %}
+
+{% block title %}Términos y condiciones · Psiquito{% endblock %}
+{% block body_class %} cuenta--legal{% endblock %}
+
+{% block content %}
+  <article class="texto-legal" aria-labelledby="titulo-terminos">
+    <h1 id="titulo-terminos">Términos y condiciones</h1>
+    <p class="page-subtitle">Versión {{ version_terminos }} · vigente desde el {{ vigencia_terminos|date:"j \d\e F \d\e Y" }}</p>
+
+    <p>Estos términos regulan el uso de Psiquito, ofrecido por {{ responsable.nombre }} (CUIT {{ responsable.cuit }}, domicilio en {{ responsable.domicilio }}). Al crear una cuenta o reservar un turno los aceptás, junto con la <a href="{% url 'usuarios:privacidad' %}">política de privacidad</a>.</p>
+
+    <section aria-labelledby="t-rol">
+      <h2 id="t-rol">1. Qué es Psiquito</h2>
+      <p>Psiquito es una herramienta para que profesionales de la psicología organicen su agenda, reciban reservas online de sus pacientes y cobren sus turnos a través de Mercado Pago.</p>
+      <p><strong>Psiquito no presta servicios de salud</strong> ni es parte de la relación entre cada profesional y sus pacientes. La atención, su calidad, su contenido, sus honorarios y el cumplimiento de las normas del ejercicio profesional son responsabilidad exclusiva del profesional. La matrícula que figura en cada cuenta la declara el profesional.</p>
+      <p class="texto-legal__destacado"><span aria-hidden="true">⚠</span> Psiquito no es un servicio de emergencias. Si vos o alguien cerca está en riesgo, llamá al 911 o al 135 (Centro de Asistencia al Suicida) o acercate a la guardia más cercana.</p>
+    </section>
+
+    <section aria-labelledby="t-cuentas">
+      <h2 id="t-cuentas">2. Cuentas</h2>
+      <ul>
+        <li>Las cuentas son personales y para mayores de 18 años. Los datos que cargues tienen que ser verdaderos.</li>
+        <li>Cuidá tu contraseña: lo que se haga con tu cuenta es tu responsabilidad.</li>
+        <li>Los profesionales declaran tener una matrícula vigente y ser los titulares de la cuenta de Mercado Pago que vinculan.</li>
+        <li>Los profesionales pueden crear cuentas para sus pacientes ("Agregar paciente"); el paciente acepta estos términos al crear su contraseña.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="t-notas">
+      <h2 id="t-notas">2 bis. Notas clínicas</h2>
+      <ul>
+        <li>Los profesionales pueden escribir notas clínicas de sus sesiones, en todos los planes. Las ve solo quien las escribe y se guardan cifradas (ver la <a href="{% url 'usuarios:privacidad' %}#notas-clinicas">política de privacidad</a>).</li>
+        <li>El profesional es el responsable de la historia clínica de sus pacientes (Ley 26.529): de su contenido, de entregar copia a quien tenga derecho a pedirla y de conservarla durante el plazo legal. Psiquito solo la guarda por su cuenta.</li>
+        <li>Cada nota se puede editar o borrar durante {{ horas_edicion_notas }} horas; después queda fija y solo admite agregados con fecha y hora.</li>
+        <li>Si el paciente da de baja su cuenta, las notas se conservan para el profesional. Si el profesional da de baja la suya, las notas se borran y no se pueden recuperar: descargarlas antes es responsabilidad del profesional.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="t-planes">
+      <h2 id="t-planes">3. Planes para profesionales</h2>
+      <ul>
+        <li><strong>Plan Gratis:</strong> sin costo fijo, hasta {{ max_pacientes_gratis }} pacientes en la lista. Psiquito cobra una comisión del {{ comision_gratis }} sobre cada pago online que recibe el profesional.</li>
+        <li><strong>Plan Pro:</strong> USD {{ precio_pro_usd }} por mes, cobrados en pesos con la cotización del día por Mercado Pago, sin límite de pacientes y con una comisión del {{ comision_pro }} sobre cada pago online. La primera vez se puede probar {{ prueba_gratis }} sin cargo. Se cancela en cualquier momento desde "Plan": la cancelación frena los cobros siguientes y la cuenta vuelve al plan Gratis.</li>
+        <li>La comisión de Psiquito se descuenta de cada pago, además de la que cobra Mercado Pago. Los cambios de precios o comisiones se avisan antes de aplicarse y no afectan los pagos ya creados.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="t-cobros">
+      <h2 id="t-cobros">4. Cobros de turnos</h2>
+      <ul>
+        <li>Los pagos de los pacientes se hacen en Mercado Pago y entran directo a la cuenta de Mercado Pago del profesional. Psiquito no recibe ni retiene ese dinero, salvo su comisión.</li>
+        <li>Cada profesional define si cobra seña o el total, y su política de cancelación y reintegros, que se muestra antes de pagar. Las devoluciones las hace el profesional.</li>
+        <li>Los reclamos por la atención, las cancelaciones o los reintegros se dirigen al profesional. Psiquito colabora con la información de la operación que tenga.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="t-uso">
+      <h2 id="t-uso">5. Uso aceptable</h2>
+      <p>No se puede usar Psiquito para fines ilícitos, para cargar datos de otras personas sin su autorización, para enviar reservas falsas o masivas, ni para intentar acceder a cuentas o datos ajenos o afectar el funcionamiento del sitio.</p>
+    </section>
+
+    <section aria-labelledby="t-responsabilidad">
+      <h2 id="t-responsabilidad">6. Responsabilidad</h2>
+      <p>Hacemos lo razonable para que Psiquito funcione de forma continua y segura, pero puede haber interrupciones por mantenimiento, fallas técnicas o de servicios de terceros (Mercado Pago, el envío de mails, el alojamiento). En la medida que lo permita la ley, Psiquito no responde por la atención de los profesionales, por turnos perdidos o cancelados, ni por daños causados por esas interrupciones o por el uso indebido de una cuenta. Nada de esto limita los derechos que te da la Ley 24.240 de Defensa del Consumidor.</p>
+    </section>
+
+    <section aria-labelledby="t-suspension">
+      <h2 id="t-suspension">7. Suspensión</h2>
+      <p>Podemos suspender o cerrar una cuenta que incumpla estos términos o la ley, avisándole a su titular por mail y, salvo urgencia, dándole la posibilidad de explicarse antes.</p>
+    </section>
+
+    <section aria-labelledby="t-baja">
+      <h2 id="t-baja">8. Baja de la cuenta</h2>
+      <p>Podés dar de baja tu cuenta cuando quieras desde <a href="{% url 'usuarios:mi_cuenta' %}">Mi cuenta</a>, siempre que no tengas turnos próximos ni pagos en curso. Los profesionales, además, tienen que poder desvincular su cuenta de Mercado Pago; su suscripción Pro se cancela al darse de baja y sus notas clínicas se borran. La baja borra tus datos personales como explica la <a href="{% url 'usuarios:privacidad' %}#conservacion">política de privacidad</a> y no se puede deshacer.</p>
+    </section>
+
+    <section aria-labelledby="t-cambios">
+      <h2 id="t-cambios">9. Cambios en estos términos</h2>
+      <p>Si los cambiamos, publicamos la versión nueva con su fecha de vigencia y te pedimos que la aceptes al ingresar a tu cuenta. Si no la aceptás, podés dar de baja tu cuenta.</p>
+    </section>
+
+    <section aria-labelledby="t-ley">
+      <h2 id="t-ley">10. Ley aplicable y jurisdicción</h2>
+      <p>Estos términos se rigen por las leyes de la República Argentina. Cualquier conflicto se resuelve ante los tribunales ordinarios competentes de la República Argentina; si sos consumidor, ante los de tu domicilio, como establece la Ley 24.240.</p>
+    </section>
+
+    <section aria-labelledby="t-contacto">
+      <h2 id="t-contacto">11. Contacto</h2>
+      <p>Por cualquier consulta escribinos a {% if responsable.email_definido %}<a href="mailto:{{ responsable.email }}">{{ responsable.email }}</a>{% else %}{{ responsable.email }}{% endif %}.</p>
+    </section>
+  </article>
+{% endblock %}

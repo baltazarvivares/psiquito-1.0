@@ -49,7 +49,7 @@
         <div class="paciente-fijo">
           <span class="paciente-fijo__label">Paciente</span>
           <strong class="paciente-fijo__nombre">{{ turno.paciente }}</strong>
-          <span class="paciente-fijo__email">{{ turno.paciente.email }}</span>
+          {% if not turno.paciente.dado_de_baja_en %}<span class="paciente-fijo__email">{{ turno.paciente.email }}</span>{% endif %}
           <span class="secondary-cell">El paciente de un turno no se cambia: para otro paciente, agendá un turno nuevo.</span>
         </div>
 

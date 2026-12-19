@@ -22,7 +22,7 @@ STATEMENT_DESCRIPTOR_MAX = 22
 RETENCION_MINUTOS_MIN = 15
 RETENCION_MINUTOS_MAX = 60
 
-# Comisión de Psiquito (marketplace_fee), en porcentaje del monto cobrado.
+# Comisión de Psiquito (marketplace_fee) de cada plan, en porcentaje del monto cobrado.
 COMISION_PORCENTAJE_MAX = Decimal("50")
 
 
@@ -135,13 +135,15 @@ def origenes_csrf_confiables(site_url, extra=()):
     return origenes
 
 
-def validar_claves_tokens(valor):
+def validar_claves_tokens(valor, nombre="MP_TOKENS_CLAVE"):
     """Parse MP_TOKENS_CLAVE: one or more comma-separated Fernet keys.
 
     Returns the list of keys (empty if ``valor`` is empty). The first key
     encrypts and all of them decrypt (key rotation, see ``pagos.cifrado``).
     Raises ``ImproperlyConfigured`` if any item is not a valid Fernet key; the
-    message says which position, never the value.
+    message says which position, never the value. ``nombre`` is the
+    variable named in the message (also used for NOTAS_CLAVE, see
+    ``historia.config``).
     """
     claves = [clave.strip() for clave in (valor or "").split(",") if clave.strip()]
     for posicion, clave in enumerate(claves, start=1):
@@ -149,7 +151,7 @@ def validar_claves_tokens(valor):
             Fernet(clave)
         except (ValueError, TypeError):
             raise ImproperlyConfigured(
-                f"MP_TOKENS_CLAVE: la clave número {posicion} no es una clave "
+                f"{nombre}: la clave número {posicion} no es una clave "
                 "Fernet válida. Generá una con:\n"
                 '    python -c "from cryptography.fernet import Fernet; '
                 'print(Fernet.generate_key().decode())"'
@@ -157,29 +159,30 @@ def validar_claves_tokens(valor):
     return claves
 
 
-def validar_comision_porcentaje(valor):
-    """Parse MP_COMISION_PORCENTAJE as a Decimal in [0, 50], max 2 decimals.
+def validar_comision_porcentaje(nombre, valor, default="0"):
+    """Parse the fee percentage ``nombre`` as a Decimal in [0, 50], max 2 decimals.
 
-    An empty value means no commission (``Decimal("0")``).
+    For the plans' fees (``PLAN_GRATIS_COMISION_PORCENTAJE``,
+    ``PLAN_PRO_COMISION_PORCENTAJE``). An empty value means ``default``.
     """
-    texto = (valor or "").strip() or "0"
+    texto = (valor or "").strip() or default
     try:
         porcentaje = Decimal(texto)
     except InvalidOperation:
         raise ImproperlyConfigured(
-            "MP_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5)."
+            f"{nombre} debe ser un número (por ejemplo 5 o 7.5)."
         ) from None
     if not porcentaje.is_finite():
         raise ImproperlyConfigured(
-            "MP_COMISION_PORCENTAJE debe ser un número (por ejemplo 5 o 7.5)."
+            f"{nombre} debe ser un número (por ejemplo 5 o 7.5)."
         )
     if not Decimal("0") <= porcentaje <= COMISION_PORCENTAJE_MAX:
         raise ImproperlyConfigured(
-            f"MP_COMISION_PORCENTAJE debe estar entre 0 y {COMISION_PORCENTAJE_MAX}."
+            f"{nombre} debe estar entre 0 y {COMISION_PORCENTAJE_MAX}."
         )
     if porcentaje.as_tuple().exponent < -2 and porcentaje != porcentaje.quantize(Decimal("0.01")):
         raise ImproperlyConfigured(
-            "MP_COMISION_PORCENTAJE puede tener hasta 2 decimales."
+            f"{nombre} puede tener hasta 2 decimales."
         )
     return porcentaje.quantize(Decimal("0.01"))
 

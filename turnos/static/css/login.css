@@ -144,3 +144,12 @@
     padding: var(--esp-5) var(--esp-4);
   }
 }
+
+/* Páginas legales (/privacidad/, /terminos/): más anchas que las de ingresar. */
+.cuenta--legal .cuenta__main {
+  max-width: 760px;
+}
+
+.cuenta .pie-legal {
+  max-width: 760px;
+}

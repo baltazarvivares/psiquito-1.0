@@ -3,6 +3,10 @@
    quedan como alias para el CSS que todavía no se rediseñó.
    ========================================================================== */
 :root {
+  --punto-confirmado: #2E9E4F;
+  --punto-pendiente: #E8B100;
+  --punto-rojo: #D0352B;
+  --punto-realizado: #3B78C3;
   /* Colores */
   --fondo: #FAF7F2;
   --superficie: #FFFFFF;
@@ -32,14 +36,15 @@
   --estado-confirmado-fondo: #E5F2E6;
   --estado-realizado: #2C5A85;
   --estado-realizado-fondo: #E4EEF7;
-  --estado-ausente: #5B4B6B;
-  --estado-ausente-fondo: #EFEAF3;
+  --estado-ausente: #A3302A;
+  --estado-ausente-fondo: #FBE9E5;
   --estado-cancelado: #A23B2A;
   --estado-cancelado-fondo: #FBE9E5;
 
   /* Tipografía */
   --fuente: system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --texto-xs: 15px;
+  --texto-sm: 16px;
   --texto-base: 17px;
   --texto-md: 20px;
   --texto-lg: 24px;
@@ -55,7 +60,13 @@
   --esp-7: 48px;
   --radio-sm: 8px;
   --radio-md: 12px;
+  /* Píldoras (etiquetas redondeadas): el mismo radio que .role-pill y los chips. */
+  --radio-pildora: 980px;
   --toque-min: 44px;
+
+  /* Grosores de borde además del de 1px */
+  --borde-grueso: 2px;
+  --borde-acento: 5px;
 
   /* Alias de los nombres anteriores */
   --bg: var(--fondo);
@@ -824,6 +835,14 @@ tbody tr:last-child td {
   min-width: 0;
 }
 
+/* Con barra lateral, el contenido va pegado a ella: sin los márgenes
+   automáticos de .container, que lo centrarían si sobrara ancho. Las páginas
+   sin barra siguen centradas. */
+.app-layout > .sidebar ~ .container {
+  margin-left: 0;
+  margin-right: 0;
+}
+
 .sidebar {
   flex: 0 0 260px;
   position: sticky;
@@ -1011,14 +1030,30 @@ tbody tr:last-child td {
 }
 
 /* Celular y tablet: la barra pasa arriba del contenido, plegada detrás de
-   "Menú" y pegada arriba al hacer scroll para tenerla siempre a mano. */
+   "Menú" y pegada arriba al hacer scroll para tenerla siempre a mano. La
+   barra superior deja de ser fija desde acá (no solo en celular): si no,
+   entre 721 y 960px tapaba el botón "Menú" al hacer scroll. */
 @media (max-width: 960px) {
+  .topbar {
+    position: static;
+  }
+
+  /* Lo que queda fijo arriba es la barra "Menú" (~73px), no la superior. */
+  html {
+    scroll-padding-top: var(--esp-4);
+  }
+
+  html.js:has(.sidebar) {
+    scroll-padding-top: 88px;
+  }
+
   .app-layout {
     display: block;
   }
 
+  /* Sin JS el menú no se pliega: fijo taparía la pantalla. */
   .sidebar {
-    position: sticky;
+    position: static;
     top: 0;
     z-index: 15;
     max-height: none;
@@ -1027,6 +1062,10 @@ tbody tr:last-child td {
     padding: var(--esp-2) var(--esp-4);
     background: var(--fondo);
     border-bottom: 1px solid var(--borde);
+  }
+
+  .js .sidebar {
+    position: sticky;
   }
 
   .js .sidebar__toggle {
@@ -1040,7 +1079,10 @@ tbody tr:last-child td {
   .js .sidebar--abierta .sidebar__panel {
     display: flex;
     margin-top: var(--esp-2);
-    max-height: calc(100vh - 88px);
+    /* Pegado arriba: padding (8) + "Menú" (56) + margen (8) encima del
+       panel y padding (8) + borde (1) debajo; la barra superior ya no es fija. */
+    max-height: calc(100vh - 81px);
+    max-height: calc(100dvh - 81px);
     overflow-y: auto;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
   }
@@ -1321,15 +1363,7 @@ tbody tr:last-child td {
   flex-basis: 100%;
 }
 
-.tabla-turnos__acciones {
-  min-width: 17em;
-}
-
-.tabla-turnos__acciones .actions-group {
-  gap: var(--esp-4);
-}
-
-/* Tabla de turnos → tarjetas apiladas en pantallas chicas. */
+/* Inicio en pantallas chicas. */
 @media (max-width: 720px) {
   .inicio-header__acciones {
     align-items: stretch;
@@ -1356,7 +1390,195 @@ tbody tr:last-child td {
   .proximo-turno > :nth-child(n + 3) {
     grid-column: 1 / -1;
   }
+}
 
+/* ---------- Tabla "Todos los turnos" ----------
+   Cada turno es un <tbody>: la fila principal (lo importante) y la fila de
+   detalle que abre "Ver más". En celular cada turno es una tarjeta. */
+
+.texto-suave {
+  color: var(--texto-secundario);
+}
+
+.seleccion-barra {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-3);
+  margin-bottom: var(--esp-4);
+  padding: var(--esp-3) var(--esp-4);
+  background: var(--superficie-suave);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-md);
+}
+
+.seleccion-barra--activa {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--peligro-suave);
+  border-color: var(--peligro);
+}
+
+.seleccion-barra__fila,
+.seleccion-barra__estado {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--esp-2) var(--esp-4);
+}
+
+.seleccion-barra__estado label {
+  font-weight: 600;
+}
+
+.seleccion-barra__estado select {
+  width: auto;
+  min-height: var(--toque-min);
+}
+
+.seleccion-barra__todos {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.seleccion-barra__contador {
+  flex: 1 1 14em;
+  margin: 0;
+}
+
+.seleccion-barra__acciones {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--esp-3);
+  padding-top: var(--esp-3);
+  border-top: 1px solid var(--borde);
+}
+
+.casilla-turno {
+  width: 26px;
+  height: 26px;
+  margin: 0;
+  accent-color: var(--primario);
+  cursor: pointer;
+}
+
+.tabla-turnos {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.tabla-turnos td {
+  vertical-align: middle;
+}
+
+.tabla-turnos th.tabla-turnos__check,
+.tabla-turnos td.tabla-turnos__check {
+  width: 1%;
+  padding-right: 0;
+}
+
+/* Franja de color a la izquierda según el estado. */
+.turno-fila__principal > td:first-child {
+  border-left: 5px solid transparent;
+}
+
+.turno-fila--pendiente .turno-fila__principal > td:first-child { border-left-color: var(--punto-pendiente); }
+.turno-fila--confirmado .turno-fila__principal > td:first-child { border-left-color: var(--punto-confirmado); }
+.turno-fila--realizado .turno-fila__principal > td:first-child { border-left-color: var(--punto-realizado); }
+.turno-fila--ausente .turno-fila__principal > td:first-child,
+.turno-fila--cancelado .turno-fila__principal > td:first-child { border-left-color: var(--punto-rojo); }
+
+.turno-fila--elegida .turno-fila__principal > td {
+  background: var(--peligro-suave);
+}
+
+.turno-fila--abierta .turno-fila__principal > td {
+  border-bottom-color: transparent;
+}
+
+.tabla-turnos__fecha {
+  white-space: nowrap;
+}
+
+.tabla-turnos__dia {
+  display: block;
+  font-weight: 600;
+}
+
+.tabla-turnos__hora {
+  color: var(--texto-secundario);
+}
+
+.tabla-turnos__paciente {
+  font-size: var(--texto-md);
+  font-weight: 600;
+}
+
+/* Estado de la fila: el mismo badge con ícono + texto del resto del panel
+   (no depende solo del color). Compacto para que entre en la tarjeta del celular. */
+.tabla-turnos__estado {
+  white-space: nowrap;
+}
+
+.tabla-turnos__estado .badge {
+  padding: 2px 10px;
+}
+
+.tabla-turnos__botones {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--esp-2);
+}
+
+.boton-detalle::after {
+  content: " ▾";
+}
+
+.boton-detalle[aria-expanded="true"]::after {
+  content: " ▴";
+}
+
+.tabla-turnos .turno-fila__detalle > td {
+  padding-top: 0;
+  background: var(--superficie-suave);
+  border-bottom: 1px solid var(--borde);
+}
+
+.turno-detalle {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12em, 1fr));
+  gap: var(--esp-3) var(--esp-5);
+  margin: 0;
+  padding: var(--esp-4) 0 var(--esp-3);
+}
+
+.turno-detalle dt {
+  font-size: var(--texto-xs);
+  color: var(--texto-secundario);
+}
+
+.turno-detalle dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.turno-detalle__acciones {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--esp-2);
+  padding-top: var(--esp-3);
+  border-top: 1px solid var(--borde);
+}
+
+@media (max-width: 720px) {
   .tabla-turnos-wrap {
     overflow: visible;
   }
@@ -1378,23 +1600,42 @@ tbody tr:last-child td {
     width: 100%;
   }
 
-  /* Tarjeta compacta: fecha y hora + estado / paciente / modalidad y
-     precio / acciones. Sin etiquetas repetidas. */
-  .tabla-turnos tr {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas:
-      "fecha estado"
-      "paciente paciente"
-      "modalidad precio"
-      "acciones acciones";
-    gap: var(--esp-1) var(--esp-3);
-    align-items: center;
+  /* Tarjeta: casilla + fecha + estado / paciente / obra social / botones. */
+  .turno-fila {
     margin-bottom: var(--esp-3);
-    padding: var(--esp-3) var(--esp-4);
     border: 1px solid var(--borde);
+    border-left-width: 6px;
     border-radius: var(--radio-md);
     background: var(--superficie);
+    overflow: hidden;
+  }
+
+  .turno-fila--pendiente { border-left-color: var(--punto-pendiente); }
+  .turno-fila--confirmado { border-left-color: var(--punto-confirmado); }
+  .turno-fila--realizado { border-left-color: var(--punto-realizado); }
+  .turno-fila--ausente,
+  .turno-fila--cancelado { border-left-color: var(--punto-rojo); }
+
+  .turno-fila__principal > td:first-child {
+    border-left: none;
+  }
+
+  .tabla-turnos tr.turno-fila__principal {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "check fecha estado"
+      "check paciente paciente"
+      "check obra obra"
+      "acciones acciones acciones";
+    gap: var(--esp-1) var(--esp-3);
+    align-items: center;
+    padding: var(--esp-3) var(--esp-4);
+  }
+
+  .turno-fila--elegida .turno-fila__principal,
+  .turno-fila--elegida .turno-fila__principal > td {
+    background: var(--peligro-suave);
   }
 
   .tabla-turnos td,
@@ -1404,36 +1645,102 @@ tbody tr:last-child td {
     border-bottom: none;
   }
 
+  .tabla-turnos td.tabla-turnos__check { grid-area: check; align-self: start; width: auto; }
   .tabla-turnos__fecha { grid-area: fecha; }
-  .tabla-turnos__estado { grid-area: estado; justify-self: end; }
+  .tabla-turnos__estado { grid-area: estado; justify-self: end; text-align: right; }
   .tabla-turnos__paciente { grid-area: paciente; }
-  .tabla-turnos__modalidad { grid-area: modalidad; }
-  .tabla-turnos__precio { grid-area: precio; justify-self: end; }
+  .tabla-turnos__obra-social { grid-area: obra; }
+
+  .tabla-turnos__dia {
+    display: inline;
+  }
 
   .tabla-turnos td.tabla-turnos__acciones {
     grid-area: acciones;
     margin-top: var(--esp-2);
-    padding-top: var(--esp-3);
-    border-top: 1px solid var(--borde);
   }
 
-  /* Fecha y hora en una sola línea. */
-  .tabla-turnos__fecha > div:nth-child(-n + 2) {
-    display: inline;
-    font-weight: 600;
+  .tabla-turnos__botones {
+    justify-content: stretch;
   }
 
-  .tabla-turnos__paciente .primary-cell {
-    font-size: var(--texto-md);
+  .tabla-turnos__botones > *,
+  .tabla-turnos__botones .btn {
+    flex: 1 1 0;
+    width: 100%;
   }
 
-  /* Los datos de contacto están en "Editar". */
-  .tabla-turnos__contacto {
+  .tabla-turnos tr.turno-fila__detalle > td {
+    padding: 0 var(--esp-4) var(--esp-4);
+  }
+
+  .turno-detalle {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .turno-detalle__acciones .inline-form,
+  .turno-detalle__acciones .btn {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  /* Con turnos elegidos, la barra queda fija abajo de la pantalla
+     (al alcance del pulgar) y no tapa la lista. */
+  .seleccion-barra--activa {
+    position: fixed;
+    top: auto;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    margin: 0;
+    gap: var(--esp-2);
+    border-radius: var(--radio-md) var(--radio-md) 0 0;
+    box-shadow: 0 -6px 18px rgba(43, 42, 40, 0.18);
+  }
+
+  .seleccion-barra--activa .seleccion-barra__todos,
+  .seleccion-barra--activa .seleccion-barra__estado label {
     display: none;
   }
 
-  .tabla-turnos__acciones {
+  .seleccion-barra--activa .seleccion-barra__fila {
+    flex-wrap: nowrap;
+    justify-content: space-between;
+  }
+
+  .seleccion-barra--activa .seleccion-barra__contador {
+    flex: 1 1 auto;
+    font-weight: 600;
+  }
+
+  .seleccion-barra--activa .seleccion-barra__acciones {
+    padding-top: var(--esp-2);
+    gap: var(--esp-2);
+  }
+
+  .seleccion-barra__estado {
+    flex: 1 1 100%;
+    flex-wrap: nowrap;
+    gap: var(--esp-2);
+  }
+
+  .seleccion-barra__estado select {
+    flex: 1 1 auto;
     min-width: 0;
+  }
+
+  .seleccion-barra__acciones > .btn {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  /* Lugar para la barra fija: que no tape el último turno. */
+  body:has(.seleccion-barra--activa) {
+    padding-bottom: 190px;
+  }
+
+  .seleccion-barra__estado .btn {
+    white-space: nowrap;
   }
 }
 
@@ -3115,6 +3422,46 @@ form fieldset.field legend {
   gap: var(--esp-3);
 }
 
+.paciente-item__quitar {
+  margin: 0;
+}
+
+.paciente-item__quitar .btn {
+  width: 100%;
+}
+
+.paciente-item__fuera {
+  margin: 0;
+  color: var(--texto-secundario);
+  font-size: var(--texto-xs);
+}
+
+/* Paciente sin contraseña: "Reenviar invitación" y "Corregir el mail". */
+.paciente-item__invitacion {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
+.paciente-item__corregir summary {
+  cursor: pointer;
+  min-height: var(--toque-min);
+  display: flex;
+  align-items: center;
+  color: var(--primario);
+  font-weight: 600;
+}
+
+.paciente-item__corregir[open] summary {
+  margin-bottom: var(--esp-2);
+}
+
+.paciente-item__corregir .etiqueta-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
 @media (max-width: 720px) {
   .paciente-item {
     grid-template-columns: minmax(0, 1fr);
@@ -3626,4 +3973,723 @@ form fieldset.field legend {
   font-size: var(--texto-base);
   font-weight: 600;
   color: var(--texto-secundario);
+}
+
+/* ---------- Planes (Gratis / Pro) ---------- */
+
+.planes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: var(--esp-4);
+  margin-bottom: var(--esp-5);
+}
+
+.plan-tarjeta {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0;
+}
+
+/* El plan actual: borde más grueso + la etiqueta "Tu plan" (no solo color). */
+.plan-tarjeta--actual {
+  border-color: var(--primario);
+  box-shadow: inset 0 0 0 1px var(--primario);
+}
+
+.plan-tarjeta__precio {
+  margin: 0;
+  font-size: var(--texto-xl);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.plan-tarjeta__periodo {
+  font-size: var(--texto-base);
+  font-weight: 500;
+  color: var(--texto-secundario);
+}
+
+.plan-tarjeta__pesos {
+  margin: var(--esp-1) 0 0;
+  font-size: var(--texto-md);
+  font-weight: 600;
+}
+
+.plan-tarjeta__lista {
+  list-style: none;
+  margin: var(--esp-4) 0;
+  padding: 0;
+}
+
+.plan-tarjeta__lista li {
+  position: relative;
+  padding-left: 1.6em;
+  margin-bottom: var(--esp-2);
+}
+
+/* Decorativo: el texto alternativo vacío evita que se lea "marca de verificación". */
+.plan-tarjeta__lista li::before {
+  content: "✓";
+  content: "✓" / "";
+  position: absolute;
+  left: 0;
+  color: var(--primario);
+  font-weight: 700;
+}
+
+.plan-tarjeta .form-actions {
+  margin-top: auto;
+}
+
+/* Deshabilitado: borde punteado y texto secundario (no solo opacidad). */
+.plan-tarjeta .btn:disabled {
+  background: var(--superficie-suave);
+  color: var(--texto-secundario);
+  border: 1px dashed var(--borde-campo);
+  cursor: not-allowed;
+}
+
+/* ==========================================================================
+   Panel de administración (/panel-admin/)
+   ========================================================================== */
+
+/* Todo el texto del panel, de 16px para arriba: el texto chico del sistema
+   (--texto-xs) sube a --texto-sm dentro del panel y de su login. */
+.panel-admin {
+  --texto-xs: var(--texto-sm);
+}
+
+/* ---------- Estado del plan (ícono + texto, un color por estado) ---------- */
+
+.estado-admin {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--esp-1) var(--esp-2);
+}
+
+.estado-admin__etiqueta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-1);
+  padding: 2px var(--esp-3);
+  border-radius: var(--radio-pildora);
+  border: 1px solid currentColor;
+  font-size: var(--texto-sm);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.estado-admin__icono {
+  font-size: var(--texto-base);
+  line-height: 1;
+}
+
+.estado-admin--exito {
+  background: var(--estado-confirmado-fondo);
+  color: var(--estado-confirmado);
+}
+
+.estado-admin--aviso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+}
+
+.estado-admin--peligro {
+  background: var(--estado-cancelado-fondo);
+  color: var(--estado-cancelado);
+}
+
+.estado-admin--neutro {
+  background: var(--superficie-suave);
+  color: var(--texto);
+  border-color: var(--borde-campo);
+}
+
+/* Marca de cobro rechazado: además del color, borde más grueso. */
+.estado-admin--marca {
+  border-width: var(--borde-grueso);
+}
+
+.estado-admin__detalle {
+  display: block;
+  margin-top: var(--esp-1);
+}
+
+/* ---------- Lista ---------- */
+
+.admin-filtros {
+  margin-bottom: var(--esp-4);
+}
+
+.admin-resumen {
+  margin: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+}
+
+.admin-resumen strong {
+  color: var(--texto);
+}
+
+.tabla-admin caption {
+  text-align: left;
+  padding: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+  font-size: var(--texto-sm);
+}
+
+/* El nombre del profesional es el encabezado de cada fila: se ve como una
+   celda destacada, no como un encabezado de columna. */
+.tabla-admin th[scope="row"] {
+  font-size: var(--texto-base);
+  font-weight: 600;
+  color: var(--texto);
+  padding: var(--esp-4) var(--esp-3);
+  border-bottom: 1px solid var(--borde);
+  vertical-align: top;
+}
+
+.tabla-admin tbody tr:last-child th {
+  border-bottom: none;
+}
+
+/* El link del nombre: zona de toque de 44px. */
+.tabla-admin th[scope="row"] a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  margin: calc(-1 * var(--esp-3)) 0;
+  text-decoration: underline;
+}
+
+/* Corta el email solo si no entra (break-word no angosta la columna). */
+.tabla-admin__email {
+  overflow-wrap: break-word;
+}
+
+.tabla-admin__numero,
+.admin-numero {
+  font-variant-numeric: tabular-nums;
+}
+
+.tabla-admin .tabla-admin__numero {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Profesional sin nombre ni apellido: el link dice "Sin nombre cargado" en
+   cursiva, para que no se confunda con un nombre. */
+.tabla-admin__sin-nombre {
+  font-style: italic;
+}
+
+/* Columna Acciones: el botón (44px de alto por .btn) en una sola línea. */
+.tabla-admin__acciones {
+  white-space: nowrap;
+}
+
+/* Paginación: números con aria-current, cada link de 44px. */
+.paginacion-admin {
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
+.paginacion-admin .paginacion__actual {
+  margin: 0;
+}
+
+.paginacion-admin__lista {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--esp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.paginacion-admin__link,
+.paginacion-admin__elipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--esp-1);
+  min-width: var(--toque-min);
+  min-height: var(--toque-min);
+  padding: 0 var(--esp-3);
+  border-radius: var(--radio-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.paginacion-admin__link {
+  border: 1px solid var(--borde-campo);
+  background: var(--superficie);
+  color: var(--texto);
+  font-weight: 600;
+}
+
+.paginacion-admin__link:hover {
+  background: var(--superficie-suave);
+  color: var(--texto);
+  text-decoration: none;
+}
+
+.paginacion-admin__link[aria-current="page"] {
+  background: var(--primario);
+  border-color: var(--primario);
+  color: var(--superficie);
+}
+
+.paginacion-admin__elipsis {
+  color: var(--texto-secundario);
+}
+
+/* ---------- Ficha ---------- */
+
+.admin-volver {
+  margin: 0 0 var(--esp-3);
+}
+
+.admin-volver a {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  font-weight: 600;
+}
+
+.admin-ficha-header__email {
+  overflow-wrap: anywhere;
+}
+
+.admin-ficha-header__estado {
+  margin-top: var(--esp-3);
+}
+
+.admin-datos {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+}
+
+.alert--aviso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+  border-color: var(--estado-pendiente);
+}
+
+.admin-aviso-mp,
+.admin-error-accion {
+  margin-bottom: var(--esp-5);
+}
+
+/* Tablas de la ficha: el contenedor con scroll es enfocable (tabindex) para
+   moverlo con el teclado; mismo foco que el resto (sin tapar la tabla). */
+.admin-tabla-wrap[tabindex]:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.admin-acciones {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: var(--esp-4);
+  margin-top: var(--esp-4);
+}
+
+.admin-accion {
+  display: flex;
+  flex-direction: column;
+  padding: var(--esp-4);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-md);
+  background: var(--superficie);
+}
+
+.admin-accion--quitar {
+  border-left: var(--borde-acento) solid var(--peligro);
+}
+
+/* No aplica: borde punteado y fondo suave (además del texto que lo explica). */
+.admin-accion--no-aplica {
+  border-style: dashed;
+  border-color: var(--borde-campo);
+  background: var(--superficie-suave);
+}
+
+.admin-accion__titulo {
+  margin: 0 0 var(--esp-1);
+  font-size: var(--texto-base);
+}
+
+.admin-accion__ayuda {
+  margin: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+}
+
+.admin-accion form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--esp-3);
+}
+
+.admin-accion__campos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+  gap: var(--esp-3);
+}
+
+.admin-accion form p {
+  margin: 0;
+}
+
+.admin-accion__botones {
+  margin-top: auto;
+}
+
+/* ---------- Celular: las tablas pasan a tarjetas ---------- */
+
+@media (max-width: 640px) {
+  .admin-tabla-wrap {
+    overflow: visible;
+  }
+
+  .tabla-admin--apilable thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .tabla-admin--apilable,
+  .tabla-admin--apilable caption,
+  .tabla-admin--apilable tbody,
+  .tabla-admin--apilable tr,
+  .tabla-admin--apilable th,
+  .tabla-admin--apilable td {
+    display: block;
+    width: 100%;
+  }
+
+  .tabla-admin--apilable tr {
+    margin-bottom: var(--esp-3);
+    padding: var(--esp-2) var(--esp-4);
+    border: 1px solid var(--borde);
+    border-radius: var(--radio-md);
+    background: var(--superficie);
+  }
+
+  .tabla-admin--apilable td,
+  .tabla-admin--apilable th[scope="row"],
+  .tabla-admin--apilable tbody tr:last-child td,
+  .tabla-admin--apilable tbody tr:last-child th {
+    padding: var(--esp-2) 0;
+    border-bottom: 1px solid var(--borde);
+  }
+
+  .tabla-admin--apilable td:last-child,
+  .tabla-admin--apilable tbody tr:last-child td:last-child {
+    border-bottom: none;
+  }
+
+  .tabla-admin--apilable .tabla-admin__numero {
+    text-align: left;
+  }
+
+  /* Lista: los datos numéricos de a dos por fila, para que la tarjeta sea corta. */
+  .tabla-admin--apilable tr:has(> .tabla-admin__numero) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    column-gap: var(--esp-4);
+  }
+
+  .tabla-admin--apilable tr > :not(.tabla-admin__numero) {
+    grid-column: 1 / -1;
+  }
+
+  .tabla-admin--apilable td.tabla-admin__numero,
+  .tabla-admin--apilable tbody tr:last-child td.tabla-admin__numero {
+    border-bottom: none;
+  }
+
+  .tabla-admin--apilable th[scope="row"] a {
+    margin: 0;
+  }
+
+  /* Acciones: sin etiqueta (el texto del botón alcanza) y a todo el ancho
+     de la tarjeta. */
+  .tabla-admin--apilable .tabla-admin__acciones {
+    padding-top: var(--esp-3);
+  }
+
+  .tabla-admin--apilable .tabla-admin__acciones .btn {
+    width: 100%;
+  }
+
+  /* Nombre de la columna arriba de cada dato (el nombre de la fila no lo
+     necesita: es el título de la tarjeta). */
+  .tabla-admin--apilable td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: var(--esp-1);
+    font-size: var(--texto-sm);
+    font-weight: 600;
+    color: var(--texto-secundario);
+  }
+
+  .admin-filtros .form-actions .btn {
+    flex: 1 1 auto;
+  }
+}
+
+/* ==========================================================================
+   Legal y privacidad: casilla de aceptación, pie con los textos legales,
+   páginas /privacidad/ y /terminos/, "Mi cuenta" y la baja.
+   ========================================================================== */
+
+/* Casilla de aceptación: la etiqueta entera es zona de toque (44px) y el
+   texto puede ocupar varias líneas (por eso arriba y no centrado). */
+.aceptar-legal {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--esp-3);
+  min-height: var(--toque-min);
+  padding: var(--esp-2) 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aceptar-legal input[type="checkbox"] {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--primario);
+}
+
+.aceptar-legal a {
+  font-weight: 600;
+}
+
+.campo-aceptacion {
+  margin-top: var(--esp-3);
+}
+
+/* Pie de todas las páginas. */
+.pie-legal {
+  width: 100%;
+  margin-top: var(--esp-6);
+  padding: var(--esp-4);
+  border-top: 1px solid var(--borde);
+  text-align: center;
+}
+
+.pie-legal__links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--esp-1) var(--esp-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pie-legal__links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  color: var(--texto-secundario);
+  font-size: var(--texto-sm);
+}
+
+/* Textos legales: renglón cómodo de leer. */
+.texto-legal {
+  line-height: 1.6;
+}
+
+.texto-legal h2 {
+  margin: var(--esp-6) 0 var(--esp-3);
+  font-size: var(--texto-md);
+}
+
+.texto-legal h3 {
+  margin: var(--esp-5) 0 var(--esp-2);
+  font-size: var(--texto-base);
+}
+
+.texto-legal ul,
+.texto-legal ol {
+  padding-left: var(--esp-5);
+}
+
+.texto-legal li + li {
+  margin-top: var(--esp-2);
+}
+
+.texto-legal__indice {
+  margin-top: var(--esp-5);
+  padding: var(--esp-4) var(--esp-5);
+  background: var(--superficie-suave);
+  border-radius: var(--radio-md);
+}
+
+.texto-legal__indice h2 {
+  margin-top: 0;
+}
+
+.texto-legal__indice a {
+  display: inline-block;
+  min-height: var(--toque-min);
+  padding: var(--esp-2) 0;
+}
+
+.texto-legal__datos {
+  margin: var(--esp-3) 0;
+}
+
+.texto-legal__datos dd {
+  overflow-wrap: anywhere;
+}
+
+/* El texto que exige la Disposición 10/2008, bien visible. */
+.texto-legal__aviso-aaip,
+.texto-legal__destacado {
+  padding: var(--esp-4);
+  border-left: var(--borde-acento) solid var(--primario);
+  background: var(--primario-suave);
+  border-radius: var(--radio-sm);
+}
+
+.texto-legal__destacado {
+  border-left-color: var(--estado-pendiente);
+  background: var(--estado-pendiente-fondo);
+  color: var(--texto);
+}
+
+.lista-documentos {
+  padding-left: var(--esp-5);
+}
+
+.lista-documentos a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  font-weight: 600;
+}
+
+/* Acción irreversible (dar de baja la cuenta). */
+.card--peligro {
+  border-left: var(--borde-acento) solid var(--peligro);
+}
+
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-4);
+}
+
+.form-stack .form-actions {
+  flex-wrap: wrap;
+}
+
+/* ---------- Notas clínicas (historia/paciente.html) ---------- */
+
+.notas-clinicas {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.nota-clinica {
+  padding: var(--esp-4) 0;
+  border-bottom: 1px solid var(--borde);
+}
+
+.nota-clinica:last-child {
+  border-bottom: none;
+}
+
+.nota-clinica--editable {
+  border-left: var(--borde-acento) solid var(--primario);
+  padding-left: var(--esp-4);
+}
+
+.nota-clinica__titulo {
+  margin: 0 0 var(--esp-1);
+  font-size: var(--texto-md);
+}
+
+.nota-clinica__meta {
+  margin: 0 0 var(--esp-3);
+  font-size: var(--texto-sm);
+  color: var(--texto-secundario);
+}
+
+.nota-clinica__estado {
+  font-weight: 600;
+  color: var(--texto);
+}
+
+/* El texto se muestra tal como se escribió (saltos de línea incluidos). */
+.nota-clinica__texto {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--texto-base);
+  line-height: 1.6;
+}
+
+.nota-clinica__texto--ilegible {
+  color: var(--peligro);
+  font-style: italic;
+}
+
+.nota-clinica__agregados {
+  list-style: none;
+  margin: var(--esp-4) 0 0;
+  padding: 0 0 0 var(--esp-4);
+  border-left: var(--borde-grueso) solid var(--borde);
+}
+
+.nota-clinica__agregado + .nota-clinica__agregado {
+  margin-top: var(--esp-4);
+}
+
+.nota-clinica__acciones {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--esp-3);
+  margin-top: var(--esp-4);
+}
+
+.nota-clinica__detalle {
+  margin-top: var(--esp-4);
+  flex: 1 1 320px;
+}
+
+.nota-clinica__acciones .nota-clinica__detalle {
+  margin-top: 0;
+}
+
+.nota-clinica__detalle > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  font-weight: 600;
+  color: var(--primario);
+  cursor: pointer;
+}
+
+.nota-clinica__detalle > summary:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.nota-clinica textarea,
+#nueva-nota textarea {
+  width: 100%;
+  min-height: 12em;
+  font: inherit;
+  line-height: 1.5;
 }

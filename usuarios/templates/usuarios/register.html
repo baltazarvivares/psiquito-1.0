@@ -63,6 +63,7 @@
       </div>
       {% include "usuarios/_campo_error.html" with errores=form.password2.errors para="password2" %}
     </div>
+    {% include "usuarios/_aceptar_legal.html" with field=form.acepta_legal %}
 
     <button type="submit" class="btn btn-primary btn-lg">Crear cuenta</button>
   </form>

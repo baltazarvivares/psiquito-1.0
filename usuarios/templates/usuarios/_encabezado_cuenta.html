@@ -1,0 +1,2 @@
+{# Píldora del rol en las páginas de "Mi cuenta" (paciente o profesional). #}
+{% if es_profesional %}<span class="role-pill">Psicólogo/a</span>{% elif es_paciente %}<span class="role-pill">Paciente</span>{% endif %}

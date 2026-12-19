@@ -1,0 +1,92 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Notas clínicas · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Notas clínicas</h1>
+      <p class="page-subtitle">Las notas de tus sesiones, por paciente. Solo vos las ves: ni tus pacientes, ni otros profesionales, ni el equipo de Psiquito. Se guardan cifradas.</p>
+    </div>
+  </div>
+
+  {% if not configurado %}
+    <div class="alert alert--error" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span>Las notas clínicas no están disponibles: falta configurar NOTAS_CLAVE en el servidor.</span>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-como-funcionan">
+    <h2 class="card__title" id="titulo-como-funcionan">Cómo funcionan</h2>
+    <ul>
+      <li>Para escribir una nota, entrá a <a href="{% url 'turnos:pacientes' %}">Pacientes</a> y tocá "Notas clínicas" en el paciente.</li>
+      <li>Cada nota se puede editar o borrar durante {{ horas_edicion }} horas. Después queda fija y solo se le pueden sumar agregados, con su fecha y hora (la historia clínica no se puede alterar sin dejar rastro).</li>
+      <li>Si un paciente da de baja su cuenta, sus notas se conservan acá, con los datos que tenía. Si vos das de baja tu cuenta, se borran todas tus notas.</li>
+    </ul>
+  </section>
+
+  {% if configurado and cantidad_notas %}
+    <section class="card" aria-labelledby="titulo-descargar-todas">
+      <h2 class="card__title" id="titulo-descargar-todas">Descargar todas las notas</h2>
+      <p>Tenés {{ cantidad_notas }} nota{{ cantidad_notas|pluralize }} de {{ cantidad_pacientes }} paciente{{ cantidad_pacientes|pluralize }}. La descarga es un archivo .zip con un archivo de texto por paciente (incluidos los que dieron de baja su cuenta).</p>
+      <form method="post" action="{% url 'historia:descargar_todas' %}" class="form-actions">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-secondary">Descargar todas las notas (.zip)</button>
+      </form>
+      <p class="secondary-cell">El archivo tiene datos de salud de tus pacientes: guardalo en un lugar seguro.</p>
+    </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-con-notas">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-con-notas">Pacientes con notas</h2>
+    </div>
+    {% if activas %}
+      <ul class="bloqueo-lista">
+        {% for ficha in activas %}
+          <li class="bloqueo-lista__item">
+            <div>
+              <strong>{{ ficha.paciente }}</strong>
+              <p class="secondary-cell">{{ ficha.cantidad_notas }} nota{{ ficha.cantidad_notas|pluralize }} · última sesión el {{ ficha.ultima_sesion|date:"d/m/Y" }}</p>
+            </div>
+            <a href="{% url 'historia:paciente' ficha.paciente_id %}" class="btn btn-secondary">Ver notas<span class="visually-hidden"> de {{ ficha.paciente }}</span></a>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <div class="empty-state">
+        <strong>Todavía no escribiste notas clínicas.</strong>
+        <p>Entrá a <a href="{% url 'turnos:pacientes' %}">Pacientes</a> y tocá "Notas clínicas" en el paciente.</p>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="titulo-dados-de-baja">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-dados-de-baja">Pacientes dados de baja con notas clínicas</h2>
+    </div>
+    <p class="secondary-cell">Dieron de baja su cuenta de Psiquito. Sus notas se conservan como historia clínica (Ley 26.529), con los datos que tenían al darse de baja. Solo se pueden leer y descargar.</p>
+    {% if dadas_de_baja %}
+      <ul class="bloqueo-lista">
+        {% for ficha in dadas_de_baja %}
+          <li class="bloqueo-lista__item">
+            <div>
+              <strong>{{ ficha.nombre_paciente }}</strong>
+              <p class="secondary-cell">{% if ficha.baja_dni %}DNI {{ ficha.baja_dni }} · {% endif %}{{ ficha.cantidad_notas }} nota{{ ficha.cantidad_notas|pluralize }}{% if ficha.paciente_dado_de_baja_en %} · dio de baja su cuenta el {{ ficha.paciente_dado_de_baja_en|date:"d/m/Y" }}{% endif %}</p>
+            </div>
+            <a href="{% url 'historia:paciente' ficha.paciente_id %}" class="btn btn-secondary">Ver notas<span class="visually-hidden"> de {{ ficha.nombre_paciente }}</span></a>
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p>No hay pacientes dados de baja con notas.</p>
+    {% endif %}
+  </section>
+{% endblock %}

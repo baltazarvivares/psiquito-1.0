@@ -1,0 +1,402 @@
+{% extends "administracion/base.html" %}
+{% load administracion_tags %}
+
+{% block title %}{{ psicologo|nombre_profesional }} · Administración · Psiquito{% endblock %}
+
+{% block content %}
+  <p class="admin-volver"><a href="{{ volver }}"><span aria-hidden="true">←</span> Volver a la lista</a></p>
+
+  <div class="page-header admin-ficha-header">
+    <div>
+      <h1>{{ psicologo|nombre_profesional }}</h1>
+      <p class="page-subtitle admin-ficha-header__email">{{ psicologo.email }}</p>
+      <div class="admin-ficha-header__estado">{% include "administracion/_estado.html" %}</div>
+    </div>
+  </div>
+
+  {% if psicologo.dado_de_baja_en %}
+    <div class="alert alert--aviso admin-aviso-mp" role="status">
+      <span class="alert__icono" aria-hidden="true">ℹ</span>
+      <span><strong>Cuenta dada de baja</strong> el {{ psicologo.dado_de_baja_en|date:"d/m/Y H:i" }} hs. Sus datos personales se anonimizaron y no puede ingresar; sus turnos y pagos pasados se conservan. Las acciones del plan ya no aplican.</span>
+    </div>
+  {% endif %}
+
+  {% if suscripcion_vigente %}
+    <div class="alert alert--aviso admin-aviso-mp" role="status">
+      <span class="alert__icono" aria-hidden="true">ℹ</span>
+      <span>Tiene una suscripción en Mercado Pago ({{ suscripcion.get_estado_display|lower }}): sus cobros siguen igual aunque le des un beneficio. Las acciones de este panel no tocan Mercado Pago.</span>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-plan">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-plan">Plan y comisión</h2>
+    </div>
+    <p class="secondary-cell">De sus pacientes solo se muestran cantidades.</p>
+    <dl class="datos-turno admin-datos">
+      <div>
+        <dt>Hasta</dt>
+        <dd>{% if estado.hasta %}{{ estado.hasta|date:"d/m/Y" }}{% elif estado.estado == "pro" %}Se renueva cada mes{% else %}—{% endif %}</dd>
+      </div>
+      <div>
+        <dt>Prueba extendida hasta</dt>
+        <dd>{% if ajuste.prueba_extendida_hasta %}{{ ajuste.prueba_extendida_hasta|date:"d/m/Y H:i" }} hs{% if ajuste.prueba_extendida_hasta <= ahora %} (vencida){% endif %}{% else %}—{% endif %}</dd>
+      </div>
+      <div>
+        <dt>Pro manual hasta</dt>
+        <dd>{% if ajuste.pro_regalado_hasta %}{{ ajuste.pro_regalado_hasta|date:"d/m/Y H:i" }} hs{% if ajuste.pro_regalado_hasta <= ahora %} (vencido){% endif %}{% else %}—{% endif %}</dd>
+      </div>
+      <div>
+        <dt>Comisión vigente</dt>
+        <dd>{{ estado.comision|floatformat:"-2" }}&nbsp;% <span class="estado-admin__detalle secondary-cell">{% if estado.comision_personalizada %}Personalizada{% else %}La del plan{% endif %}</span></dd>
+      </div>
+      <div>
+        <dt>Suscripción en Mercado Pago</dt>
+        <dd>
+          {% if suscripcion %}
+            {{ suscripcion.get_estado_display }}{% if suscripcion.estado == "cancelada" and suscripcion.cancelada_en %} el {{ suscripcion.cancelada_en|date:"d/m/Y" }}{% endif %}
+            {% if suscripcion_vigente and suscripcion.proximo_cobro %}
+              <span class="estado-admin__detalle secondary-cell">Próximo cobro: {{ suscripcion.proximo_cobro|date:"d/m/Y" }}</span>
+            {% endif %}
+          {% else %}
+            Nunca se suscribió
+          {% endif %}
+        </dd>
+      </div>
+      <div><dt>Alta</dt><dd class="admin-numero">{{ psicologo.date_joined|date:"d/m/Y" }}</dd></div>
+      <div><dt>Turnos</dt><dd class="admin-numero">{{ psicologo.cantidad_turnos }}</dd></div>
+      <div><dt>Pacientes</dt><dd class="admin-numero">{{ psicologo.cantidad_pacientes }}</dd></div>
+      <div>
+        <dt>Límite de altas de pacientes</dt>
+        <dd>Hasta {{ limite_altas.maximo }} cada {{ limite_altas.horas }} hora{{ limite_altas.horas|pluralize }} <span class="estado-admin__detalle secondary-cell">{% if limite_altas.propio %}Propio{% else %}El global{% endif %} · {{ altas_en_ventana }} en la ventana actual</span></dd>
+      </div>
+    </dl>
+  </section>
+
+  {% if accion_fallida %}
+    <div class="alert alert--error admin-error-accion" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span>No se pudo hacer «{{ accion_fallida.titulo }}»: <a href="#{{ accion_fallida.ancla }}">revisá el campo marcado</a>.</span>
+    </div>
+  {% endif %}
+
+  {% if not psicologo.dado_de_baja_en %}
+  <section class="card" aria-labelledby="titulo-acciones">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-acciones">Acciones</h2>
+    </div>
+    <p class="secondary-cell">Valen desde ahora y no cambian la comisión de los cobros ya creados. Todas piden confirmación.</p>
+
+    <div class="admin-acciones">
+      <section class="admin-accion" id="accion-extender" aria-labelledby="titulo-extender">
+        <h3 class="admin-accion__titulo" id="titulo-extender">Extender la prueba gratis</h3>
+        <p class="admin-accion__ayuda">Suma días o meses de prueba gratis.</p>
+        <form method="post" action="{% url 'administracion:extender_prueba' psicologo.pk %}" novalidate>
+          {% csrf_token %}
+          {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+          <div class="admin-accion__campos">
+            {% with field=extender_form.cantidad %}
+              <div class="field">
+                <label for="extender-cantidad">{{ field.label }}</label>
+                <input type="number" name="{{ field.html_name }}" id="extender-cantidad" value="{{ field.value|default_if_none:'' }}" min="1" max="180" inputmode="numeric" required aria-describedby="extender-cantidad-ayuda{% if field.errors %} extender-cantidad-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+                {% if field.errors %}
+                  <div class="field-error" id="extender-cantidad-error" data-para="extender-cantidad">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+            {% with field=extender_form.unidad %}
+              <div class="field">
+                <label for="extender-unidad">{{ field.label }}</label>
+                <select name="{{ field.html_name }}" id="extender-unidad"{% if field.errors %} aria-invalid="true" aria-describedby="extender-unidad-error"{% endif %}>
+                  {% for valor, texto in field.field.choices %}
+                    <option value="{{ valor }}"{% if valor == field.value %} selected{% endif %}>{{ texto }}</option>
+                  {% endfor %}
+                </select>
+                {% if field.errors %}
+                  <div class="field-error" id="extender-unidad-error" data-para="extender-unidad">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+          </div>
+          <p class="secondary-cell" id="extender-cantidad-ayuda">De 1 a 180 días o de 1 a 6 meses, desde lo más tardío entre hoy, la prueba extendida y la de Mercado Pago.</p>
+          {% include "administracion/_confirmar.html" with field=extender_form.confirmar id="extender-confirmar" %}
+          <div class="form-actions admin-accion__botones">
+            <button type="submit" class="btn btn-primary">Extender la prueba</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="admin-accion" id="accion-dar-pro" aria-labelledby="titulo-dar-pro">
+        <h3 class="admin-accion__titulo" id="titulo-dar-pro">Dar Pro manual</h3>
+        <p class="admin-accion__ayuda">Pro sin cargo; al vencer vuelve a su plan.</p>
+        <form method="post" action="{% url 'administracion:dar_pro' psicologo.pk %}" novalidate>
+          {% csrf_token %}
+          {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+          <div class="admin-accion__campos">
+            {% with field=dar_pro_form.meses %}
+              <div class="field">
+                <label for="dar-pro-meses">{{ field.label }}</label>
+                <input type="number" name="{{ field.html_name }}" id="dar-pro-meses" value="{{ field.value|default_if_none:'' }}" min="1" max="24" inputmode="numeric" required aria-describedby="dar-pro-meses-ayuda{% if field.errors %} dar-pro-meses-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+                <p class="secondary-cell" id="dar-pro-meses-ayuda">De 1 a 24 meses calendario, desde hoy o desde el fin del Pro manual actual. Conserva sus pacientes al vencer.</p>
+                {% if field.errors %}
+                  <div class="field-error" id="dar-pro-meses-error" data-para="dar-pro-meses">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+          </div>
+          {% include "administracion/_confirmar.html" with field=dar_pro_form.confirmar id="dar-pro-confirmar" %}
+          <div class="form-actions admin-accion__botones">
+            <button type="submit" class="btn btn-primary">Dar Pro manual</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="admin-accion" id="accion-fijar-comision" aria-labelledby="titulo-fijar-comision">
+        <h3 class="admin-accion__titulo" id="titulo-fijar-comision">Fijar una comisión</h3>
+        <p class="admin-accion__ayuda">Para los cobros que se creen desde ahora.</p>
+        <form method="post" action="{% url 'administracion:fijar_comision' psicologo.pk %}" novalidate>
+          {% csrf_token %}
+          {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+          <div class="admin-accion__campos">
+            {% with field=comision_form.porcentaje %}
+              <div class="field">
+                <label for="fijar-comision">{{ field.label }}</label>
+                <input type="text" name="{{ field.html_name }}" id="fijar-comision" value="{{ field.value|default_if_none:'' }}" inputmode="decimal" autocomplete="off" maxlength="10" required aria-describedby="fijar-comision-ayuda{% if field.errors %} fijar-comision-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+                <p class="secondary-cell" id="fijar-comision-ayuda">Entre 0 y 50, hasta 2 decimales (por ejemplo 1,5).</p>
+                {% if field.errors %}
+                  <div class="field-error" id="fijar-comision-error" data-para="fijar-comision">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+          </div>
+          {% include "administracion/_confirmar.html" with field=comision_form.confirmar id="fijar-comision-confirmar" %}
+          <div class="form-actions admin-accion__botones">
+            <button type="submit" class="btn btn-primary">Fijar la comisión</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="admin-accion{% if tiene_pro_manual %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" id="accion-quitar-pro-manual" aria-labelledby="titulo-quitar-pro-manual">
+        <h3 class="admin-accion__titulo" id="titulo-quitar-pro-manual">Quitar el Pro manual</h3>
+        {% if tiene_pro_manual or quitar_pro_manual_form.is_bound %}
+          <p class="admin-accion__ayuda">Termina el Pro manual ahora.</p>
+          <form method="post" action="{% url 'administracion:quitar_pro_manual' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=quitar_pro_manual_form.confirmar id="quitar-pro-manual-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Quitar el Pro manual</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="admin-accion__ayuda">No aplica: no tiene un Pro manual vigente.</p>
+        {% endif %}
+      </section>
+
+      <section class="admin-accion{% if tiene_prueba_extendida %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" id="accion-quitar-prueba" aria-labelledby="titulo-quitar-prueba">
+        <h3 class="admin-accion__titulo" id="titulo-quitar-prueba">Quitar la prueba extendida</h3>
+        {% if tiene_prueba_extendida or quitar_beneficio_form.is_bound %}
+          <p class="admin-accion__ayuda">Termina la prueba extendida ahora.</p>
+          <form method="post" action="{% url 'administracion:quitar_beneficio' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=quitar_beneficio_form.confirmar id="quitar-beneficio-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Quitar la prueba extendida</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="admin-accion__ayuda">No aplica: no tiene una prueba extendida vigente.</p>
+        {% endif %}
+      </section>
+
+      <section class="admin-accion{% if estado.comision_personalizada %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" id="accion-quitar-comision" aria-labelledby="titulo-quitar-comision">
+        <h3 class="admin-accion__titulo" id="titulo-quitar-comision">Quitar la comisión personalizada</h3>
+        {% if estado.comision_personalizada or quitar_comision_form.is_bound %}
+          <p class="admin-accion__ayuda">Vuelve a la comisión de su plan.</p>
+          <form method="post" action="{% url 'administracion:quitar_comision' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=quitar_comision_form.confirmar id="quitar-comision-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Quitar la comisión personalizada</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="admin-accion__ayuda">No aplica: ya tiene la comisión de su plan.</p>
+        {% endif %}
+      </section>
+
+      <section class="admin-accion" id="accion-limite-altas" aria-labelledby="titulo-limite-altas">
+        <h3 class="admin-accion__titulo" id="titulo-limite-altas">Fijar un límite de altas propio</h3>
+        <p class="admin-accion__ayuda">Máximo de pacientes nuevos que puede agregar en la ventana global ({{ limite_altas.horas }} hora{{ limite_altas.horas|pluralize }}), en lugar del global. <a href="{% url 'administracion:configuracion' %}">Ver el límite global</a>.</p>
+        <form method="post" action="{% url 'administracion:fijar_limite_altas' psicologo.pk %}" novalidate>
+          {% csrf_token %}
+          {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+          <div class="admin-accion__campos">
+            {% with field=limite_altas_form.maximo %}
+              <div class="field">
+                <label for="limite-altas-maximo">{{ field.label }}</label>
+                <input type="number" name="{{ field.html_name }}" id="limite-altas-maximo" value="{{ field.value|default_if_none:'' }}" min="1" max="500" inputmode="numeric" required aria-describedby="limite-altas-maximo-ayuda{% if field.errors %} limite-altas-maximo-error{% endif %}"{% if field.errors %} aria-invalid="true"{% endif %}>
+                <p class="secondary-cell" id="limite-altas-maximo-ayuda">De 1 a 500. Las altas que ya hizo siguen contando.</p>
+                {% if field.errors %}
+                  <div class="field-error" id="limite-altas-maximo-error" data-para="limite-altas-maximo">{{ field.errors|striptags }}</div>
+                {% endif %}
+              </div>
+            {% endwith %}
+          </div>
+          {% include "administracion/_confirmar.html" with field=limite_altas_form.confirmar id="limite-altas-confirmar" %}
+          <div class="form-actions admin-accion__botones">
+            <button type="submit" class="btn btn-primary">Fijar el límite propio</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="admin-accion{% if limite_altas.propio %} admin-accion--quitar{% else %} admin-accion--no-aplica{% endif %}" id="accion-quitar-limite-altas" aria-labelledby="titulo-quitar-limite-altas">
+        <h3 class="admin-accion__titulo" id="titulo-quitar-limite-altas">Quitar el límite de altas propio</h3>
+        {% if limite_altas.propio or quitar_limite_altas_form.is_bound %}
+          <p class="admin-accion__ayuda">Vuelve al límite global.</p>
+          <form method="post" action="{% url 'administracion:quitar_limite_altas' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=quitar_limite_altas_form.confirmar id="quitar-limite-altas-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Quitar el límite propio</button>
+            </div>
+          </form>
+        {% else %}
+          <p class="admin-accion__ayuda">No aplica: ya tiene el límite global.</p>
+        {% endif %}
+      </section>
+
+      {% comment %}
+        Los impedimentos no se calculan al mostrar la ficha: mirarían turnos y
+        pacientes, y la ficha solo lee cantidades. Se revisan al enviar.
+      {% endcomment %}
+      <section class="admin-accion admin-accion--quitar" id="accion-dar-de-baja" aria-labelledby="titulo-dar-de-baja">
+        <h3 class="admin-accion__titulo" id="titulo-dar-de-baja">Dar de baja la cuenta</h3>
+          <p class="admin-accion__ayuda">Para un pedido de baja que llegó por mail. Borra sus datos personales, desvincula Mercado Pago{% if suscripcion_vigente %}, cancela su suscripción Pro{% endif %} y bloquea el acceso. No se puede deshacer. Si tiene turnos próximos, pagos en curso u otro impedimento, te mostramos los motivos y no se hace nada.</p>
+          <form method="post" action="{% url 'administracion:dar_de_baja' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=dar_de_baja_form.confirmar id="dar-de-baja-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Dar de baja la cuenta</button>
+            </div>
+          </form>
+      </section>
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-suscripciones">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-suscripciones">Historial de suscripción</h2>
+    </div>
+    {% if suscripciones %}
+      <div class="table-wrap admin-tabla-wrap" role="group" aria-labelledby="titulo-suscripciones" tabindex="0">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
+          <caption id="caption-suscripciones">Suscripciones de Mercado Pago de esta cuenta, las más nuevas primero.</caption>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Creada</th>
+              <th scope="col" role="columnheader">Estado</th>
+              <th scope="col" role="columnheader">Con prueba</th>
+              <th scope="col" role="columnheader">Autorizada</th>
+              <th scope="col" role="columnheader">Próximo cobro</th>
+              <th scope="col" role="columnheader">Último cobro</th>
+              <th scope="col" role="columnheader">Cancelada</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            {% for s in suscripciones %}
+              <tr role="row">
+                <td role="cell" data-label="Creada" class="admin-numero">{{ s.creada_en|date:"d/m/Y" }}</td>
+                <td role="cell" data-label="Estado">{{ s.get_estado_display }}</td>
+                <td role="cell" data-label="Con prueba">{{ s.con_prueba_gratis|yesno:"Sí,No" }}</td>
+                <td role="cell" data-label="Autorizada" class="admin-numero">{{ s.autorizada_en|date:"d/m/Y"|default:"—" }}</td>
+                <td role="cell" data-label="Próximo cobro" class="admin-numero">{{ s.proximo_cobro|date:"d/m/Y"|default:"—" }}</td>
+                <td role="cell" data-label="Último cobro">{% if s.ultimo_cobro_estado %}{{ s.get_ultimo_cobro_estado_display }}{% if s.ultimo_cobro_en %} ({{ s.ultimo_cobro_en|date:"d/m/Y" }}){% endif %}{% else %}—{% endif %}</td>
+                <td role="cell" data-label="Cancelada" class="admin-numero">{{ s.cancelada_en|date:"d/m/Y"|default:"—" }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>Nunca se suscribió.</strong>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="titulo-eventos">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-eventos">Eventos del plan</h2>
+    </div>
+    {% if eventos %}
+      <div class="table-wrap admin-tabla-wrap" role="group" aria-labelledby="titulo-eventos" tabindex="0">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
+          <caption id="caption-eventos">Cambios de estado de sus suscripciones (hasta los últimos 50), los más nuevos primero.</caption>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Fecha</th>
+              <th scope="col" role="columnheader">Cambio</th>
+              <th scope="col" role="columnheader">Origen</th>
+              <th scope="col" role="columnheader">Detalle</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            {% for evento in eventos %}
+              <tr role="row">
+                <td role="cell" data-label="Fecha" class="admin-numero">{{ evento.creado_en|date:"d/m/Y H:i" }} hs</td>
+                <td role="cell" data-label="Cambio">{{ evento.get_estado_anterior_display }} → {{ evento.get_estado_nuevo_display }}</td>
+                <td role="cell" data-label="Origen">{{ evento.get_origen_display }}</td>
+                <td role="cell" data-label="Detalle">{{ evento.detalle|default:"—" }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>Todavía no hay eventos del plan.</strong>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="card" aria-labelledby="titulo-historial">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-historial">Historial de acciones</h2>
+    </div>
+    {% if historial %}
+      <div class="table-wrap admin-tabla-wrap" role="group" aria-labelledby="titulo-historial" tabindex="0">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
+          <caption id="caption-historial">Acciones del administrador sobre esta cuenta (hasta las últimas 50), las más nuevas primero.</caption>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Fecha</th>
+              <th scope="col" role="columnheader">Acción</th>
+              <th scope="col" role="columnheader">Detalle</th>
+              <th scope="col" role="columnheader">Hecha por</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            {% for accion in historial %}
+              <tr role="row">
+                <td role="cell" data-label="Fecha" class="admin-numero">{{ accion.creado_en|date:"d/m/Y H:i" }} hs</td>
+                <td role="cell" data-label="Acción">{{ accion.get_accion_display }}</td>
+                <td role="cell" data-label="Detalle">{{ accion.detalle|default:"—" }}</td>
+                <td role="cell" data-label="Hecha por" class="tabla-admin__email">{% if accion.admin %}{{ accion.admin.email }}{% else %}Cuenta borrada{% endif %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <strong>Todavía no hay acciones sobre esta cuenta.</strong>
+      </div>
+    {% endif %}
+  </section>
+{% endblock %}

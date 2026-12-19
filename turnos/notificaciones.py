@@ -29,12 +29,14 @@ from django.utils.http import urlencode, urlsafe_base64_encode
 from pagos.models import Pago
 from pagos.services import es_sena, pago_del_turno
 
+from .models import es_email_de_baja
 from .templatetags.formato import formato_pesos_ui
 
 from .services import (
     ACCION_CANCELAR,
     ACCION_CONFIRMAR,
     RETENCION_EMAIL_NO_UTILIZABLE,
+    RETENCION_SIN_CUPO,
     RETENCION_VERIFICACION,
     datos_pago_para_confirmar,
     estado_cobro_turno,
@@ -96,8 +98,35 @@ def url_definir_contrasena(persona):
     return url_absoluta(path)
 
 
+def texto_vigencia_link():
+    """How long the link of ``url_definir_contrasena`` lasts, from ``PASSWORD_RESET_TIMEOUT``.
+
+    ``259200`` -> ``"3 días"``; whole hours -> ``"N horas"``; otherwise
+    minutes (rounded down, at least 1).
+    """
+    segundos = int(settings.PASSWORD_RESET_TIMEOUT)
+    for unidad, singular, plural in ((86400, "día", "días"), (3600, "hora", "horas")):
+        if segundos >= unidad and segundos % unidad == 0:
+            cantidad = segundos // unidad
+            return f"{cantidad} {singular if cantidad == 1 else plural}"
+    minutos = max(1, segundos // 60)
+    return f"{minutos} {'minuto' if minutos == 1 else 'minutos'}"
+
+
 def _enviar(asunto, plantilla, contexto, destinatario):
-    """Render and send one email; raises on SMTP errors."""
+    """Render and send one email; raises on SMTP errors.
+
+    Never to a closed account (``es_email_de_baja``: its email was replaced
+    by a non-routable placeholder) nor to an empty address: skipped silently.
+    """
+    if not destinatario or es_email_de_baja(destinatario):
+        return
+    # Links a los textos legales, disponibles en todas las plantillas.
+    contexto = {
+        "url_privacidad": url_absoluta(reverse("usuarios:privacidad")),
+        "url_terminos": url_absoluta(reverse("usuarios:terminos")),
+        **contexto,
+    }
     # Fixed language: mails must not depend on the visitor's browser.
     with translation.override(settings.LANGUAGE_CODE):
         texto = render_to_string(f"turnos/emails/{plantilla}.txt", contexto)
@@ -236,7 +265,9 @@ def avisar_verificacion_reserva(turno, tipo):
     - new email or a patient's email: "Confirmá tu reserva" with the signed
       link (30 minutes);
     - an account that cannot book as a patient: a neutral notice to its
-      owner, without a link (the hold just expires).
+      owner, without a link (the hold just expires);
+    - a new patient when the professional's roster is full for their plan:
+      "not taking new patients", without a link (the hold just expires).
 
     Only to the email: the professional is notified once it is confirmed.
     """
@@ -252,6 +283,15 @@ def avisar_verificacion_reserva(turno, tipo):
         _programar(
             f"Intento de reserva con {turno.psicologo} usando tu email",
             "reserva_email_no_utilizable",
+            contexto,
+            turno.reserva_email,
+            turno.pk,
+        )
+        return
+    if tipo == RETENCION_SIN_CUPO:
+        _programar(
+            f"Tu reserva con {turno.psicologo} no se pudo hacer",
+            "reserva_sin_cupo",
             contexto,
             turno.reserva_email,
             turno.pk,
@@ -464,6 +504,30 @@ def avisar_alta_paciente_por_profesional(turno):
         contexto.update(_contexto_pago_para_confirmar(turno))
         asunto += ": pagalo para confirmarlo"
     _programar(asunto, "bienvenida_paciente", contexto, turno.paciente.email, turno.pk)
+
+
+def avisar_paciente_agregado(psicologo, paciente):
+    """Welcome a patient the professional added from "Pacientes", without a turno.
+
+    Only the link to create the password (the account has none) and how
+    long it lasts. Also for "Reenviar invitación" and after "Corregir el
+    mail" (call it after the email was saved: the token depends on it).
+    Sent after the commit; an SMTP failure is logged and does not undo the
+    account (the patient can ask for a new link with "Olvidé mi contraseña").
+    """
+    _programar(
+        f"{psicologo} te agregó como paciente en Psiquito",
+        "alta_paciente_profesional",
+        {
+            "paciente": paciente,
+            "psicologo": psicologo,
+            "url_definir_contrasena": url_definir_contrasena(paciente),
+            "vigencia_link": texto_vigencia_link(),
+            "url_recuperar": url_absoluta(reverse("usuarios:password_reset")),
+        },
+        paciente.email,
+        None,
+    )
 
 
 def avisar_pago_para_confirmar(turno):

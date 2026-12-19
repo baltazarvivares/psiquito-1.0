@@ -1,0 +1,63 @@
+# gunicorn para Psiquito. Instalar en /etc/systemd/system/ junto con
+# gunicorn-psiquito.socket (ver docs/DESPLIEGUE.md, paso 8).
+#
+# Rutas: código en /srv/psiquito/app, venv en /srv/psiquito/venv y el .env
+# en /srv/psiquito/app/.env (lo lee settings.py; permisos 600, dueño
+# psiquito). Los errores de gunicorn (no los accesos) van al journal:
+#   journalctl -u gunicorn-psiquito -f
+[Unit]
+Description=Psiquito (gunicorn)
+Requires=gunicorn-psiquito.socket
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=psiquito
+Group=psiquito
+WorkingDirectory=/srv/psiquito/app
+# Instancia chica (2 vCPU, 2 GB, con PostgreSQL en la misma máquina):
+# 3 procesos con 2 hilos cada uno atienden 6 pedidos a la vez sin pasar de
+# ~300 MB. Los hilos ayudan porque varios pedidos esperan a Mercado Pago.
+# --timeout 60: una vista puede hacer dos llamadas a MP (10 s de timeout y
+# un reintento cada una); nginx espera 75 s (proxy_read_timeout).
+# --max-requests: recicla cada proceso cada ~1000 pedidos (acota fugas de
+# memoria). Para cambiar los workers: workers = 2 x vCPU + 1, como mucho.
+# Sin --access-logfile: los accesos los registra nginx, sin tokens en las
+# rutas (log_format psiquito); el de gunicorn guardaría la URL completa.
+ExecStart=/srv/psiquito/venv/bin/gunicorn \
+    --workers 3 \
+    --worker-class gthread \
+    --threads 2 \
+    --timeout 60 \
+    --graceful-timeout 30 \
+    --max-requests 1000 \
+    --max-requests-jitter 100 \
+    --error-logfile - \
+    psiquito.wsgi:application
+ExecReload=/bin/kill -s HUP $MAINPID
+KillMode=mixed
+TimeoutStopSec=35
+Restart=on-failure
+RestartSec=5
+
+# Endurecimiento básico. ProtectSystem=strict deja todo el disco de solo
+# lectura: la app no escribe archivos (sesiones y datos van a PostgreSQL,
+# los estáticos los junta collectstatic en el deploy, no gunicorn). Si algún
+# día se suben archivos (MEDIA_ROOT), agregá esa carpeta a ReadWritePaths=.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
