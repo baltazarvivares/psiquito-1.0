@@ -15,13 +15,17 @@ from django.views.decorators.http import require_GET, require_POST
 from planes import admin_acciones
 from planes.models import AjustePlan, Suscripcion
 from planes.services import altas_en_ventana, configuracion_altas, estado_admin, limite_altas_de
-from turnos.models import Psicologo
+from turnos.models import Persona, Psicologo
+from usuarios import bajas as bajas_service
+from usuarios.models import BajaCuenta
 
 from . import services
 from .decorators import admin_requerido, es_admin_panel, panel_habilitado
 from .forms import (
+    BajaPorEmailForm,
     BuscarProfesionalForm,
     ConfigurarLimiteAltasForm,
+    DarDeBajaForm,
     DarProForm,
     EntrarPanelForm,
     ExtenderPruebaForm,
@@ -170,6 +174,7 @@ FORMS_DE_ACCION = {
     "quitar_comision_form": QuitarComisionForm,
     "limite_altas_form": FijarLimiteAltasForm,
     "quitar_limite_altas_form": QuitarLimiteAltasForm,
+    "dar_de_baja_form": DarDeBajaForm,
 }
 
 # Para el resumen del error en la ficha: título de la acción (el del <h3>),
@@ -214,6 +219,11 @@ ACCIONES_DE_LA_FICHA = {
         "Quitar el límite de altas propio",
         "accion-quitar-limite-altas",
         {"confirmar": "quitar-limite-altas-confirmar"},
+    ),
+    DarDeBajaForm: (
+        "Dar de baja la cuenta",
+        "accion-dar-de-baja",
+        {"confirmar": "dar-de-baja-confirmar"},
     ),
 }
 
@@ -428,3 +438,90 @@ def configuracion(request):
     if request.method != "GET":
         return HttpResponseNotAllowed(["GET", "POST"])
     return _render_configuracion(request)
+
+
+# --- Bajas de cuentas (usuarios.bajas, con las mismas reglas que desde la cuenta) ---
+
+
+def _mensaje_baja_no_permitida(exc):
+    return "No se pudo dar de baja la cuenta: " + " ".join(exc.motivos)
+
+
+@admin_requerido
+@require_POST
+def dar_de_baja(request, pk):
+    """Close the professional ``pk``'s account from their detail page.
+
+    Same rules as from the account (``usuarios.bajas.dar_de_baja``): blocked
+    reasons go as an error message. Logs a ``BajaCuenta`` and an ``AccionAdmin``.
+    """
+    psicologo = get_object_or_404(Psicologo, pk=pk)
+    volver = _volver_a_la_lista(request.POST.get("volver"))
+    form = DarDeBajaForm(request.POST)
+    if not form.is_valid():
+        return _ficha(request, psicologo.pk, volver, form_fallido=form, status=400)
+    try:
+        bajas_service.dar_de_baja(
+            psicologo, origen=BajaCuenta.ORIGEN_ADMIN, admin=request.user
+        )
+    except bajas_service.BajaNoPermitida as exc:
+        messages.error(request, _mensaje_baja_no_permitida(exc))
+    else:
+        messages.success(
+            request, "La cuenta quedó dada de baja: sus datos personales se anonimizaron."
+        )
+    return redirect(
+        reverse("administracion:profesional", args=[psicologo.pk]) + _sufijo_volver(volver)
+    )
+
+
+BAJAS_POR_PAGINA = 50
+
+
+def _render_bajas(request, form=None, status=200):
+    return render(
+        request,
+        "administracion/bajas.html",
+        {
+            "form": form or BajaPorEmailForm(),
+            # Sin datos personales: tipo, origen y fecha.
+            "bajas": list(BajaCuenta.objects.order_by("-realizada_en", "-pk")[:BAJAS_POR_PAGINA]),
+        },
+        status=status,
+    )
+
+
+@admin_requerido
+def bajas_de_cuentas(request):
+    """Close any account (patient or professional) by email, e.g. a request by mail.
+
+    GET: the form and the latest bajas (no personal data). POST: validate,
+    find the account (``email`` case-insensitive) and run
+    ``usuarios.bajas.dar_de_baja`` with origin "admin".
+    """
+    if request.method == "GET":
+        return _render_bajas(request)
+    if request.method != "POST":
+        return HttpResponseNotAllowed(["GET", "POST"])
+    form = BajaPorEmailForm(request.POST)
+    if not form.is_valid():
+        return _render_bajas(request, form, status=400)
+    persona = (
+        Persona.objects.filter(email__iexact=form.cleaned_data["email"]).order_by("pk").first()
+    )
+    if persona is None:
+        form.add_error("email", "No hay ninguna cuenta con ese mail.")
+        return _render_bajas(request, form, status=400)
+    try:
+        baja = bajas_service.dar_de_baja(
+            persona, origen=BajaCuenta.ORIGEN_ADMIN, admin=request.user
+        )
+    except bajas_service.BajaNoPermitida as exc:
+        messages.error(request, _mensaje_baja_no_permitida(exc))
+        return _render_bajas(request, form, status=400)
+    messages.success(
+        request,
+        f"La cuenta ({baja.get_tipo_display().lower()}) quedó dada de baja: sus datos "
+        "personales se anonimizaron y se le avisó por mail.",
+    )
+    return redirect("administracion:bajas")

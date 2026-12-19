@@ -159,6 +159,7 @@ class RegisterTests(TestCase):
             "matricula": "MN-11111",
             "password1": "UnaClaveSegura123!",
             "password2": "UnaClaveSegura123!",
+            "acepta_legal": "on",
             **extra,
         }
 

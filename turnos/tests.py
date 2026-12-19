@@ -81,6 +81,7 @@ class LoginFlowTests(TestCase):
                 "matricula": "MN-11111",
                 "password1": "UnaClaveSegura123!",
                 "password2": "UnaClaveSegura123!",
+                "acepta_legal": "on",
             },
         )
 
@@ -112,6 +113,7 @@ class LoginFlowTests(TestCase):
                 "matricula": "MN-12345",
                 "password1": "OtraClaveSegura123!",
                 "password2": "OtraClaveSegura123!",
+                "acepta_legal": "on",
             },
         )
 
@@ -140,6 +142,7 @@ class LoginFlowTests(TestCase):
                     "matricula": "MN-81818",
                     "password1": "UnaClaveSegura123!",
                     "password2": "UnaClaveSegura123!",
+                    "acepta_legal": "on",
                 },
             )
 
@@ -158,6 +161,7 @@ class LoginFlowTests(TestCase):
             "matricula": "MN-82828",
             "password1": "UnaClaveSegura123!",
             "password2": "UnaClaveSegura123!",
+            "acepta_legal": "on",
         }
         # Another signup with the same email committed after our form
         # validated it as free: simulate it by skipping the form's checks
@@ -226,6 +230,7 @@ class LoginFlowTests(TestCase):
             "matricula": "MN-44444",
             "password1": "UnaClaveSegura123!",
             "password2": "UnaClaveSegura123!",
+            "acepta_legal": "on",
         }
 
         invalid_email_response = self.client.post(
@@ -265,6 +270,7 @@ class LoginFlowTests(TestCase):
             {
                 "new_password1": "NuevaClaveSegura123!",
                 "new_password2": "NuevaClaveSegura123!",
+                "acepta_legal": "on",
             },
         )
 
@@ -781,7 +787,7 @@ class TurnosAgendaAndCrudTests(TestCase):
         self.assertContains(confirmation, "$ 24.500")
 
         with self.captureOnCommitCallbacks(execute=True):
-            held = self.client.post(reverse("turnos:reserva_confirmar", args=[slug]))
+            held = self.client.post(reverse("turnos:reserva_confirmar", args=[slug]), {"acepta_legal": "on"})
         self.assertEqual(held.status_code, 200)
         self.assertTemplateUsed(held, "turnos/reserva_revisa_tu_mail.html")
         self.assertFalse(Paciente.objects.filter(email="reserva.publica@example.com").exists())
@@ -1017,7 +1023,7 @@ class TurnosAgendaAndCrudTests(TestCase):
         self.assertRedirects(response, self._url_reserva("reserva_confirmar"))
 
         with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self._url_reserva("reserva_confirmar"))
+            response = self.client.post(self._url_reserva("reserva_confirmar"), {"acepta_legal": "on"})
 
         self.assertTemplateUsed(response, "turnos/reserva_revisa_tu_mail.html")
         self.assertContains(response, "c***@example.com")
@@ -1072,7 +1078,7 @@ class TurnosAgendaAndCrudTests(TestCase):
         session["turnos_reserva_publica"] = reserva
         session.save()
 
-        response = self.client.post(self._url_reserva("reserva_confirmar"))
+        response = self.client.post(self._url_reserva("reserva_confirmar"), {"acepta_legal": "on"})
 
         self.assertTemplateUsed(response, "turnos/reserva_revisa_tu_mail.html")
         self.otro_paciente.refresh_from_db()
@@ -1111,7 +1117,7 @@ class TurnosAgendaAndCrudTests(TestCase):
         self._inyectar_paciente_en_reserva(dni=self.otro_paciente.dni)
 
         with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self._url_reserva("reserva_confirmar"))
+            response = self.client.post(self._url_reserva("reserva_confirmar"), {"acepta_legal": "on"})
 
         self.assertTemplateUsed(response, "turnos/reserva_revisa_tu_mail.html")
         retencion = Turno.objects.get(reserva_email="nuevo.paciente@example.com")
@@ -1134,7 +1140,7 @@ class TurnosAgendaAndCrudTests(TestCase):
             "turnos.services.clasificar_email_reserva",
             return_value=(services_mod.RETENCION_EMAIL_NUEVO, None),
         ), self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self._url_reserva("reserva_confirmar"))
+            response = self.client.post(self._url_reserva("reserva_confirmar"), {"acepta_legal": "on"})
 
         self.assertTemplateUsed(response, "turnos/reserva_revisa_tu_mail.html")
         self.assertEqual(Persona.objects.filter(email__iexact="carlos@example.com").count(), 1)
@@ -1245,7 +1251,7 @@ class TurnosAgendaAndCrudTests(TestCase):
         self.assertContains(confirmation, "Carlos Ruiz")
         self.assertContains(confirmation, self.otro_paciente.email)
 
-        completed = self.client.post(self._url_reserva("reserva_confirmar"))
+        completed = self.client.post(self._url_reserva("reserva_confirmar"), {"acepta_legal": "on"})
 
         self.assertEqual(completed.status_code, 200)
         self.assertTemplateUsed(completed, "turnos/reserva_confirmada.html")
@@ -2140,7 +2146,7 @@ class _AgendaPublicaMixin(_PsicologoYPacienteMixin):
             self._url("reserva_confirmar"),
         )
         with self.captureOnCommitCallbacks(execute=True):
-            return self.client.post(self._url("reserva_confirmar"))
+            return self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
 
     def _confirmar_desde_el_mail(self, mensaje=None):
         """POST the verification link of the (last) email; clears the outbox."""
@@ -2196,6 +2202,7 @@ class SlugYLinkAgendaTests(_AgendaPublicaMixin, TestCase):
             "matricula": "MN-77777",
             "password1": "UnaClaveSegura123!",
             "password2": "UnaClaveSegura123!",
+            "acepta_legal": "on",
         }
         sin_dni = self.client.post(reverse("usuarios:register"), datos)
         self.assertEqual(sin_dni.status_code, 200)
@@ -2293,9 +2300,9 @@ class SlugYLinkAgendaTests(_AgendaPublicaMixin, TestCase):
         session = self.client.session
         session["turnos_reserva_publica"]["psicologo_id"] = self.otro_psicologo.pk
         session.save()
-        response = self.client.post(self._url("reserva_confirmar"))
+        response = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertRedirects(response, self._url("agenda_publica"))
-        response = self.client.post(self._url("reserva_confirmar", self.otro_psicologo))
+        response = self.client.post(self._url("reserva_confirmar", self.otro_psicologo), {"acepta_legal": "on"})
         self.assertEqual(response.status_code, 200)  # confirma solo con el slug de B
         turno = Turno.objects.get()
         self.assertEqual(turno.psicologo, self.otro_psicologo)
@@ -3474,7 +3481,7 @@ class BloqueosAgendaPublicaYReservaTests(_BloqueosMixin, TestCase):
         self.client.post(self._url("reserva_datos"), self._datos_minimos())
         self._bloqueo(_dt(self.fecha, time(8)), _dt(self.fecha, time(12)), "Imprevisto")
 
-        response = self.client.post(self._url("reserva_confirmar"))
+        response = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertRedirects(response, self._url("agenda_publica"))
         self.assertFalse(Turno.objects.filter(psicologo=self.psicologo).exists())
         self.assertFalse(
@@ -3485,7 +3492,7 @@ class BloqueosAgendaPublicaYReservaTests(_BloqueosMixin, TestCase):
         self.client.force_login(self.paciente)
         self.assertRedirects(self._elegir("10:00"), self._url("reserva_confirmar"))
         self._dias(self.fecha)
-        response = self.client.post(self._url("reserva_confirmar"))
+        response = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertRedirects(response, self._url("agenda_publica"))
         self.assertFalse(Turno.objects.exists())
 
@@ -4198,7 +4205,7 @@ class AltaStaffSinContrasenaTests(_BloqueosMixin, TestCase):
         self.assertTrue(confirmar.context["validlink"])
         respuesta = self.client.post(
             confirmar.request["PATH_INFO"],
-            {"new_password1": CLAVE_NUEVA, "new_password2": CLAVE_NUEVA},
+            {"new_password1": CLAVE_NUEVA, "new_password2": CLAVE_NUEVA, "acepta_legal": "on"},
         )
         self.assertRedirects(respuesta, reverse("usuarios:password_reset_complete"))
         self.assertTrue(
@@ -4292,7 +4299,7 @@ class RecuperarContrasenaTests(_PsicologoYPacienteMixin, TestCase):
         confirmar = self.client.get(urlsplit(link).path, follow=True)
         self.client.post(
             confirmar.request["PATH_INFO"],
-            {"new_password1": CLAVE_NUEVA, "new_password2": CLAVE_NUEVA},
+            {"new_password1": CLAVE_NUEVA, "new_password2": CLAVE_NUEVA, "acepta_legal": "on"},
         )
         self.assertTrue(
             self.client.login(email="sin.clave@example.com", password=CLAVE_NUEVA)
@@ -4337,6 +4344,7 @@ class CambiarContrasenaTests(_PsicologoYPacienteMixin, TestCase):
                 "old_password": "incorrecta",
                 "new_password1": CLAVE_NUEVA,
                 "new_password2": CLAVE_NUEVA,
+                "acepta_legal": "on",
             },
         )
         self.assertEqual(mala.status_code, 200)
@@ -4348,6 +4356,7 @@ class CambiarContrasenaTests(_PsicologoYPacienteMixin, TestCase):
                 "old_password": "ClaveSegura123!",
                 "new_password1": CLAVE_NUEVA,
                 "new_password2": CLAVE_NUEVA,
+                "acepta_legal": "on",
             },
         )
         self.assertRedirects(response, reverse("usuarios:password_change_done"))
@@ -4749,7 +4758,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
         )
         self.assertRedirects(respuesta, self._url("reserva_confirmar"))
         with self.captureOnCommitCallbacks(execute=True):
-            return cliente.post(self._url("reserva_confirmar"))
+            return cliente.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
 
     def _link_verificacion(self, mensaje=None):
         mensaje = mensaje or mail.outbox[-1]
@@ -5097,7 +5106,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
             )
             mail.outbox.clear()
             with self.captureOnCommitCallbacks(execute=True):
-                respuesta = self.client.post(self._url("reserva_confirmar"))
+                respuesta = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
             self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
             self.assertNotContains(respuesta, "psicólogo")
             self.assertNotContains(respuesta, "Luis")
@@ -5203,7 +5212,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
         self.assertEqual(Turno.objects.filter(estado=Turno.ESTADO_POR_VERIFICAR).count(), 1)
 
         with self._en(timedelta(minutes=3)):
-            respuesta = self.client.post(self._url("reserva_confirmar"))
+            respuesta = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
         self.assertEqual(Turno.objects.filter(estado=Turno.ESTADO_POR_VERIFICAR).count(), 2)
 
@@ -5246,7 +5255,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
         Turno.objects.filter(fecha=self.fecha, hora=time(9)).update(
             retenido_hasta=timezone.now() - timedelta(minutes=1)
         )
-        respuesta = self.client.post(self._url("reserva_confirmar"))
+        respuesta = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
 
     def test_maximo_de_retenciones_vigentes_por_sesion(self):
@@ -5273,7 +5282,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
 
         # Once one of them is confirmed it no longer counts.
         Turno.objects.filter(pk=ids[0]).update(estado=Turno.ESTADO_PENDIENTE)
-        respuesta = self.client.post(self._url("reserva_confirmar"))
+        respuesta = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
         self.assertEqual(len(self.client.session["turnos_retenciones"]), 3)
 
@@ -5300,7 +5309,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
                 self._url("reserva_datos", self.otro_psicologo),
                 {"email": "espera@example.com", "nombre": "E", "apellido": "S", "telefono": ""},
             )
-            respuesta = otro.post(self._url("reserva_confirmar", self.otro_psicologo))
+            respuesta = otro.post(self._url("reserva_confirmar", self.otro_psicologo), {"acepta_legal": "on"})
             self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
 
             # Same psychologist, unconfirmed hold: must wait.
@@ -5313,7 +5322,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
             # Once confirmed it no longer counts: can book again right away.
             with self.captureOnCommitCallbacks(execute=True):
                 self.assertContains(self.client.post(link), "Tu turno quedó reservado")
-            respuesta = self.client.post(self._url("reserva_confirmar"))
+            respuesta = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
             self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
 
     def test_maximo_de_retenciones_vigentes_por_ip_y_psicologo(self):
@@ -5385,7 +5394,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
         EnvioVerificacionReserva.objects.filter(
             email="tope@example.com", creado_en__lt=ahora - timedelta(minutes=45)
         ).update(creado_en=ahora - timedelta(minutes=61))
-        respuesta = self.client.post(self._url("reserva_confirmar"))
+        respuesta = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertTemplateUsed(respuesta, "turnos/reserva_revisa_tu_mail.html")
         self.assertFalse(
             EnvioVerificacionReserva.objects.filter(creado_en__lt=ahora - timedelta(minutes=60)).exists()
@@ -5491,7 +5500,7 @@ class ReservaSoloConEmailTests(_AgendaPublicaMixin, TestCase):
         self.client.force_login(self.paciente_ajeno)
         self.assertRedirects(self._elegir(), self._url("reserva_confirmar"))
         with self.captureOnCommitCallbacks(execute=True):
-            respuesta = self.client.post(self._url("reserva_confirmar"))
+            respuesta = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertTemplateUsed(respuesta, "turnos/reserva_confirmada.html")
         turno = Turno.objects.get(psicologo=self.psicologo)
         self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
@@ -8996,7 +9005,7 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
         self.client.force_login(self.paciente)
         self.assertRedirects(self._elegir("10:00"), self._url("reserva_confirmar"))
         with self.captureOnCommitCallbacks(execute=True):
-            respuesta = self.client.post(self._url("reserva_confirmar"))
+            respuesta = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertContains(respuesta, "Falta el pago para reservar el turno")
         turno = Turno.objects.get(psicologo=self.psicologo, hora=time(10))
         self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE_PAGO)
@@ -9197,7 +9206,7 @@ class ReservaConPagoTests(_ReservaConPagoMixin, TestCase):
         self.client.force_login(self.paciente)
         self._elegir("10:00")
         with self.captureOnCommitCallbacks(execute=True):
-            self.client.post(self._url("reserva_confirmar"))
+            self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         return Turno.objects.get(psicologo=self.psicologo, hora=time(10))
 
     def test_paciente_ve_el_pendiente_de_pago_en_mis_turnos(self):
@@ -10254,7 +10263,7 @@ class AgregarPacienteCierreTests(_AltaPacienteMixin, TestCase):
         self.assertTrue(confirmar.context["validlink"])
         respuesta = self.client.post(
             confirmar.request["PATH_INFO"],
-            {"new_password1": CLAVE_NUEVA, "new_password2": CLAVE_NUEVA},
+            {"new_password1": CLAVE_NUEVA, "new_password2": CLAVE_NUEVA, "acepta_legal": "on"},
         )
         self.assertRedirects(respuesta, reverse("usuarios:password_reset_complete"))
         paciente = Paciente.objects.get(email="nueva0@example.com")

@@ -9,7 +9,10 @@
       <h1>Profesionales</h1>
       <p class="page-subtitle">Las cuentas de profesionales, su plan y su actividad. De los pacientes solo se muestran cantidades.</p>
     </div>
-    <a href="{% url 'administracion:configuracion' %}" class="btn btn-secondary">Límite de altas de pacientes</a>
+    <div class="form-actions">
+      <a href="{% url 'administracion:configuracion' %}" class="btn btn-secondary">Límite de altas de pacientes</a>
+      <a href="{% url 'administracion:bajas' %}" class="btn btn-secondary">Bajas de cuentas</a>
+    </div>
   </div>
 
   <section class="card" aria-labelledby="titulo-profesionales">

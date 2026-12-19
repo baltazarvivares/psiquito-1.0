@@ -37,6 +37,11 @@ from planes.config import (
     validar_token_opcional,
     validar_url_cotizacion,
 )
+from usuarios.config import (
+    avisar_datos_legales_faltantes,
+    validar_cuit,
+    validar_email_contacto,
+)
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -110,6 +115,8 @@ MIDDLEWARE = [
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
+    # Pide aceptar los términos y la política vigentes (LEGAL_VERSION_*).
+    'usuarios.middleware.AceptacionLegalMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
@@ -535,6 +542,39 @@ AUTH_USER_MODEL = 'turnos.Persona'
 # administrador, la cuenta activa con este email (sin distinguir mayúsculas).
 # Vacío = panel deshabilitado (responde 404 a todos).
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
+
+# Textos legales (/privacidad/ y /terminos/, ver docs/PRIVACIDAD.md). Los
+# datos del responsable de la base de datos (Ley 25.326) vienen del .env y
+# nunca se escriben en el código: nombre o razón social, CUIT, domicilio y
+# el mail donde se ejercen los derechos de acceso, rectificación y
+# supresión. Vacíos, las páginas muestran "[completar]"; en producción
+# (DEBUG=false) se avisa al arrancar con un warning que nombra los que faltan.
+LEGAL_RESPONSABLE_NOMBRE = os.getenv("LEGAL_RESPONSABLE_NOMBRE", "").strip()
+LEGAL_RESPONSABLE_CUIT = validar_cuit(
+    "LEGAL_RESPONSABLE_CUIT", os.getenv("LEGAL_RESPONSABLE_CUIT", "")
+)
+LEGAL_RESPONSABLE_DOMICILIO = os.getenv("LEGAL_RESPONSABLE_DOMICILIO", "").strip()
+LEGAL_CONTACTO_EMAIL = validar_email_contacto(
+    "LEGAL_CONTACTO_EMAIL", os.getenv("LEGAL_CONTACTO_EMAIL", "")
+)
+if not DEBUG and not EJECUTANDO_TESTS:
+    avisar_datos_legales_faltantes({
+        "LEGAL_RESPONSABLE_NOMBRE": LEGAL_RESPONSABLE_NOMBRE,
+        "LEGAL_RESPONSABLE_CUIT": LEGAL_RESPONSABLE_CUIT,
+        "LEGAL_RESPONSABLE_DOMICILIO": LEGAL_RESPONSABLE_DOMICILIO,
+        "LEGAL_CONTACTO_EMAIL": LEGAL_CONTACTO_EMAIL,
+    })
+# Versión y fecha de vigencia de cada texto (no son variables de entorno:
+# cambian junto con el texto, en el mismo commit). Subir la versión hace que
+# cada usuario tenga que aceptar la nueva al entrar (usuarios/middleware.py).
+LEGAL_VERSION_PRIVACIDAD = "1.0"
+LEGAL_VIGENCIA_PRIVACIDAD = "2026-12-18"
+LEGAL_VERSION_TERMINOS = "1.0"
+LEGAL_VIGENCIA_TERMINOS = "2026-12-18"
+# Pedir la aceptación de la versión vigente a quien inició sesión. Apagado al
+# correr los tests (sus usuarios de prueba no tienen aceptaciones); los tests
+# del middleware lo prenden con override_settings.
+LEGAL_PEDIR_ACEPTACION = not EJECUTANDO_TESTS
 
 # Inicio de sesión por email (también en el admin), no por nombre de usuario.
 AUTHENTICATION_BACKENDS = ["usuarios.backends.EmailBackend"]

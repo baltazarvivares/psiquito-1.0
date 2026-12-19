@@ -450,7 +450,7 @@ class LimitePacientesTests(_PlanesMixin, TestCase):
         # Desde la agenda pública: mensaje para el paciente y sin turno.
         self.client.force_login(self.paciente_ajeno)
         self._elegir()
-        response = self.client.post(self._url("reserva_confirmar"))
+        response = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertRedirects(response, self._url("agenda_publica"))
         mensajes = [str(m) for m in get_messages(response.wsgi_request)]
         self.assertEqual(mensajes, [MENSAJE_SIN_CUPO_PACIENTE])
@@ -625,7 +625,7 @@ class CupoConReservasPagadasTests(_PlanesMixin, _ReservaConPagoMixin, TestCase):
         self._llenar_cartera()
         self.client.force_login(self.paciente_ajeno)
         self._elegir()
-        response = self.client.post(self._url("reserva_confirmar"))
+        response = self.client.post(self._url("reserva_confirmar"), {"acepta_legal": "on"})
         self.assertRedirects(response, self._url("agenda_publica"))
         mensajes = [str(m) for m in get_messages(response.wsgi_request)]
         self.assertEqual(mensajes, [MENSAJE_SIN_CUPO_PACIENTE])

@@ -1364,8 +1364,18 @@ Devoluciones desde el panel:
   se manda como Referer a MP ni a otros sitios. Cambiar `SECRET_KEY`
   invalida todos los links.
 - **Concurrencia** (por eso PostgreSQL): todo lo que toca turnos con pagos
-  toma locks en el mismo orden: **psicólogo → turno → pago(s) → cuenta de
-  MP** (iniciar un pago, paso 3: guardar la preferencia), y **psicólogo →
+  toma locks en el mismo orden: **psicólogo → persona del paciente → turno
+  → pago(s) → cuenta de MP** (iniciar un pago, paso 3: guardar la
+  preferencia; el nivel "persona" lo toman los caminos que le dan un turno a
+  una cuenta existente, para no cruzarse con su baja: ver
+  `turnos.services.bloquear_paciente_activo` y `usuarios/bajas.py`). Nunca
+  tomes un turno, serie o pago y después una persona. Ojo: `Psicologo`
+  hereda de `Persona`, así que `Psicologo.objects.select_for_update()` (sin
+  `of=`) también bloquea la fila `Persona` del profesional; por eso dos
+  profesionales que se agendan mutuamente como pacientes en el mismo
+  instante pueden cruzarse: PostgreSQL detecta ese deadlock y aborta una de
+  las dos transacciones (el usuario reintenta; no queda nada inconsistente).
+  Y **psicólogo →
   cuenta de MP** al vincular, cambiar de cuenta y desvincular. La
   renovación del token y `recifrar_tokens_mp` toman **solo** la fila de la
   cuenta (un único lock: no pueden cruzarse con los demás). Nunca se llama a

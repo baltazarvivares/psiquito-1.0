@@ -842,6 +842,30 @@ PREFIJO_DEVOLUCION_PEDIDA = "Devolución pedida desde el panel por "
 DETALLE_REVISADO_POR_PROFESIONAL = "Revisado por el profesional."
 MENSAJE_NADA_PARA_REVISAR = "Este pago no tiene nada pendiente de revisión."
 
+# Eventos cuyo ``detalle`` sigue con texto escrito por el profesional (puede
+# nombrar al paciente): en una baja se borra ese texto y queda el prefijo.
+PREFIJOS_CON_TEXTO_LIBRE = (PREFIJO_DEVUELTO_FUERA_MP, DETALLE_REVISADO_POR_PROFESIONAL)
+TEXTO_ELIMINADO_POR_BAJA = "[texto eliminado por baja]"
+
+
+def borrar_textos_libres_de_eventos(pagos):
+    """Replace the free text of the events of ``pagos`` (a queryset) for a baja.
+
+    Only the part typed by the professional (after a prefix of
+    ``PREFIJOS_CON_TEXTO_LIBRE``) is replaced by ``TEXTO_ELIMINADO_POR_BAJA``;
+    the prefix, statuses, amounts, origin and dates stay (the system texts,
+    e.g. the MP refund id, too). Returns how many events changed.
+    """
+    cambiados = 0
+    for prefijo in PREFIJOS_CON_TEXTO_LIBRE:
+        nuevo = f"{prefijo.rstrip()} {TEXTO_ELIMINADO_POR_BAJA}"
+        cambiados += (
+            EventoPago.objects.filter(pago__in=pagos, detalle__startswith=prefijo)
+            .exclude(detalle__in=(prefijo, prefijo.rstrip(), nuevo))
+            .update(detalle=nuevo)
+        )
+    return cambiados
+
 
 def _pesos(valor):
     """``valor`` with the UI's pesos format (``"$ 1.500"``).

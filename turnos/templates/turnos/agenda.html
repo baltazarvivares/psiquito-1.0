@@ -204,9 +204,11 @@
                     {{ turno.paciente }}
                     {% if turno.obra_social_paciente %}<span class="badge badge--obra-social" title="Obra social">{{ turno.obra_social_paciente }}</span>{% endif %}
                   </div>
+                  {% if not turno.paciente.dado_de_baja_en %}
                   <div class="secondary-cell tabla-turnos__contacto">
                     {{ turno.paciente.email }} · DNI {{ turno.paciente.dni|default:"—" }} · Tel. {{ turno.paciente.telefono }}
                   </div>
+                  {% endif %}
                 </td>
                 <td data-label="Modalidad" class="tabla-turnos__modalidad">
                   <span class="badge badge--modalidad">{{ turno.get_modalidad_display }}</span>

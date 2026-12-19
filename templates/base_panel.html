@@ -61,6 +61,8 @@
     {% block content %}{% endblock %}
   </main>
 
+  {% include "usuarios/_pie_legal.html" %}
+
   <script src="{% static 'js/turnos.js' %}" defer></script>
   {% block scripts %}{% endblock %}
 </body>

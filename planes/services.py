@@ -482,6 +482,9 @@ DIAS_AJUSTE_ANTES_DEL_COBRO = 3
 # ...y re-sincroniza las vigentes sin novedades desde hace esto.
 SIN_NOVEDADES = timedelta(hours=24)
 RAZON_SUSCRIPCION = "Psíquito Pro"
+# Prueba gratis de Mercado Pago (``free_trial`` del preapproval), en meses.
+# La leen también los términos (``texto_prueba_gratis``).
+PRUEBA_GRATIS_MESES = 1
 PREFIJO_REFERENCIA = "suscripcion-"
 
 RESULTADO_ACTUALIZADA = "actualizada"
@@ -663,6 +666,13 @@ def _cancelar_reemplazada(suscripcion, ahora):
             )
 
 
+def texto_prueba_gratis():
+    """``PRUEBA_GRATIS_MESES`` for the screens: ``"un mes"``, ``"2 meses"``."""
+    if PRUEBA_GRATIS_MESES == 1:
+        return "un mes"
+    return f"{PRUEBA_GRATIS_MESES} meses"
+
+
 def _datos_preapproval(suscripcion, psicologo):
     recurrencia = {
         "frequency": 1,
@@ -671,7 +681,7 @@ def _datos_preapproval(suscripcion, psicologo):
         "currency_id": "ARS",
     }
     if suscripcion.con_prueba_gratis:
-        recurrencia["free_trial"] = {"frequency": 1, "frequency_type": "months"}
+        recurrencia["free_trial"] = {"frequency": PRUEBA_GRATIS_MESES, "frequency_type": "months"}
     return {
         "reason": RAZON_SUSCRIPCION,
         "external_reference": referencia_externa(suscripcion),

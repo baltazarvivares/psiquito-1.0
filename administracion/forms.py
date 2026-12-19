@@ -214,3 +214,30 @@ class ConfigurarLimiteAltasForm(_ConfirmarMixin):
         },
     )
     field_order = ("maximo", "horas", "confirmar")
+
+
+class DarDeBajaForm(_ConfirmarMixin):
+    """Close a professional's account from their detail page (usuarios.bajas)."""
+
+    texto_confirmar = (
+        "Confirmo que quiero dar de baja esta cuenta: sus datos personales se borran "
+        "y no se puede deshacer."
+    )
+
+
+class BajaPorEmailForm(_ConfirmarMixin):
+    """Close any account (patient or professional) by its email, e.g. a request by mail."""
+
+    texto_confirmar = (
+        "Confirmo que la persona pidió la baja desde el mail de la cuenta (o acreditó su "
+        "identidad) y que la baja no se puede deshacer."
+    )
+
+    email = forms.EmailField(
+        label="Mail de la cuenta",
+        max_length=254,
+        error_messages={
+            "required": "Escribí el mail de la cuenta.",
+            "invalid": "Escribí un mail válido.",
+        },
+    )

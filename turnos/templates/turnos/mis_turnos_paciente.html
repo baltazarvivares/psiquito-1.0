@@ -15,6 +15,7 @@
         Hola, {{ paciente }}. Acá ves tus turnos y podés cancelarlos o cambiarlos de horario.
       </p>
     </div>
+    <a href="{% url 'usuarios:mi_cuenta' %}" class="btn btn-secondary">Mi cuenta y mis datos</a>
   </div>
 
   {% if proximo_turno %}

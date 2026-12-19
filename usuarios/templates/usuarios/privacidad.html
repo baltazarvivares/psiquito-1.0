@@ -1,0 +1,164 @@
+{% extends "usuarios/base_cuenta.html" %}
+{% comment %}
+  BORRADOR para revisión de un abogado (no es texto definitivo). Antes de
+  publicar en producción: hacerlo revisar (ver docs/PRIVACIDAD.md y el
+  checklist de docs/DESPLIEGUE.md), en particular la transferencia
+  internacional a Brasil, si corresponde inscribir la base en el Registro
+  Nacional de Bases de Datos (art. 21) y si los turnos con un psicólogo
+  cuentan como dato sensible. Cada cambio del texto: subir
+  LEGAL_VERSION_PRIVACIDAD y LEGAL_VIGENCIA_PRIVACIDAD en settings.
+  Los datos del responsable salen del .env (LEGAL_*); vacíos, "[completar]".
+{% endcomment %}
+
+{% block title %}Política de privacidad · Psiquito{% endblock %}
+{% block body_class %} cuenta--legal{% endblock %}
+
+{% block content %}
+  <article class="texto-legal" aria-labelledby="titulo-privacidad">
+    <h1 id="titulo-privacidad">Política de privacidad</h1>
+    <p class="page-subtitle">Versión {{ version_privacidad }} · vigente desde el {{ vigencia_privacidad|date:"j \d\e F \d\e Y" }}</p>
+
+    <p>En Psiquito cuidamos tus datos personales según la Ley 25.326 de Protección de los Datos Personales, su decreto reglamentario 1558/2001 y las normas de la Agencia de Acceso a la Información Pública (AAIP). Acá te contamos qué datos guardamos, para qué, con quién los compartimos y cómo podés acceder a ellos, corregirlos o pedir que los borremos.</p>
+
+    <nav aria-labelledby="titulo-indice-privacidad" class="texto-legal__indice">
+      <h2 id="titulo-indice-privacidad">Contenido</h2>
+      <ol>
+        <li><a href="#responsable">Quién es responsable de tus datos</a></li>
+        <li><a href="#datos">Qué datos guardamos</a></li>
+        <li><a href="#finalidad">Para qué los usamos</a></li>
+        <li><a href="#base-legal">Por qué podemos usarlos</a></li>
+        <li><a href="#destinatarios">Con quién los compartimos</a></li>
+        <li><a href="#conservacion">Cuánto tiempo los guardamos</a></li>
+        <li><a href="#derechos">Tus derechos y cómo ejercerlos</a></li>
+        <li><a href="#aaip">Órgano de control</a></li>
+        <li><a href="#seguridad">Seguridad</a></li>
+        <li><a href="#menores">Menores de edad</a></li>
+        <li><a href="#cambios">Cambios en esta política</a></li>
+      </ol>
+    </nav>
+
+    <section aria-labelledby="responsable">
+      <h2 id="responsable">1. Quién es responsable de tus datos</h2>
+      <dl class="datos-turno texto-legal__datos">
+        <div><dt>Responsable</dt><dd>{{ responsable.nombre }}</dd></div>
+        <div><dt>CUIT</dt><dd>{{ responsable.cuit }}</dd></div>
+        <div><dt>Domicilio</dt><dd>{{ responsable.domicilio }}</dd></div>
+        <div><dt>Mail para consultas y pedidos</dt><dd>{% if responsable.email_definido %}<a href="mailto:{{ responsable.email }}">{{ responsable.email }}</a>{% else %}{{ responsable.email }}{% endif %}</dd></div>
+      </dl>
+      <p>Psiquito es una herramienta para que profesionales de la psicología organicen su agenda, reciban reservas online y cobren sus turnos. Somos responsables de la base de datos de las cuentas de Psiquito. Los datos que cada profesional carga sobre sus pacientes (por ejemplo, al agendarles un turno) los tratamos por cuenta de ese profesional y solo para prestarle el servicio (art. 25 de la Ley 25.326).</p>
+    </section>
+
+    <section aria-labelledby="datos">
+      <h2 id="datos">2. Qué datos guardamos</h2>
+      <h3>Datos de tu cuenta</h3>
+      <ul>
+        <li>Nombre, apellido, mail y teléfono.</li>
+        <li>DNI y género (obligatorios para profesionales; opcionales para pacientes).</li>
+        <li>Tu contraseña, guardada de forma irreversible (con un algoritmo de hash): nadie en Psiquito puede verla.</li>
+        <li>Profesionales: matrícula, el link de su agenda pública, sus horarios de atención, los días que bloquean y la configuración de sus turnos y cobros.</li>
+        <li>Pacientes: fecha de nacimiento, solo si la carga el profesional.</li>
+        <li>La fecha y la versión de estos textos que aceptaste.</li>
+      </ul>
+      <h3>Turnos</h3>
+      <p>De cada turno: profesional, paciente, fecha, hora, duración, modalidad (presencial o virtual), precio y estado (pendiente, confirmado, cancelado, realizado o ausente; es decir, si asististe). También las series de turnos recurrentes. El hecho de tener turnos con un profesional de la psicología puede revelar información sobre tu salud: por eso solo lo ven vos y ese profesional, y lo protegemos con las medidas de la sección 9.</p>
+      <p><strong>No guardamos</strong> notas de las sesiones, diagnósticos ni historias clínicas: Psiquito no tiene dónde cargarlos.</p>
+      <h3>Obra social</h3>
+      <p>El profesional puede anotar a qué obra social pertenece cada paciente (solo el nombre, para organizar su lista; no el número de afiliado).</p>
+      <h3>Pagos</h3>
+      <p>Los pagos se hacen en Mercado Pago. Psiquito <strong>no recibe ni guarda los datos de tu tarjeta</strong> ni de tu cuenta de Mercado Pago: solo el número de la operación, el estado, el monto, la comisión y las fechas. De la cuenta de Mercado Pago que vincula cada profesional guardamos su número de usuario y los permisos de acceso, cifrados. De la suscripción al plan Pro, su estado, el monto y las fechas de cobro.</p>
+      <h3>Reservas online sin cuenta</h3>
+      <p>Cuando reservás un turno sin haber iniciado sesión guardamos lo que escribiste (nombre, apellido, mail y teléfono) y tu dirección IP (o la red a la que pertenece), solo para retener el horario mientras confirmás la reserva desde el mail y para limitar abusos (cantidad de reservas por mail y por IP). La IP se borra al confirmar o al vencer la reserva. Si todavía no tenías cuenta, al confirmar se crea una con esos datos.</p>
+      <h3>Cookies</h3>
+      <p>Usamos solo dos cookies propias e imprescindibles: la de sesión (para que sigas conectado) y la de protección contra falsificación de formularios (CSRF). No usamos cookies de publicidad ni de analítica, ni herramientas de seguimiento de terceros.</p>
+      <h3>Registros técnicos</h3>
+      <p>El servidor registra cada pedido (IP, fecha, página pedida sin los códigos de los links, navegador) para seguridad y para resolver fallas. Se guardan hasta dos semanas y después se borran.</p>
+    </section>
+
+    <section aria-labelledby="finalidad">
+      <h2 id="finalidad">3. Para qué los usamos</h2>
+      <ul>
+        <li>Crear y mantener tu cuenta y permitirte ingresar.</li>
+        <li>Reservar, confirmar, cancelar y cambiar turnos, y avisarte por mail (confirmaciones, recordatorios del día anterior, cancelaciones).</li>
+        <li>Cobrar turnos y el plan Pro a través de Mercado Pago, y gestionar devoluciones.</li>
+        <li>Proteger el sitio contra abusos y fraudes.</li>
+        <li>Cumplir obligaciones legales, contables y fiscales.</li>
+      </ul>
+      <p>No vendemos tus datos, no los usamos para publicidad y no los usamos para ninguna otra finalidad distinta de estas.</p>
+    </section>
+
+    <section aria-labelledby="base-legal">
+      <h2 id="base-legal">4. Por qué podemos usarlos</h2>
+      <p>Por tu consentimiento libre, expreso e informado (art. 5 de la Ley 25.326), que das al marcar la casilla de aceptación al crear tu cuenta o al reservar sin cuenta, y porque los datos son necesarios para prestarte el servicio que pediste. Podés retirar tu consentimiento en cualquier momento dando de baja tu cuenta (sección 7).</p>
+      {% comment %}
+        PARA EL ABOGADO: pacientes dados de alta por su profesional. Sus datos
+        (nombre, apellido, mail, teléfono y, opcionales, DNI, género y fecha de
+        nacimiento) los carga el profesional ANTES de que el paciente acepte
+        nada (art. 25: tratamiento por cuenta del profesional). El paciente
+        recibe un mail que se lo cuenta, con el link para crear su contraseña;
+        al crearla marca la casilla de aceptación. Si nunca la crea, la cuenta
+        queda sin contraseña y puede pedir la supresión por mail. Revisar si
+        alcanza como base legal o hace falta algo más (p. ej. que el
+        profesional declare tener el consentimiento del paciente).
+      {% endcomment %}
+      <p>Si tu profesional te dio de alta en Psiquito (por ejemplo, para agendarte un turno), los datos de tu cuenta los cargó él o ella, para organizar tu atención. Te avisamos por mail en ese momento, antes de que aceptes nada, con un link para crear tu contraseña; al crearla aceptás estos textos. Si no querés usar Psiquito, no hace falta que crees la cuenta para pedir que borremos tus datos: escribinos a {% if responsable.email_definido %}<a href="mailto:{{ responsable.email }}">{{ responsable.email }}</a>{% else %}{{ responsable.email }}{% endif %} desde ese mail (sección 7).</p>
+    </section>
+
+    <section aria-labelledby="destinatarios">
+      <h2 id="destinatarios">5. Con quién los compartimos</h2>
+      <ul>
+        <li><strong>El profesional que elegís:</strong> ve tus datos de contacto y tus turnos con él. Otro profesional no ve nada de tus turnos con otros.</li>
+        <li><strong>Mercado Pago</strong> (MercadoLibre S.R.L.), cuando pagás un turno o el plan Pro: el pago se hace en su sitio, bajo su propia política de privacidad.</li>
+        <li><strong>El proveedor de envío de mails</strong>, que recibe tu dirección y el texto de cada mail solo para entregarlo.</li>
+        <li><strong>Amazon Web Services</strong>, donde está alojado Psiquito (servidores y copias de seguridad), en su región de San Pablo, Brasil. Esto es una transferencia internacional de datos (art. 12 de la Ley 25.326), que hacemos con tu consentimiento y con las garantías contractuales de seguridad y confidencialidad del proveedor.</li>
+        <li><strong>Autoridades</strong>, solo cuando una ley o una orden judicial lo exija.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="conservacion">
+      <h2 id="conservacion">6. Cuánto tiempo los guardamos</h2>
+      <ul>
+        <li>Los datos de tu cuenta, mientras la cuenta exista.</li>
+        <li>Al dar de baja la cuenta borramos tus datos personales: nombre, apellido, mail, DNI, teléfono, género, fecha de nacimiento, obra social y (profesionales) matrícula y agenda pública. Los turnos y pagos pasados quedan sin datos que te identifiquen, porque también son registros del profesional y registros contables, durante los plazos que exigen las normas contables y fiscales. Los comentarios escritos a mano en el historial de esos pagos (por ejemplo, cómo se hizo una devolución) también se borran.</li>
+        <li>Las reservas que no se confirman se borran al vencer (30 minutos); el registro de los mails de verificación, a la hora.</li>
+        <li>Los registros técnicos del servidor (accesos, errores y tareas programadas), hasta dos semanas.</li>
+        <li>Las copias de seguridad se renuevan y se borran según su propio ciclo; una cuenta dada de baja desaparece de ellas cuando vencen las copias anteriores a la baja.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="derechos">
+      <h2 id="derechos">7. Tus derechos y cómo ejercerlos</h2>
+      <ul>
+        <li><strong>Acceso</strong> (art. 14): saber qué datos tuyos tenemos. Respondemos dentro de los 10 días corridos de recibido el pedido.</li>
+        <li><strong>Rectificación y actualización</strong> (art. 16): corregir datos equivocados o desactualizados.</li>
+        <li><strong>Supresión</strong> (art. 16): pedir que borremos tus datos. La rectificación y la supresión las hacemos dentro de los 5 días hábiles de recibido el pedido.</li>
+      </ul>
+      <p>Cómo ejercerlos:</p>
+      <ul>
+        <li><strong>Desde tu cuenta</strong>, en <a href="{% url 'usuarios:mi_cuenta' %}">Mi cuenta</a>: "Descargar mis datos" (un archivo con todo lo que guardamos de tu cuenta) y "Dar de baja mi cuenta". Los profesionales corrigen sus datos en "Mi perfil"; si sos paciente, pedile la corrección a tu profesional o escribinos.</li>
+        <li><strong>Por mail</strong> a {% if responsable.email_definido %}<a href="mailto:{{ responsable.email }}">{{ responsable.email }}</a>{% else %}{{ responsable.email }}{% endif %}, desde el mail de tu cuenta, diciendo qué querés hacer. Si no podés ingresar a tu cuenta, también podemos darla de baja nosotros. Podemos pedirte que acredites tu identidad.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="aaip">
+      <h2 id="aaip">8. Órgano de control</h2>
+      <p class="texto-legal__aviso-aaip">El titular de los datos personales tiene la facultad de ejercer el derecho de acceso a los mismos en forma gratuita a intervalos no inferiores a seis meses, salvo que se acredite un interés legítimo al efecto conforme lo establecido en el artículo 14, inciso 3 de la Ley Nº 25.326. La AGENCIA DE ACCESO A LA INFORMACIÓN PÚBLICA, en su carácter de Órgano de Control de la Ley Nº 25.326, tiene la atribución de atender las denuncias y reclamos que interpongan quienes resulten afectados en sus derechos por incumplimiento de las normas vigentes en materia de protección de datos personales.</p>
+      <p>Sitio de la AAIP: <a href="https://www.argentina.gob.ar/aaip">www.argentina.gob.ar/aaip</a>.</p>
+    </section>
+
+    <section aria-labelledby="seguridad">
+      <h2 id="seguridad">9. Seguridad</h2>
+      <p>Todo el sitio funciona con conexión cifrada (https). Las contraseñas se guardan con hash y los permisos de Mercado Pago, cifrados. La base de datos no es accesible desde internet, el acceso al servidor está restringido y las copias de seguridad están cifradas. Los mails y los registros técnicos no llevan los códigos de los links personales.</p>
+    </section>
+
+    <section aria-labelledby="menores">
+      <h2 id="menores">10. Menores de edad</h2>
+      <p>Las cuentas de Psiquito son para personas mayores de 18 años. Si el turno es para una persona menor de edad, la reserva y la cuenta tienen que estar a nombre de su madre, padre o representante legal.</p>
+    </section>
+
+    <section aria-labelledby="cambios">
+      <h2 id="cambios">11. Cambios en esta política</h2>
+      <p>Si cambiamos esta política, publicamos la versión nueva con su fecha de vigencia y, al ingresar a tu cuenta, te pedimos que la aceptes antes de seguir. La versión que aceptaste y cuándo figuran en <a href="{% url 'usuarios:mi_cuenta' %}">Mi cuenta</a>.</p>
+      <p>Ver también los <a href="{% url 'usuarios:terminos' %}">términos y condiciones</a>.</p>
+    </section>
+  </article>
+{% endblock %}

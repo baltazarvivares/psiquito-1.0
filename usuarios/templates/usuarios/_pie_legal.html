@@ -1,0 +1,8 @@
+{# Pie de todas las páginas: los textos legales (públicos) y, con sesión, "Mi cuenta" (mis datos y baja). #}
+<footer class="pie-legal">
+  <ul class="pie-legal__links">
+    <li><a href="{% url 'usuarios:terminos' %}">Términos y condiciones</a></li>
+    <li><a href="{% url 'usuarios:privacidad' %}">Política de privacidad</a></li>
+    {% if request.user.is_authenticated %}<li><a href="{% url 'usuarios:mi_cuenta' %}">Mi cuenta y mis datos</a></li>{% endif %}
+  </ul>
+</footer>

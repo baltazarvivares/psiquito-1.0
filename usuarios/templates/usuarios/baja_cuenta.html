@@ -1,0 +1,74 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Dar de baja mi cuenta · Psiquito{% endblock %}
+
+{% block role_badge %}{% include "usuarios/_encabezado_cuenta.html" %}{% endblock %}
+
+{% block content %}
+  <p class="admin-volver"><a href="{% url 'usuarios:mi_cuenta' %}"><span aria-hidden="true">←</span> Volver a Mi cuenta</a></p>
+  <div class="page-header">
+    <div>
+      <h1>Dar de baja mi cuenta</h1>
+      <p class="page-subtitle">La baja es definitiva: no se puede deshacer.</p>
+    </div>
+  </div>
+
+  {% if motivos %}
+    <div class="alert alert--error" role="alert" id="motivos-baja">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <div>
+        <p><strong>Todavía no podés dar de baja tu cuenta:</strong></p>
+        <ul>
+          {% for motivo in motivos %}<li>{{ motivo }}</li>{% endfor %}
+        </ul>
+      </div>
+    </div>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-que-pasa">
+    <h2 class="card__title" id="titulo-que-pasa">Qué pasa si das de baja tu cuenta</h2>
+    <ul>
+      <li>Borramos tus datos personales: nombre, apellido, mail, DNI, teléfono, género{% if es_paciente %}, fecha de nacimiento y obra social{% endif %}{% if es_profesional %}, matrícula, horarios, días bloqueados y obras sociales{% endif %}.</li>
+      <li>Cerramos todas tus sesiones y ya no se puede ingresar con esta cuenta.</li>
+      {% if es_profesional %}
+        <li>Tu agenda pública deja de existir: nadie más puede reservarte turnos.</li>
+        <li>Desvinculamos tu cuenta de Mercado Pago.</li>
+        {% if suscripcion_vigente %}<li><strong>Cancelamos tu suscripción al plan Pro</strong> en Mercado Pago.</li>{% endif %}
+        <li>Tus pacientes conservan sus propias cuentas; dejan de estar en tu lista.</li>
+        <li>Los turnos y pagos pasados quedan guardados sin tus datos personales (son también registros contables y de tus pacientes).</li>
+      {% else %}
+        <li>Los turnos y pagos pasados quedan guardados sin tus datos personales, porque también son registros de los profesionales que te atendieron. Ellos van a ver "Paciente dado de baja".</li>
+      {% endif %}
+      <li>Te mandamos un mail de aviso a {{ request.user.email }}.</li>
+      <li>Más adelante podés crear una cuenta nueva con el mismo mail, pero empieza de cero.</li>
+    </ul>
+    <p>Si querés guardar una copia de tus datos, <a href="{% url 'usuarios:mi_cuenta' %}#titulo-mis-datos">descargala antes</a>.</p>
+  </section>
+
+  {% if not motivos %}
+    <section class="card card--peligro" aria-labelledby="titulo-confirmar-baja">
+      <h2 class="card__title" id="titulo-confirmar-baja">Confirmar la baja</h2>
+      <form method="post" action="{% url 'usuarios:baja_cuenta' %}" class="form-stack">
+        {% csrf_token %}
+        <div class="field">
+          <label for="baja-password">Tu contraseña</label>
+          <div class="password-input">
+            <input type="password" id="baja-password" name="password" autocomplete="current-password" required{% if form.password.errors %} aria-invalid="true" aria-describedby="baja-password-error"{% endif %}>
+          </div>
+          {% include "usuarios/_campo_error.html" with errores=form.password.errors para="baja-password" %}
+        </div>
+        <div class="field">
+          <label class="aceptar-legal" for="baja-confirmar">
+            <input type="checkbox" id="baja-confirmar" name="confirmar" required{% if form.confirmar.errors %} aria-invalid="true" aria-describedby="baja-confirmar-error"{% endif %}>
+            <span>{{ form.confirmar.label }}</span>
+          </label>
+          {% include "usuarios/_campo_error.html" with errores=form.confirmar.errors para="baja-confirmar" %}
+        </div>
+        <div class="form-actions">
+          <a href="{% url 'usuarios:mi_cuenta' %}" class="btn btn-secondary">No, volver</a>
+          <button type="submit" class="btn btn-danger">Dar de baja mi cuenta definitivamente</button>
+        </div>
+      </form>
+    </section>
+  {% endif %}
+{% endblock %}

@@ -29,6 +29,7 @@ from django.utils.http import urlencode, urlsafe_base64_encode
 from pagos.models import Pago
 from pagos.services import es_sena, pago_del_turno
 
+from .models import es_email_de_baja
 from .templatetags.formato import formato_pesos_ui
 
 from .services import (
@@ -113,7 +114,19 @@ def texto_vigencia_link():
 
 
 def _enviar(asunto, plantilla, contexto, destinatario):
-    """Render and send one email; raises on SMTP errors."""
+    """Render and send one email; raises on SMTP errors.
+
+    Never to a closed account (``es_email_de_baja``: its email was replaced
+    by a non-routable placeholder) nor to an empty address: skipped silently.
+    """
+    if not destinatario or es_email_de_baja(destinatario):
+        return
+    # Links a los textos legales, disponibles en todas las plantillas.
+    contexto = {
+        "url_privacidad": url_absoluta(reverse("usuarios:privacidad")),
+        "url_terminos": url_absoluta(reverse("usuarios:terminos")),
+        **contexto,
+    }
     # Fixed language: mails must not depend on the visitor's browser.
     with translation.override(settings.LANGUAGE_CODE):
         texto = render_to_string(f"turnos/emails/{plantilla}.txt", contexto)

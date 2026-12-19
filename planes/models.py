@@ -336,6 +336,8 @@ class AccionAdmin(models.Model):
     ACCION_FIJAR_LIMITE_ALTAS = "fijar_limite_altas"
     ACCION_QUITAR_LIMITE_ALTAS = "quitar_limite_altas"
     ACCION_CONFIGURAR_ALTAS = "configurar_altas"
+    # Baja de la cuenta desde el panel (usuarios.bajas): sin datos personales.
+    ACCION_DAR_DE_BAJA = "dar_de_baja"
     ACCION_CHOICES = (
         (ACCION_EXTENDER_PRUEBA, "Extender la prueba gratis"),
         (ACCION_DAR_PRO, "Dar Pro manual"),
@@ -348,6 +350,7 @@ class AccionAdmin(models.Model):
         (ACCION_FIJAR_LIMITE_ALTAS, "Fijar un límite de altas propio"),
         (ACCION_QUITAR_LIMITE_ALTAS, "Quitar el límite de altas propio"),
         (ACCION_CONFIGURAR_ALTAS, "Cambiar el límite global de altas"),
+        (ACCION_DAR_DE_BAJA, "Dar de baja la cuenta"),
     )
 
     # Vacío: cambio global (sin profesional).

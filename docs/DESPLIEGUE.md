@@ -630,6 +630,14 @@ PLAN_PRO_DOLAR_CASA=oficial
 
 # --- Panel del administrador (docs/ADMIN.md) ---
 ADMIN_EMAIL=tu-mail-de-admin@ejemplo.com
+
+# --- Textos legales (docs/PRIVACIDAD.md) ---
+# Responsable de los datos en /privacidad/ y /terminos/. Si falta alguno,
+# las páginas muestran "[completar]" y al arrancar se avisa en el log.
+LEGAL_RESPONSABLE_NOMBRE=Nombre y apellido o razón social
+LEGAL_RESPONSABLE_CUIT=20-12345678-9
+LEGAL_RESPONSABLE_DOMICILIO=Calle 123, Ciudad, Provincia
+LEGAL_CONTACTO_EMAIL=privacidad@tu-dominio.com.ar
 ```
 
 Notas:
@@ -939,6 +947,7 @@ con el motivo de cada horario. Resumen (hora del servidor, Argentina):
 | 2:15 | `extender_series` |
 | 3:00 | `actualizar_cotizacion_dolar` y después `ajustar_suscripciones` |
 | 4:00 | `renovar_tokens_mp` |
+| 4:30 | `clearsessions` (borra las sesiones vencidas; ver docs/PRIVACIDAD.md) |
 | 5:15 | backup de la base a S3 (paso 13) |
 | Manual | `recifrar_tokens_mp` (solo al rotar `MP_TOKENS_CLAVE`; está comentado) |
 
@@ -985,7 +994,8 @@ fallan (lo dicen en su log: "no se puede abrir el lock"; se arregla con
 `sudo rm /run/lock/psiquito-<comando>.lock`).
 
 Las tareas escriben solo ids y conteos (ningún nombre, mail ni horario de
-pacientes). Los logs se rotan cada semana y se guardan 4 (un mes; ver 15.1).
+pacientes). Los logs se rotan cada semana y se guardan 2 (hasta dos semanas;
+ver 15.1).
 
 ---
 
@@ -1183,13 +1193,17 @@ contexto): se guarda lo mínimo y poco tiempo.
 |---|---|---|
 | `/var/log/nginx/psiquito.access.log` | IP, fecha, método, **ruta sin tokens** (los tramos de token de `pagos/pagar/`, `reserva/.../verificar/`, `turno/.../respuesta/` y `recuperar-contrasena/confirmar/` se reemplazan por `<token>`, `<uuid>`, `<id>`), **sin query string**, código, tamaño, duración y navegador. Sin Referer. | 14 días |
 | `/var/log/nginx/psiquito.error.log` | Errores de nginx. **Puede** llevar la URL completa (p. ej. en un 502 anota el pedido). | 14 días |
-| journal de `gunicorn-psiquito` | Errores de gunicorn y advertencias de la app. Sin accesos (gunicorn corre sin `--access-logfile`). | la del journal (por tamaño) |
-| `/var/log/psiquito/*.log` | Tareas programadas: ids, conteos, fecha y código de salida. | 4 semanas (`deploy/logrotate/psiquito`) |
+| journal de `gunicorn-psiquito` | Errores de gunicorn y advertencias de la app. Sin accesos (gunicorn corre sin `--access-logfile`). | 2 semanas (`MaxRetentionSec=2week`, abajo) |
+| `/var/log/psiquito/*.log` | Tareas programadas: ids, conteos, fecha y código de salida. | 2 semanas (`deploy/logrotate/psiquito`: `weekly`, `rotate 1`: la semana en curso más una) |
 | Mail de errores 500 | Ver la nota de `ADMINS` en 7.3. | lo que guardes en tu casilla |
 
+La política de privacidad dice que estos registros se guardan **hasta dos
+semanas**: mantené todo en ese tope (o menos) y, si lo cambiás, cambiá
+también el texto (`usuarios/templates/usuarios/privacidad.html`).
+
 Los logs de nginx los rota el paquete de Ubuntu (`/etc/logrotate.d/nginx`:
-`daily` y `rotate 14`, comprimidos). Confirmalo y, si querés guardarlos
-menos (p. ej. 7 días):
+`daily` y `rotate 14`, comprimidos = dos semanas). Confirmalo y, si querés
+guardarlos menos (p. ej. 7 días):
 
 ```bash
 cat /etc/logrotate.d/nginx
@@ -1198,9 +1212,16 @@ sudo logrotate --debug /etc/logrotate.d/nginx    # en seco
 ```
 
 (Una actualización de nginx puede preguntar si conservás el archivo
-modificado: respondé que sí.) Para el journal: `sudo journalctl
---disk-usage`; para acotarlo por tiempo, `MaxRetentionSec=1month` en
-`/etc/systemd/journald.conf` y `sudo systemctl restart systemd-journald`.
+modificado: respondé que sí.) El journal de Ubuntu se acota solo por
+tamaño: acotalo también por tiempo (paso obligatorio, para cumplir las dos
+semanas):
+
+```bash
+sudo sed -i 's/^#\?MaxRetentionSec=.*/MaxRetentionSec=2week/' /etc/systemd/journald.conf
+grep MaxRetentionSec /etc/systemd/journald.conf   # tiene que decir 2week
+sudo systemctl restart systemd-journald
+sudo journalctl --disk-usage
+```
 
 ---
 
@@ -1237,6 +1258,9 @@ Aplicación:
 - [ ] Alarmas de CloudWatch creadas y suscripción de SNS confirmada.
 - [ ] Toda la checklist de Mercado Pago:
       [PAGOS.md, sección 7](PAGOS.md#7-pasaje-a-producción).
+- [ ] Variables `LEGAL_*` completas: `/privacidad/` y `/terminos/` sin
+      `[completar]` y sin el aviso `DatosLegalesIncompletosWarning` en el log.
+- [ ] Consultar con un abogado: si corresponde inscribir la base en el Registro Nacional de Bases de Datos de la AAIP (Ley 25.326, art. 21) y si los turnos (quién se atiende con un psicólogo y con qué frecuencia) cuentan como dato sensible; y hacer revisar los textos de /privacidad/ y /terminos/.
 
 ---
 
