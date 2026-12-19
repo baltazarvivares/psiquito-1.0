@@ -209,13 +209,6 @@
         </div>
       </div>
 
-      <ul class="leyenda-estados" aria-label="Colores de los estados">
-        <li><span class="estado-punto estado-punto--confirmado" aria-hidden="true"></span> Confirmado</li>
-        <li><span class="estado-punto estado-punto--pendiente" aria-hidden="true"></span> Sin confirmar</li>
-        <li><span class="estado-punto estado-punto--ausente" aria-hidden="true"></span> Ausente o cancelado</li>
-        <li><span class="estado-punto estado-punto--realizado" aria-hidden="true"></span> Asistió</li>
-      </ul>
-
       <div class="table-wrap tabla-turnos-wrap">
         <table class="tabla-turnos">
           <thead>
@@ -242,7 +235,7 @@
                 </td>
                 <td class="tabla-turnos__paciente">{{ turno.paciente }}</td>
                 <td class="tabla-turnos__obra-social">{% if turno.obra_social_paciente %}{{ turno.obra_social_paciente }}{% else %}<span class="texto-suave">Particular</span>{% endif %}</td>
-                <td class="tabla-turnos__estado">{% include "turnos/_estado_punto.html" with estado=turno.estado %}</td>
+                <td class="tabla-turnos__estado">{% include "turnos/_estado_badge.html" with estado=turno.estado %}</td>
                 <td class="tabla-turnos__acciones">
                   <div class="tabla-turnos__botones">
                     {% if turno.estado == 'pendiente' %}

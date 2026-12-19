@@ -1991,12 +1991,29 @@ def eliminar_turno(request, id_turno):
     return _safe_redirect_back(request)
 
 
+# Tope de turnos por acción masiva: acota la consulta y el trabajo por pedido.
+MAX_TURNOS_ELEGIDOS = 200
+MENSAJE_DEMASIADOS_TURNOS = (
+    f"Elegiste demasiados turnos: podés cambiar o borrar hasta "
+    f"{MAX_TURNOS_ELEGIDOS} por vez. Filtrá la tabla y probá de nuevo."
+)
+
+
+class DemasiadosTurnosElegidos(Exception):
+    """More ids than ``MAX_TURNOS_ELEGIDOS`` in a bulk action."""
+
+
 def _turnos_elegidos(request):
     """Own appointments ticked in the "Todos los turnos" table.
 
-    Ids of other psychologists or that no longer exist are ignored.
+    Ids of other psychologists, that no longer exist or that are not plain
+    ASCII digits ("²" passes ``isdigit``) are ignored. Raises
+    ``DemasiadosTurnosElegidos`` if more than ``MAX_TURNOS_ELEGIDOS`` were sent.
     """
-    ids = [valor for valor in request.POST.getlist("turnos") if valor.isdigit()]
+    valores = request.POST.getlist("turnos")
+    if len(valores) > MAX_TURNOS_ELEGIDOS:
+        raise DemasiadosTurnosElegidos
+    ids = {valor for valor in valores if valor.isascii() and valor.isdigit()}
     return list(
         turnos_reales()
         .filter(psicologo=request.user.psicologo, idTurno__in=ids)
@@ -2029,7 +2046,11 @@ def cambiar_estado_turnos_seleccionados(request):
     if nuevo_estado not in set(Turno.ESTADOS_TURNO):
         messages.error(request, "Elegí a qué estado querés pasar los turnos.")
         return _safe_redirect_back(request)
-    turnos = _turnos_elegidos(request)
+    try:
+        turnos = _turnos_elegidos(request)
+    except DemasiadosTurnosElegidos:
+        messages.error(request, MENSAJE_DEMASIADOS_TURNOS)
+        return _safe_redirect_back(request)
     if not turnos:
         messages.error(request, "No elegiste ningún turno.")
         return _safe_redirect_back(request)
@@ -2074,7 +2095,11 @@ def eliminar_turnos_seleccionados(request):
     if not hasattr(request.user, "psicologo"):
         return HttpResponseForbidden("No tenés permisos para administrar turnos.")
 
-    turnos = _turnos_elegidos(request)
+    try:
+        turnos = _turnos_elegidos(request)
+    except DemasiadosTurnosElegidos:
+        messages.error(request, MENSAJE_DEMASIADOS_TURNOS)
+        return _safe_redirect_back(request)
     if not turnos:
         messages.error(request, "No elegiste ningún turno para borrar.")
         return _safe_redirect_back(request)

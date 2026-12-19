@@ -10156,6 +10156,23 @@ class BorrarVariosTurnosTests(_PsicologoYPacienteMixin, TestCase):
         self.assertContains(r, "No elegiste ningún turno para borrar.")
         self.assertTrue(Turno.objects.filter(pk=turno.pk).exists())
 
+    def test_mas_ids_que_el_limite_no_borra_nada(self):
+        from turnos.views import MAX_TURNOS_ELEGIDOS
+
+        turno = self._turno(self.lunes, time(9))
+        ids = [turno.pk] + [999_000 + i for i in range(MAX_TURNOS_ELEGIDOS)]
+        r = self.client.post(self.url, {"turnos": ids}, follow=True)
+        self.assertContains(r, f"hasta {MAX_TURNOS_ELEGIDOS} por vez")
+        self.assertTrue(Turno.objects.filter(pk=turno.pk).exists())
+
+    def test_ids_unicode_o_vacios_no_rompen(self):
+        turno = self._turno(self.lunes, time(9))
+        # "²" y "٣" pasan str.isdigit() pero no son ids válidos.
+        r = self.client.post(self.url, {"turnos": ["²", "٣", "", " 1", "-1"]}, follow=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertContains(r, "No elegiste ningún turno para borrar.")
+        self.assertTrue(Turno.objects.filter(pk=turno.pk).exists())
+
     def test_solo_psicologos_y_solo_post(self):
         turno = self._turno(self.lunes, time(9))
         self.assertEqual(self.client.get(self.url).status_code, 405)
@@ -10165,6 +10182,18 @@ class BorrarVariosTurnosTests(_PsicologoYPacienteMixin, TestCase):
         r = self.client.post(self.url, {"turnos": [turno.pk]})
         self.assertEqual(r.status_code, 302)
         self.assertTrue(Turno.objects.filter(pk=turno.pk).exists())
+
+    def test_el_estado_de_la_fila_muestra_icono_y_texto(self):
+        # WCAG 1.4.1: no solo color. Ausente y Cancelado se distinguen por texto.
+        self._turno(self.lunes, time(9), estado=Turno.ESTADO_AUSENTE)
+        self._turno(self.lunes, time(10), estado=Turno.ESTADO_CANCELADO)
+        r = self.client.get(reverse("turnos:agenda"), {"estado": "todos"})
+        html = r.content.decode()
+        tabla = html[html.index('<table class="tabla-turnos">'):html.index("</table>")]
+        self.assertIn('<span class="badge badge--ausente"><span aria-hidden="true">⊘</span> Ausente</span>', tabla)
+        self.assertIn('<span class="badge badge--cancelado"><span aria-hidden="true">✕</span> Cancelado</span>', tabla)
+        self.assertNotIn("estado-punto", html)
+        self.assertNotIn("data-etiqueta", html)
 
     def test_la_tabla_muestra_casillas_y_detalle(self):
         turno = self._turno(self.lunes, time(9))
@@ -10211,6 +10240,46 @@ class CambiarEstadoVariosTurnosTests(_PsicologoYPacienteMixin, TestCase):
         self.assertContains(r, "No elegiste ningún turno.")
         turno.refresh_from_db()
         self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_sin_estado_no_toca_nada(self):
+        turno = self._turno(self.lunes, time(9), estado=Turno.ESTADO_PENDIENTE)
+        r = self.client.post(self.url, {"turnos": [turno.pk]}, follow=True)
+        self.assertContains(r, "Elegí a qué estado querés pasar los turnos.")
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_ids_vacios_unicode_o_no_numericos(self):
+        turno = self._turno(self.lunes, time(9), estado=Turno.ESTADO_PENDIENTE)
+        for ids in ([""], ["²"], ["١٢"], ["abc", "1.5", "-1"], ["9" * 30]):
+            with self.subTest(ids=ids):
+                r = self.client.post(
+                    self.url, {"turnos": ids, "estado": "confirmado"}, follow=True
+                )
+                self.assertEqual(r.status_code, 200)
+                self.assertContains(r, "No elegiste ningún turno.")
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_mas_ids_que_el_limite_no_cambia_nada(self):
+        from turnos.views import MAX_TURNOS_ELEGIDOS
+
+        turno = self._turno(self.lunes, time(9), estado=Turno.ESTADO_PENDIENTE)
+        ids = [turno.pk] + [999_000 + i for i in range(MAX_TURNOS_ELEGIDOS)]
+        r = self.client.post(self.url, {"turnos": ids, "estado": "cancelado"}, follow=True)
+        self.assertContains(r, f"hasta {MAX_TURNOS_ELEGIDOS} por vez")
+        self.assertNotContains(r, "Listo:")
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_PENDIENTE)
+
+    def test_justo_en_el_limite_se_acepta(self):
+        from turnos.views import MAX_TURNOS_ELEGIDOS
+
+        turno = self._turno(self.lunes, time(9), estado=Turno.ESTADO_PENDIENTE)
+        ids = [turno.pk] + [999_000 + i for i in range(MAX_TURNOS_ELEGIDOS - 1)]
+        r = self.client.post(self.url, {"turnos": ids, "estado": "confirmado"}, follow=True)
+        self.assertContains(r, "Listo: 1 turno quedó como")
+        turno.refresh_from_db()
+        self.assertEqual(turno.estado, Turno.ESTADO_CONFIRMADO)
 
     def test_no_toca_turnos_de_otro_psicologo(self):
         ajeno = self._turno(

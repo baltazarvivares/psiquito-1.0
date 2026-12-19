@@ -835,6 +835,14 @@ tbody tr:last-child td {
   min-width: 0;
 }
 
+/* Con barra lateral, el contenido va pegado a ella: sin los márgenes
+   automáticos de .container, que lo centrarían si sobrara ancho. Las páginas
+   sin barra siguen centradas. */
+.app-layout > .sidebar ~ .container {
+  margin-left: 0;
+  margin-right: 0;
+}
+
 .sidebar {
   flex: 0 0 260px;
   position: sticky;
@@ -1022,14 +1030,30 @@ tbody tr:last-child td {
 }
 
 /* Celular y tablet: la barra pasa arriba del contenido, plegada detrás de
-   "Menú" y pegada arriba al hacer scroll para tenerla siempre a mano. */
+   "Menú" y pegada arriba al hacer scroll para tenerla siempre a mano. La
+   barra superior deja de ser fija desde acá (no solo en celular): si no,
+   entre 721 y 960px tapaba el botón "Menú" al hacer scroll. */
 @media (max-width: 960px) {
+  .topbar {
+    position: static;
+  }
+
+  /* Lo que queda fijo arriba es la barra "Menú" (~73px), no la superior. */
+  html {
+    scroll-padding-top: var(--esp-4);
+  }
+
+  html.js:has(.sidebar) {
+    scroll-padding-top: 88px;
+  }
+
   .app-layout {
     display: block;
   }
 
+  /* Sin JS el menú no se pliega: fijo taparía la pantalla. */
   .sidebar {
-    position: sticky;
+    position: static;
     top: 0;
     z-index: 15;
     max-height: none;
@@ -1038,6 +1062,10 @@ tbody tr:last-child td {
     padding: var(--esp-2) var(--esp-4);
     background: var(--fondo);
     border-bottom: 1px solid var(--borde);
+  }
+
+  .js .sidebar {
+    position: sticky;
   }
 
   .js .sidebar__toggle {
@@ -1051,7 +1079,10 @@ tbody tr:last-child td {
   .js .sidebar--abierta .sidebar__panel {
     display: flex;
     margin-top: var(--esp-2);
-    max-height: calc(100vh - 88px);
+    /* Pegado arriba: padding (8) + "Menú" (56) + margen (8) encima del
+       panel y padding (8) + borde (1) debajo; la barra superior ya no es fija. */
+    max-height: calc(100vh - 81px);
+    max-height: calc(100dvh - 81px);
     overflow-y: auto;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
   }
@@ -1489,73 +1520,14 @@ tbody tr:last-child td {
   font-weight: 600;
 }
 
-/* Estado como punto de color; el nombre sale al pasar el mouse o tocarlo. */
-.estado-punto {
-  position: relative;
-  display: inline-block;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: var(--borde-campo);
-  vertical-align: middle;
-  cursor: help;
-}
-
-.estado-punto--confirmado { background: var(--punto-confirmado); }
-.estado-punto--pendiente { background: var(--punto-pendiente); }
-.estado-punto--ausente,
-.estado-punto--cancelado { background: var(--punto-rojo); }
-.estado-punto--realizado { background: var(--punto-realizado); }
-
-.estado-punto[data-etiqueta]:hover::after,
-.estado-punto[data-etiqueta]:focus-visible::after,
-.estado-punto[data-etiqueta]:focus::after {
-  content: attr(data-etiqueta);
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 10;
-  padding: var(--esp-1) var(--esp-3);
-  border-radius: var(--radio-sm);
-  background: var(--texto);
-  color: var(--superficie);
-  font-size: var(--texto-xs);
-  font-weight: 600;
-  white-space: nowrap;
-  pointer-events: none;
-}
-
-.estado-punto[data-etiqueta]:focus-visible {
-  outline: 3px solid var(--foco);
-  outline-offset: 3px;
-}
-
+/* Estado de la fila: el mismo badge con ícono + texto del resto del panel
+   (no depende solo del color). Compacto para que entre en la tarjeta del celular. */
 .tabla-turnos__estado {
-  text-align: center;
+  white-space: nowrap;
 }
 
-.leyenda-estados {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--esp-2) var(--esp-5);
-  margin: 0 0 var(--esp-4);
-  padding: 0;
-  list-style: none;
-  font-size: var(--texto-xs);
-  color: var(--texto-secundario);
-}
-
-.leyenda-estados li {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--esp-2);
-}
-
-.leyenda-estados .estado-punto {
-  width: 14px;
-  height: 14px;
-  cursor: default;
+.tabla-turnos__estado .badge {
+  padding: 2px 10px;
 }
 
 .tabla-turnos__botones {
@@ -1765,16 +1737,6 @@ tbody tr:last-child td {
   /* Lugar para la barra fija: que no tape el último turno. */
   body:has(.seleccion-barra--activa) {
     padding-bottom: 190px;
-  }
-
-  /* El punto está arriba a la derecha de la tarjeta: el cartel se abre a su izquierda. */
-  .tabla-turnos__estado .estado-punto[data-etiqueta]:hover::after,
-  .tabla-turnos__estado .estado-punto[data-etiqueta]:focus::after {
-    top: 50%;
-    bottom: auto;
-    left: auto;
-    right: calc(100% + 8px);
-    transform: translateY(-50%);
   }
 
   .seleccion-barra__estado .btn {
