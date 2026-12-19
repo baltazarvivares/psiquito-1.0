@@ -2586,6 +2586,9 @@ class RegistrarCobroS4Tests(_SuscripcionMixin, TestCase):
         self.assertEqual(suscripcion.ultimo_cobro_estado, Suscripcion.COBRO_APROBADO)
 
 
+# MP_HABILITADO explícito: la reserva online queda "pendiente de pago" solo con
+# MP habilitado, y no tiene que depender del .env de quien corre los tests.
+@override_settings(MP_HABILITADO=True, **PLANES)
 class AvisoLimiteConReservasS4Tests(_PlanesMixin, _ReservaConPagoMixin, TestCase):
     def setUp(self):
         _ReservaConPagoMixin.setUp(self)

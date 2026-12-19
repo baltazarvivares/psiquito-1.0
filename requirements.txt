@@ -1,6 +1,30 @@
-Django>=6.1,<6.2
-python-dotenv>=1.0,<2.0
-mercadopago>=3.7,<4
-cryptography>=44,<47
-psycopg[binary]>=3.2,<4
-gunicorn>=27,<28
+# Versiones exactas de todo lo que se instala, incluidas las dependencias
+# indirectas. Se genera a partir de requirements.in (las dependencias
+# directas, con sus rangos): NO lo edites a mano sin seguir los pasos de
+# README.md, "Dependencias". Probado en Python 3.12 (servidor, Linux x86_64
+# y ARM) y 3.14 (desarrollo, Windows).
+
+# --- Directas (requirements.in) ---
+Django==6.1.4
+python-dotenv==1.2.4
+mercadopago==3.7.0
+cryptography==46.0.7
+psycopg[binary]==3.3.10
+gunicorn==27.0.1 ; sys_platform != "win32"
+
+# --- Indirectas ---
+# de Django
+asgiref==3.13.0
+sqlparse==0.6.1
+tzdata==2026.6
+# de cryptography
+cffi==2.1.1
+pycparser==3.12
+# de psycopg[binary]
+psycopg-binary==3.3.10
+# de mercadopago
+requests==2.34.2
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+urllib3==2.8.0
