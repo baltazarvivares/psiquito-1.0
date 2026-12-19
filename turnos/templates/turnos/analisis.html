@@ -7,6 +7,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -14,8 +16,6 @@
       <p class="page-subtitle">Ingresos y estadísticas de tu agenda del {{ a.desde|date:"d/m/Y" }} al {{ a.hasta|date:"d/m/Y" }} ({{ a.dias }} día{{ a.dias|pluralize }}). Solo vos ves estos datos.</p>
     </div>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   <section class="card" aria-labelledby="titulo-periodo">
     <div class="card__header">

@@ -1078,3 +1078,21 @@ class VencimientoDelPlazoTests(_Base):
             with self.assertRaises(NotaNoPermitida):
                 services.borrar_nota(self.psicologo, nota)
         self.assertEqual(NotaClinica.objects.get(pk=nota.pk).texto, TEXTO)
+
+
+# --- Navegación: la barra lateral marca "Notas clínicas" ---
+
+
+@CON_CLAVE
+class BarraLateralNotasTests(_Base):
+    def test_indice_y_paciente_marcan_notas_en_la_barra_lateral(self):
+        for url in (self._url("indice"), self._url("paciente", self.paciente.pk)):
+            contenido = self.client.get(url).content.decode()
+            # Una sola barra, dentro del bloque sidebar (antes del <main>).
+            self.assertEqual(contenido.count('aria-label="Secciones del panel"'), 1)
+            self.assertLess(contenido.index("data-sidebar"), contenido.index('<main'))
+            self.assertRegex(
+                contenido,
+                r'section-tabs__item--active" aria-current="page">.*?'
+                r'<span class="sidebar__texto">Notas clínicas</span>',
+            )

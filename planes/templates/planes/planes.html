@@ -7,6 +7,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   {% with s=resumen.suscripcion %}
   <div class="page-header">
@@ -15,8 +17,6 @@
       <p class="page-subtitle">Con el plan Gratis tenés hasta {{ resumen.max_pacientes_gratis }} pacientes y Psiquito cobra una comisión del {{ resumen.comision_gratis|floatformat:"-2" }}% sobre los cobros online. Con Pro, pacientes ilimitados y sin comisión.</p>
     </div>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   {% if esperando_confirmacion %}
     <div class="alert alert--info" role="status">

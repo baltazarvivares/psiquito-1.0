@@ -6,6 +6,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -14,8 +16,6 @@
     </div>
     <a href="#agregar-paciente" class="btn btn-primary" data-abrir-panel="agregar-paciente" aria-controls="agregar-paciente">Agregar paciente</a>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   {% load planes_panel %}{% aviso_limite_pacientes %}
 

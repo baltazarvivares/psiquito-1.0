@@ -4,6 +4,8 @@
 
 {% block role_badge %}{% include "usuarios/_encabezado_cuenta.html" %}{% endblock %}
 
+{% block sidebar %}{% if es_profesional %}{% include "turnos/_nav_psicologo.html" %}{% endif %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -12,8 +14,6 @@
     </div>
     {% if es_paciente and not es_profesional %}<a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">Volver a Mis turnos</a>{% endif %}
   </div>
-
-  {% if es_profesional %}{% include "turnos/_nav_psicologo.html" %}{% endif %}
 
   <section class="card" aria-labelledby="titulo-legal">
     <h2 class="card__title" id="titulo-legal">Términos y privacidad</h2>

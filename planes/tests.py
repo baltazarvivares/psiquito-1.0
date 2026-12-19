@@ -3148,3 +3148,18 @@ class MotivoVencidoTests(_AjusteMixin, _PlanesMixin, TestCase):
 
     def test_no_vencido_sin_texto(self):
         self.assertEqual(self._estado().texto_vencido, "")
+
+
+class BarraLateralPlanTests(_SuscripcionMixin, TestCase):
+    def test_la_pantalla_de_planes_marca_plan_en_la_barra_lateral(self):
+        self.mocks["obtener_preapproval"].return_value = self._datos_mp("pending")
+        _cotizacion("1234.56")
+        self.client.force_login(self.psicologo)
+        contenido = self.client.get(reverse("planes:planes")).content.decode()
+        self.assertEqual(contenido.count('aria-label="Secciones del panel"'), 1)
+        self.assertLess(contenido.index("data-sidebar"), contenido.index("<main"))
+        self.assertRegex(
+            contenido,
+            r'section-tabs__item--active" aria-current="page">.*?'
+            r'<span class="sidebar__texto">Plan</span>',
+        )

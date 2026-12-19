@@ -7,6 +7,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div>
@@ -14,8 +16,6 @@
       <p class="page-subtitle">Los cobros de Mercado Pago de tus reservas online y sus devoluciones. Solo vos ves estos datos.</p>
     </div>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   {% if not cobra_online and not resumen.total %}
     <div class="alert alert--info" role="status">

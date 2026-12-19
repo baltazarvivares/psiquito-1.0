@@ -6,6 +6,8 @@
   <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
 {% endblock %}
 
+{% block sidebar %}{% include "turnos/_nav_psicologo.html" %}{% endblock %}
+
 {% block content %}
   <p class="admin-volver">
     {% if historia.solo_lectura %}
@@ -20,8 +22,6 @@
       <p class="page-subtitle">Solo vos ves estas notas: ni tu paciente, ni otros profesionales, ni el equipo de Psiquito. Se guardan cifradas.</p>
     </div>
   </div>
-
-  {% include "turnos/_nav_psicologo.html" %}
 
   {% if not configurado %}
     <div class="alert alert--error" role="alert">

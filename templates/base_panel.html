@@ -6,6 +6,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{% block title %}Psiquito{% endblock %}</title>
   <link rel="stylesheet" href="{% static 'css/turnos.css' %}">
+  {# Marca que hay JS antes de pintar: así el menú del celular arranca plegado sin parpadeo. #}
+  <script>document.documentElement.classList.add("js");</script>
 </head>
 <body{% block body_class %}{% endblock %}>
   <a href="#contenido" class="skip-link">Saltar al contenido</a>
@@ -32,6 +34,9 @@
       </div>
     </div>
   </header>
+
+  <div class="app-layout">
+  {% block sidebar %}{% endblock %}
 
   <main class="container" id="contenido" tabindex="-1">
     {% if messages %}
@@ -60,6 +65,7 @@
 
     {% block content %}{% endblock %}
   </main>
+  </div>
 
   {% include "usuarios/_pie_legal.html" %}
 

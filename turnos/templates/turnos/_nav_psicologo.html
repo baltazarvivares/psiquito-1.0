@@ -1,25 +1,46 @@
 {% load pagos_panel %}{% pagos_a_devolver as pagos_por_devolver %}
-<nav class="section-nav" aria-label="Secciones del panel">
-  <div class="section-nav__grupo">
-    <p class="section-nav__titulo" id="nav-grupo-agenda">Agenda</p>
-    <ul class="section-tabs" aria-labelledby="nav-grupo-agenda">
-      <li><a href="{% url 'turnos:agenda' %}" class="section-tabs__item{% if seccion == 'lista' %} section-tabs__item--active{% endif %}"{% if seccion == 'lista' %} aria-current="page"{% endif %}>Inicio</a></li>
-      <li><a href="{% url 'turnos:calendario' %}" class="section-tabs__item{% if seccion == 'calendario' %} section-tabs__item--active{% endif %}"{% if seccion == 'calendario' %} aria-current="page"{% endif %}>Calendario</a></li>
-      <li><a href="{% url 'turnos:pacientes' %}" class="section-tabs__item{% if seccion == 'pacientes' %} section-tabs__item--active{% endif %}"{% if seccion == 'pacientes' %} aria-current="page"{% endif %}>Pacientes</a></li>
-      <li><a href="{% url 'historia:indice' %}" class="section-tabs__item{% if seccion == 'notas' %} section-tabs__item--active{% endif %}"{% if seccion == 'notas' %} aria-current="page"{% endif %}>Notas clínicas</a></li>
-      <li><a href="{% url 'pagos:panel' %}" class="section-tabs__item{% if seccion == 'pagos' %} section-tabs__item--active{% endif %}"{% if seccion == 'pagos' %} aria-current="page"{% endif %}>Pagos{% if pagos_por_devolver %} <span class="section-tabs__contador"><span aria-hidden="true">⚠</span> {{ pagos_por_devolver }}<span class="visually-hidden"> a devolver</span></span>{% endif %}</a></li>
-    </ul>
-  </div>
-  <div class="section-nav__grupo">
-    <p class="section-nav__titulo" id="nav-grupo-configuracion">Configuración</p>
-    <ul class="section-tabs" aria-labelledby="nav-grupo-configuracion">
-      <li><a href="{% url 'turnos:horarios' %}" class="section-tabs__item{% if seccion == 'horarios' %} section-tabs__item--active{% endif %}"{% if seccion == 'horarios' %} aria-current="page"{% endif %}>Horarios</a></li>
-      <li><a href="{% url 'turnos:bloqueos' %}" class="section-tabs__item{% if seccion == 'bloqueos' %} section-tabs__item--active{% endif %}"{% if seccion == 'bloqueos' %} aria-current="page"{% endif %}>Días bloqueados</a></li>
-      <li><a href="{% url 'turnos:series' %}" class="section-tabs__item{% if seccion == 'series' %} section-tabs__item--active{% endif %}"{% if seccion == 'series' %} aria-current="page"{% endif %}>Series de turnos</a></li>
-      <li><a href="{% url 'turnos:perfil' %}" class="section-tabs__item{% if seccion == 'perfil' %} section-tabs__item--active{% endif %}"{% if seccion == 'perfil' %} aria-current="page"{% endif %}>Mi perfil</a></li>
-      <li><a href="{% url 'turnos:analisis' %}" class="section-tabs__item{% if seccion == 'analisis' %} section-tabs__item--active{% endif %}"{% if seccion == 'analisis' %} aria-current="page"{% endif %}>Análisis</a></li>
-      <li><a href="{% url 'pagos:configuracion_cobro' %}" class="section-tabs__item{% if seccion == 'cobro' %} section-tabs__item--active{% endif %}"{% if seccion == 'cobro' %} aria-current="page"{% endif %}>Cobro online</a></li>
-      <li><a href="{% url 'planes:planes' %}" class="section-tabs__item{% if seccion == 'plan' %} section-tabs__item--active{% endif %}"{% if seccion == 'plan' %} aria-current="page"{% endif %}>Plan</a></li>
-    </ul>
-  </div>
-</nav>
+{% url 'turnos:agenda' as url_inicio %}{% url 'turnos:calendario' as url_calendario %}{% url 'turnos:pacientes' as url_pacientes %}{% url 'pagos:panel' as url_pagos %}{% url 'historia:indice' as url_notas %}{% url 'turnos:analisis' as url_analisis %}
+{% url 'turnos:horarios' as url_horarios %}{% url 'turnos:bloqueos' as url_bloqueos %}{% url 'turnos:series' as url_series %}{% url 'pagos:configuracion_cobro' as url_cobro %}{% url 'planes:planes' as url_plan %}{% url 'turnos:perfil' as url_perfil %}
+{# Barra lateral del psicólogo. En PC queda fija a la izquierda; en celular y tablet #}
+{# se pliega detrás del botón "Menú" (turnos.js). Sin JS se ve siempre desplegada. #}
+<div class="sidebar" data-sidebar>
+  <button type="button" class="sidebar__toggle" aria-expanded="false" aria-controls="menu-panel" data-sidebar-toggle hidden>
+    <span class="sidebar__toggle-icono" aria-hidden="true">
+      <svg class="sidebar__toggle-abrir" viewBox="0 0 24 24" width="24" height="24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      <svg class="sidebar__toggle-cerrar" viewBox="0 0 24 24" width="24" height="24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </span>
+    <span class="sidebar__toggle-texto">Menú</span>
+    <span class="sidebar__toggle-actual" data-sidebar-actual></span>
+  </button>
+
+  <nav id="menu-panel" class="sidebar__panel section-nav" aria-label="Secciones del panel">
+    <a href="{% url 'turnos:crear_turno' %}?next={{ request.get_full_path|urlencode }}" class="btn btn-primary sidebar__cta">
+      <svg class="sidebar__icono" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      Agendar turno
+    </a>
+
+    <div class="section-nav__grupo">
+      <p class="section-nav__titulo" id="nav-grupo-agenda">Día a día</p>
+      <ul class="section-tabs" aria-labelledby="nav-grupo-agenda">
+        {% include "turnos/_nav_item.html" with url=url_inicio clave="lista" texto="Inicio" icono="inicio" %}
+        {% include "turnos/_nav_item.html" with url=url_calendario clave="calendario" texto="Calendario" icono="calendario" %}
+        {% include "turnos/_nav_item.html" with url=url_pacientes clave="pacientes" texto="Pacientes" icono="pacientes" %}
+        {% include "turnos/_nav_item.html" with url=url_notas clave="notas" texto="Notas clínicas" icono="notas" %}
+        {% include "turnos/_nav_item.html" with url=url_pagos clave="pagos" texto="Pagos" icono="pagos" contador=pagos_por_devolver %}
+        {% include "turnos/_nav_item.html" with url=url_analisis clave="analisis" texto="Análisis" icono="analisis" %}
+      </ul>
+    </div>
+
+    <div class="section-nav__grupo">
+      <p class="section-nav__titulo" id="nav-grupo-configuracion">Configuración</p>
+      <ul class="section-tabs" aria-labelledby="nav-grupo-configuracion">
+        {% include "turnos/_nav_item.html" with url=url_horarios clave="horarios" texto="Horarios" icono="horarios" %}
+        {% include "turnos/_nav_item.html" with url=url_bloqueos clave="bloqueos" texto="Días bloqueados" icono="bloqueos" %}
+        {% include "turnos/_nav_item.html" with url=url_series clave="series" texto="Series de turnos" icono="series" %}
+        {% include "turnos/_nav_item.html" with url=url_cobro clave="cobro" texto="Cobro online" icono="cobro" %}
+        {% include "turnos/_nav_item.html" with url=url_plan clave="plan" texto="Plan" icono="plan" %}
+        {% include "turnos/_nav_item.html" with url=url_perfil clave="perfil" texto="Mi perfil" icono="perfil" %}
+      </ul>
+    </div>
+  </nav>
+</div>

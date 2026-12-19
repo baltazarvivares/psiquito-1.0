@@ -666,6 +666,16 @@ class ExportacionTests(TestCase):
             self.assertContains(response, "Descargar mis datos")
             self.assertContains(response, reverse("usuarios:baja_cuenta"))
 
+    def test_mi_cuenta_barra_lateral_solo_para_el_profesional(self):
+        self.client.force_login(self.psicologo)
+        contenido = self.client.get(reverse("usuarios:mi_cuenta")).content.decode()
+        self.assertEqual(contenido.count('aria-label="Secciones del panel"'), 1)
+        self.assertLess(contenido.index("data-sidebar"), contenido.index("<main"))
+        self.client.force_login(self.paciente)
+        response = self.client.get(reverse("usuarios:mi_cuenta"))
+        self.assertNotContains(response, "data-sidebar")
+        self.assertNotContains(response, 'aria-label="Secciones del panel"')
+
 
 # --- Baja del paciente ---
 
