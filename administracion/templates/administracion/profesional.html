@@ -14,6 +14,13 @@
     </div>
   </div>
 
+  {% if psicologo.dado_de_baja_en %}
+    <div class="alert alert--aviso admin-aviso-mp" role="status">
+      <span class="alert__icono" aria-hidden="true">ℹ</span>
+      <span><strong>Cuenta dada de baja</strong> el {{ psicologo.dado_de_baja_en|date:"d/m/Y H:i" }} hs. Sus datos personales se anonimizaron y no puede ingresar; sus turnos y pagos pasados se conservan. Las acciones del plan ya no aplican.</span>
+    </div>
+  {% endif %}
+
   {% if suscripcion_vigente %}
     <div class="alert alert--aviso admin-aviso-mp" role="status">
       <span class="alert__icono" aria-hidden="true">ℹ</span>
@@ -73,6 +80,7 @@
     </div>
   {% endif %}
 
+  {% if not psicologo.dado_de_baja_en %}
   <section class="card" aria-labelledby="titulo-acciones">
     <div class="card__header">
       <h2 class="card__title" id="titulo-acciones">Acciones</h2>
@@ -260,8 +268,26 @@
           <p class="admin-accion__ayuda">No aplica: ya tiene el límite global.</p>
         {% endif %}
       </section>
+
+      {% comment %}
+        Los impedimentos no se calculan al mostrar la ficha: mirarían turnos y
+        pacientes, y la ficha solo lee cantidades. Se revisan al enviar.
+      {% endcomment %}
+      <section class="admin-accion admin-accion--quitar" id="accion-dar-de-baja" aria-labelledby="titulo-dar-de-baja">
+        <h3 class="admin-accion__titulo" id="titulo-dar-de-baja">Dar de baja la cuenta</h3>
+          <p class="admin-accion__ayuda">Para un pedido de baja que llegó por mail. Borra sus datos personales, desvincula Mercado Pago{% if suscripcion_vigente %}, cancela su suscripción Pro{% endif %} y bloquea el acceso. No se puede deshacer. Si tiene turnos próximos, pagos en curso u otro impedimento, te mostramos los motivos y no se hace nada.</p>
+          <form method="post" action="{% url 'administracion:dar_de_baja' psicologo.pk %}" novalidate>
+            {% csrf_token %}
+            {% if volver_filtros %}<input type="hidden" name="volver" value="{{ volver_filtros }}">{% endif %}
+            {% include "administracion/_confirmar.html" with field=dar_de_baja_form.confirmar id="dar-de-baja-confirmar" %}
+            <div class="form-actions admin-accion__botones">
+              <button type="submit" class="btn btn-danger">Dar de baja la cuenta</button>
+            </div>
+          </form>
+      </section>
     </div>
   </section>
+  {% endif %}
 
   <section class="card" aria-labelledby="titulo-suscripciones">
     <div class="card__header">

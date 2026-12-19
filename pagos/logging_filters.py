@@ -3,7 +3,7 @@
 Se engancha en el handler del logger "pagos" (ver LOGGING en settings.py):
 reemplaza por "[oculto]" el MP_WEBHOOK_SECRET, el MP_CLIENT_SECRET, el
 MP_PSIQUITO_ACCESS_TOKEN y las
-claves de MP_TOKENS_CLAVE configurados y, por las dudas, cualquier cosa con
+claves de MP_TOKENS_CLAVE (y de NOTAS_CLAVE) configurados y, por las dudas, cualquier cosa con
 pinta de credencial de MP (los access tokens ``TEST-...`` / ``APP_USR-...``
 largos de cada profesional, y los refresh tokens ``TG-...``).
 """
@@ -32,6 +32,8 @@ def ocultar_secretos(texto):
             for nombre in ("MP_WEBHOOK_SECRET", "MP_CLIENT_SECRET", "MP_PSIQUITO_ACCESS_TOKEN")
         ]
         secretos.extend(getattr(settings, "MP_TOKENS_CLAVES", None) or ())
+        # Las claves de las notas clínicas (NOTAS_CLAVE), por las dudas.
+        secretos.extend(getattr(settings, "NOTAS_FERNET_KEYS", None) or ())
         for secreto in secretos:
             if secreto:
                 texto = texto.replace(secreto, OCULTO)

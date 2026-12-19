@@ -4001,3 +4001,254 @@ form fieldset.field legend {
     flex: 1 1 auto;
   }
 }
+
+/* ==========================================================================
+   Legal y privacidad: casilla de aceptación, pie con los textos legales,
+   páginas /privacidad/ y /terminos/, "Mi cuenta" y la baja.
+   ========================================================================== */
+
+/* Casilla de aceptación: la etiqueta entera es zona de toque (44px) y el
+   texto puede ocupar varias líneas (por eso arriba y no centrado). */
+.aceptar-legal {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--esp-3);
+  min-height: var(--toque-min);
+  padding: var(--esp-2) 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aceptar-legal input[type="checkbox"] {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--primario);
+}
+
+.aceptar-legal a {
+  font-weight: 600;
+}
+
+.campo-aceptacion {
+  margin-top: var(--esp-3);
+}
+
+/* Pie de todas las páginas. */
+.pie-legal {
+  width: 100%;
+  margin-top: var(--esp-6);
+  padding: var(--esp-4);
+  border-top: 1px solid var(--borde);
+  text-align: center;
+}
+
+.pie-legal__links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--esp-1) var(--esp-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pie-legal__links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  color: var(--texto-secundario);
+  font-size: var(--texto-sm);
+}
+
+/* Textos legales: renglón cómodo de leer. */
+.texto-legal {
+  line-height: 1.6;
+}
+
+.texto-legal h2 {
+  margin: var(--esp-6) 0 var(--esp-3);
+  font-size: var(--texto-md);
+}
+
+.texto-legal h3 {
+  margin: var(--esp-5) 0 var(--esp-2);
+  font-size: var(--texto-base);
+}
+
+.texto-legal ul,
+.texto-legal ol {
+  padding-left: var(--esp-5);
+}
+
+.texto-legal li + li {
+  margin-top: var(--esp-2);
+}
+
+.texto-legal__indice {
+  margin-top: var(--esp-5);
+  padding: var(--esp-4) var(--esp-5);
+  background: var(--superficie-suave);
+  border-radius: var(--radio-md);
+}
+
+.texto-legal__indice h2 {
+  margin-top: 0;
+}
+
+.texto-legal__indice a {
+  display: inline-block;
+  min-height: var(--toque-min);
+  padding: var(--esp-2) 0;
+}
+
+.texto-legal__datos {
+  margin: var(--esp-3) 0;
+}
+
+.texto-legal__datos dd {
+  overflow-wrap: anywhere;
+}
+
+/* El texto que exige la Disposición 10/2008, bien visible. */
+.texto-legal__aviso-aaip,
+.texto-legal__destacado {
+  padding: var(--esp-4);
+  border-left: var(--borde-acento) solid var(--primario);
+  background: var(--primario-suave);
+  border-radius: var(--radio-sm);
+}
+
+.texto-legal__destacado {
+  border-left-color: var(--estado-pendiente);
+  background: var(--estado-pendiente-fondo);
+  color: var(--texto);
+}
+
+.lista-documentos {
+  padding-left: var(--esp-5);
+}
+
+.lista-documentos a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  font-weight: 600;
+}
+
+/* Acción irreversible (dar de baja la cuenta). */
+.card--peligro {
+  border-left: var(--borde-acento) solid var(--peligro);
+}
+
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-4);
+}
+
+.form-stack .form-actions {
+  flex-wrap: wrap;
+}
+
+/* ---------- Notas clínicas (historia/paciente.html) ---------- */
+
+.notas-clinicas {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.nota-clinica {
+  padding: var(--esp-4) 0;
+  border-bottom: 1px solid var(--borde);
+}
+
+.nota-clinica:last-child {
+  border-bottom: none;
+}
+
+.nota-clinica--editable {
+  border-left: var(--borde-acento) solid var(--primario);
+  padding-left: var(--esp-4);
+}
+
+.nota-clinica__titulo {
+  margin: 0 0 var(--esp-1);
+  font-size: var(--texto-md);
+}
+
+.nota-clinica__meta {
+  margin: 0 0 var(--esp-3);
+  font-size: var(--texto-sm);
+  color: var(--texto-secundario);
+}
+
+.nota-clinica__estado {
+  font-weight: 600;
+  color: var(--texto);
+}
+
+/* El texto se muestra tal como se escribió (saltos de línea incluidos). */
+.nota-clinica__texto {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--texto-base);
+  line-height: 1.6;
+}
+
+.nota-clinica__texto--ilegible {
+  color: var(--peligro);
+  font-style: italic;
+}
+
+.nota-clinica__agregados {
+  list-style: none;
+  margin: var(--esp-4) 0 0;
+  padding: 0 0 0 var(--esp-4);
+  border-left: var(--borde-grueso) solid var(--borde);
+}
+
+.nota-clinica__agregado + .nota-clinica__agregado {
+  margin-top: var(--esp-4);
+}
+
+.nota-clinica__acciones {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--esp-3);
+  margin-top: var(--esp-4);
+}
+
+.nota-clinica__detalle {
+  margin-top: var(--esp-4);
+  flex: 1 1 320px;
+}
+
+.nota-clinica__acciones .nota-clinica__detalle {
+  margin-top: 0;
+}
+
+.nota-clinica__detalle > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  font-weight: 600;
+  color: var(--primario);
+  cursor: pointer;
+}
+
+.nota-clinica__detalle > summary:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.nota-clinica textarea,
+#nueva-nota textarea {
+  width: 100%;
+  min-height: 12em;
+  font: inherit;
+  line-height: 1.5;
+}

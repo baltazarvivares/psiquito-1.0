@@ -15,6 +15,8 @@ from django.db import transaction
 from django.template.loader import render_to_string
 from django.utils import translation
 
+from turnos.models import es_email_de_baja
+
 logger = logging.getLogger("planes")
 
 AVISO_PRO_ACTIVADO = "pro_activado"
@@ -35,6 +37,8 @@ def url_pantalla_planes():
 
 
 def _enviar(aviso, contexto, destinatario):
+    if not destinatario or es_email_de_baja(destinatario):
+        return  # Cuenta dada de baja: nunca se le escribe.
     with translation.override(settings.LANGUAGE_CODE):
         texto = render_to_string(f"planes/emails/{aviso}.txt", contexto)
     mensaje = EmailMultiAlternatives(

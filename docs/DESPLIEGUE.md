@@ -561,11 +561,28 @@ Generá los secretos **en el servidor** (no los copies de desarrollo):
 sudo -u psiquito /srv/psiquito/venv/bin/python -c "from django.core.management.utils import get_random_secret_key as g; print(g())"
 # MP_TOKENS_CLAVE (nueva para producción: NO la de prueba)
 sudo -u psiquito /srv/psiquito/venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+# NOTAS_CLAVE (otra distinta: cifra las notas clínicas)
+sudo -u psiquito /srv/psiquito/venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
 Guardá `MP_TOKENS_CLAVE` también en un gestor de contraseñas: si se pierde,
 todos los profesionales tienen que volver a vincular su cuenta de Mercado
 Pago.
+
+**`NOTAS_CLAVE` es todavía más crítica: si se pierde, se pierden todas las
+notas clínicas** (son historia clínica que hay que conservar 10 años y no
+hay forma de recuperarlas sin la clave). Respaldala **aparte de los backups
+de la base**: en un gestor de contraseñas y en una segunda copia offline
+(p. ej. impresa en un lugar seguro). **No** la guardes en el bucket S3 de
+backups ni junto a los dumps: quien tenga un backup y la clave puede leer
+las notas. Tiene que ser distinta de `MP_TOKENS_CLAVE` (si repite una, la
+app no arranca). Sin ella, con `DEBUG=false`, la app no arranca. Para
+rotarla: clave nueva adelante (`nueva,vieja`), reiniciar,
+`recifrar_notas_clinicas --dry-run`, `recifrar_notas_clinicas` y sacar la
+vieja cuando el `--dry-run` informe 0 pendientes (docs/PRIVACIDAD.md,
+sección 6). Si restaurás un backup viejo, necesitás la clave (o las claves)
+con que estaban cifradas las notas en ese momento: no saques una clave
+vieja del gestor hasta que venzan los backups cifrados con ella.
 
 Creá el archivo con permisos 600 y editalo:
 
@@ -621,6 +638,12 @@ MP_TOKENS_CLAVE=LA-GENERADA
 MP_PSIQUITO_ACCESS_TOKEN=
 MP_STATEMENT_DESCRIPTOR=PSIQUITO
 
+# --- Notas clínicas (obligatoria; docs/PRIVACIDAD.md, sección 6) ---
+# Respaldala aparte de los backups de la base (ver arriba).
+NOTAS_CLAVE=LA-GENERADA
+# Horas para editar o borrar una nota (opcional; default 24).
+# NOTAS_EDICION_HORAS=24
+
 # --- Planes (opcionales: estos son los defaults) ---
 PLAN_GRATIS_COMISION_PORCENTAJE=3
 PLAN_PRO_COMISION_PORCENTAJE=0
@@ -630,6 +653,14 @@ PLAN_PRO_DOLAR_CASA=oficial
 
 # --- Panel del administrador (docs/ADMIN.md) ---
 ADMIN_EMAIL=tu-mail-de-admin@ejemplo.com
+
+# --- Textos legales (docs/PRIVACIDAD.md) ---
+# Responsable de los datos en /privacidad/ y /terminos/. Si falta alguno,
+# las páginas muestran "[completar]" y al arrancar se avisa en el log.
+LEGAL_RESPONSABLE_NOMBRE=Nombre y apellido o razón social
+LEGAL_RESPONSABLE_CUIT=20-12345678-9
+LEGAL_RESPONSABLE_DOMICILIO=Calle 123, Ciudad, Provincia
+LEGAL_CONTACTO_EMAIL=privacidad@tu-dominio.com.ar
 ```
 
 Notas:
@@ -939,6 +970,7 @@ con el motivo de cada horario. Resumen (hora del servidor, Argentina):
 | 2:15 | `extender_series` |
 | 3:00 | `actualizar_cotizacion_dolar` y después `ajustar_suscripciones` |
 | 4:00 | `renovar_tokens_mp` |
+| 4:30 | `clearsessions` (borra las sesiones vencidas; ver docs/PRIVACIDAD.md) |
 | 5:15 | backup de la base a S3 (paso 13) |
 | Manual | `recifrar_tokens_mp` (solo al rotar `MP_TOKENS_CLAVE`; está comentado) |
 
@@ -985,7 +1017,8 @@ fallan (lo dicen en su log: "no se puede abrir el lock"; se arregla con
 `sudo rm /run/lock/psiquito-<comando>.lock`).
 
 Las tareas escriben solo ids y conteos (ningún nombre, mail ni horario de
-pacientes). Los logs se rotan cada semana y se guardan 4 (un mes; ver 15.1).
+pacientes). Los logs se rotan cada semana y se guardan 2 (hasta dos semanas;
+ver 15.1).
 
 ---
 
@@ -1183,13 +1216,17 @@ contexto): se guarda lo mínimo y poco tiempo.
 |---|---|---|
 | `/var/log/nginx/psiquito.access.log` | IP, fecha, método, **ruta sin tokens** (los tramos de token de `pagos/pagar/`, `reserva/.../verificar/`, `turno/.../respuesta/` y `recuperar-contrasena/confirmar/` se reemplazan por `<token>`, `<uuid>`, `<id>`), **sin query string**, código, tamaño, duración y navegador. Sin Referer. | 14 días |
 | `/var/log/nginx/psiquito.error.log` | Errores de nginx. **Puede** llevar la URL completa (p. ej. en un 502 anota el pedido). | 14 días |
-| journal de `gunicorn-psiquito` | Errores de gunicorn y advertencias de la app. Sin accesos (gunicorn corre sin `--access-logfile`). | la del journal (por tamaño) |
-| `/var/log/psiquito/*.log` | Tareas programadas: ids, conteos, fecha y código de salida. | 4 semanas (`deploy/logrotate/psiquito`) |
+| journal de `gunicorn-psiquito` | Errores de gunicorn y advertencias de la app. Sin accesos (gunicorn corre sin `--access-logfile`). | 2 semanas (`MaxRetentionSec=2week`, abajo) |
+| `/var/log/psiquito/*.log` | Tareas programadas: ids, conteos, fecha y código de salida. | 2 semanas (`deploy/logrotate/psiquito`: `weekly`, `rotate 1`: la semana en curso más una) |
 | Mail de errores 500 | Ver la nota de `ADMINS` en 7.3. | lo que guardes en tu casilla |
 
+La política de privacidad dice que estos registros se guardan **hasta dos
+semanas**: mantené todo en ese tope (o menos) y, si lo cambiás, cambiá
+también el texto (`usuarios/templates/usuarios/privacidad.html`).
+
 Los logs de nginx los rota el paquete de Ubuntu (`/etc/logrotate.d/nginx`:
-`daily` y `rotate 14`, comprimidos). Confirmalo y, si querés guardarlos
-menos (p. ej. 7 días):
+`daily` y `rotate 14`, comprimidos = dos semanas). Confirmalo y, si querés
+guardarlos menos (p. ej. 7 días):
 
 ```bash
 cat /etc/logrotate.d/nginx
@@ -1198,9 +1235,16 @@ sudo logrotate --debug /etc/logrotate.d/nginx    # en seco
 ```
 
 (Una actualización de nginx puede preguntar si conservás el archivo
-modificado: respondé que sí.) Para el journal: `sudo journalctl
---disk-usage`; para acotarlo por tiempo, `MaxRetentionSec=1month` en
-`/etc/systemd/journald.conf` y `sudo systemctl restart systemd-journald`.
+modificado: respondé que sí.) El journal de Ubuntu se acota solo por
+tamaño: acotalo también por tiempo (paso obligatorio, para cumplir las dos
+semanas):
+
+```bash
+sudo sed -i 's/^#\?MaxRetentionSec=.*/MaxRetentionSec=2week/' /etc/systemd/journald.conf
+grep MaxRetentionSec /etc/systemd/journald.conf   # tiene que decir 2week
+sudo systemctl restart systemd-journald
+sudo journalctl --disk-usage
+```
 
 ---
 
@@ -1218,6 +1262,10 @@ Seguridad del servidor:
       ni CREATEDB.
 - [ ] `.env` con permisos 600, secretos generados en el servidor y
       `MP_TOKENS_CLAVE` guardada en un gestor de contraseñas.
+- [ ] `NOTAS_CLAVE` generada en el servidor, distinta de `MP_TOKENS_CLAVE`,
+      respaldada en un gestor de contraseñas **y** en una copia offline,
+      **fuera** del bucket de backups (sin ella se pierden las notas
+      clínicas).
 - [ ] Bucket sin acceso público, con versionado, cifrado, ciclo de vida y
       política de solo https.
 
@@ -1237,6 +1285,9 @@ Aplicación:
 - [ ] Alarmas de CloudWatch creadas y suscripción de SNS confirmada.
 - [ ] Toda la checklist de Mercado Pago:
       [PAGOS.md, sección 7](PAGOS.md#7-pasaje-a-producción).
+- [ ] Variables `LEGAL_*` completas: `/privacidad/` y `/terminos/` sin
+      `[completar]` y sin el aviso `DatosLegalesIncompletosWarning` en el log.
+- [ ] **Obligatorio antes de lanzar: inscribir la base en el Registro Nacional de Bases de Datos de la AAIP** (Ley 25.326, art. 21). Ya no es "si corresponde": Psiquito guarda notas clínicas, que son datos de salud (dato sensible, arts. 2 y 7). Hacerlo con la consulta al abogado, que además revise si los turnos (quién se atiende con un psicólogo y con qué frecuencia) cuentan como dato sensible, el rol de encargado de tratamiento para las notas clínicas (art. 25) y los textos de /privacidad/ y /terminos/.
 
 ---
 

@@ -52,6 +52,11 @@ PSIQUITO_BACKUP_BUCKET=TU-BUCKET
 # Renovación de los tokens de Mercado Pago de los profesionales.
 0 4 * * * psiquito bash "$TAREA" renovar_tokens_mp
 
+# Sesiones vencidas: borra las filas de django_session que ya expiraron
+# (las de las cuentas dadas de baja dejan de servir al instante, pero la
+# fila queda hasta que vence; ver docs/PRIVACIDAD.md).
+30 4 * * * psiquito bash "$TAREA" clearsessions
+
 # Backup de la base a S3 (corre como psiquito: pg_dump entra por el socket
 # local con autenticación peer, sin contraseña).
 15 5 * * * psiquito bash /srv/psiquito/app/deploy/backup/backup_db.sh >> /var/log/psiquito/backup_db.log 2>&1

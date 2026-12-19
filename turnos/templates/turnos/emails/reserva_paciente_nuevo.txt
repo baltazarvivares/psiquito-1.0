@@ -23,5 +23,7 @@ Gestionar mi turno (cancelarlo o cambiar el horario), una vez creada tu contrase
 
 Si no reservaste este turno, ignorá este mail o avisale al profesional.
 
+Cómo cuidamos tus datos: {{ url_privacidad }}
+
 Psiquito
 {% endautoescape %}

@@ -9,12 +9,14 @@ from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.forms import (
     AuthenticationForm,
     PasswordResetForm,
+    SetPasswordForm,
     UserCreationForm,
 )
 from django.views.decorators.debug import sensitive_variables
 
 from turnos.forms import MENSAJE_MATRICULA_INVALIDA
 from turnos.models import (
+    SUFIJO_EMAIL_BAJA,
     Psicologo,
     clave_matricula,
     normalizar_dni,
@@ -23,8 +25,27 @@ from turnos.models import (
 )
 from turnos.services import username_para_email
 
+from .legal import acepto_vigentes, registrar_aceptacion
+from .models import AceptacionLegal
+
 
 MENSAJE_LOGIN_INVALIDO = "Email o contraseña incorrectos."
+MENSAJE_ACEPTAR_LEGAL = (
+    "Para seguir, marcá la casilla de aceptación de los términos y la política de privacidad."
+)
+
+
+def campo_aceptacion_legal():
+    """Mandatory, never pre-checked checkbox: accept the terms and the privacy policy.
+
+    The label with the links is in the templates
+    (``usuarios/_aceptar_legal.html``).
+    """
+    return forms.BooleanField(
+        required=True,
+        label="Leí y acepto los términos y condiciones y la política de privacidad.",
+        error_messages={"required": MENSAJE_ACEPTAR_LEGAL},
+    )
 
 
 class EmailAuthenticationForm(AuthenticationForm):
@@ -103,6 +124,7 @@ class RegisterForm(UserCreationForm):
         )
     )
     matricula = forms.CharField(required=True, max_length=50)
+    acepta_legal = campo_aceptacion_legal()
 
     class Meta(UserCreationForm.Meta):
         model = get_user_model()
@@ -173,9 +195,10 @@ class RecuperarContrasenaForm(PasswordResetForm):
         return normalizar_email(self.cleaned_data["email"])
 
     def get_users(self, email):
+        # Nunca a una cuenta dada de baja (inactiva y con mail de baja).
         return get_user_model()._default_manager.filter(
-            email__iexact=email, is_active=True
-        )
+            email__iexact=email, is_active=True, dado_de_baja_en__isnull=True
+        ).exclude(email__iendswith=SUFIJO_EMAIL_BAJA)
 
     def save(self, *args, **kwargs):
         sitio = urlsplit(settings.SITE_URL)
@@ -186,3 +209,97 @@ class RecuperarContrasenaForm(PasswordResetForm):
             "site_url": settings.SITE_URL.rstrip("/"),
         }
         return super().save(*args, **kwargs)
+
+
+class AceptarLegalForm(forms.Form):
+    """Only the acceptance checkbox (public booking, new version of the texts)."""
+
+    acepta_legal = campo_aceptacion_legal()
+
+
+class DefinirContrasenaForm(SetPasswordForm):
+    """Set the password from the emailed link; asks for the acceptance when it applies.
+
+    An account created by a professional ("Agregar paciente", a booking
+    with a new patient) starts without a usable password and never accepted
+    the texts: defining the password from the invitation is where it signs
+    up, so the checkbox is mandatory there (``pide_aceptacion``). For an
+    account that already had a password (a forgotten one) or already
+    accepted the current versions, no checkbox (the middleware asks for a
+    new version after logging in).
+    """
+
+    def __init__(self, user, *args, **kwargs):
+        super().__init__(user, *args, **kwargs)
+        self.pide_aceptacion = not user.has_usable_password() and not acepto_vigentes(user)
+        if self.pide_aceptacion:
+            self.fields["acepta_legal"] = campo_aceptacion_legal()
+
+    def save(self, commit=True):
+        user = super().save(commit=commit)
+        if commit and self.pide_aceptacion:
+            registrar_aceptacion(user, AceptacionLegal.ORIGEN_INVITACION)
+        return user
+
+
+TEXTO_CONFIRMAR_BAJA = (
+    "Entiendo que la baja es definitiva: mis datos personales se borran y no voy a "
+    "poder volver a entrar con esta cuenta."
+)
+
+
+TEXTO_CONFIRMAR_BORRADO_NOTAS = "Entiendo que se borran todas mis notas clínicas."
+MENSAJE_CONFIRMAR_BORRADO_NOTAS = (
+    "Para dar de baja la cuenta, marcá la casilla que confirma que entendés que se "
+    "borran todas tus notas clínicas."
+)
+
+
+MENSAJE_INTENTOS_BAJA_AGOTADOS = (
+    "Escribiste mal la contraseña demasiadas veces. Por seguridad, esperá una hora "
+    "y volvé a intentarlo."
+)
+
+
+class ConfirmarBajaForm(forms.Form):
+    """Closing the account: the current password again and an explicit confirmation."""
+
+    password = forms.CharField(
+        label="Tu contraseña",
+        strip=False,
+        widget=forms.PasswordInput(attrs={"autocomplete": "current-password"}),
+        error_messages={"required": "Escribí tu contraseña para confirmar la baja."},
+    )
+    confirmar = forms.BooleanField(
+        label=TEXTO_CONFIRMAR_BAJA,
+        error_messages={"required": "Para dar de baja la cuenta, marcá la casilla de confirmación."},
+    )
+
+    confirmar_notas = forms.BooleanField(
+        label=TEXTO_CONFIRMAR_BORRADO_NOTAS,
+        required=False,
+        error_messages={"required": MENSAJE_CONFIRMAR_BORRADO_NOTAS},
+    )
+
+    def __init__(
+        self, *args, usuario=None, intentos_agotados=False, con_notas=False, **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        self.usuario = usuario
+        # Límite de contraseñas incorrectas (``usuarios.bajas``): ni se prueba.
+        self.intentos_agotados = intentos_agotados
+        # Profesional con notas clínicas: la casilla de que se borran es
+        # obligatoria (``bajas.dar_de_baja`` lo vuelve a exigir bajo el lock).
+        self.con_notas = con_notas
+        self.fields["confirmar_notas"].required = con_notas
+
+    @sensitive_variables("password")
+    def clean_password(self):
+        password = self.cleaned_data["password"]
+        if self.intentos_agotados:
+            raise forms.ValidationError(MENSAJE_INTENTOS_BAJA_AGOTADOS, code="intentos_agotados")
+        if not self.usuario.check_password(password):
+            raise forms.ValidationError(
+                "La contraseña no es correcta.", code="contrasena_incorrecta"
+            )
+        return password

@@ -93,6 +93,24 @@ def generar_slug_psicologo(psicologo):
     return slug_disponible(base, excluir_pk=psicologo.pk)
 
 
+# Dominio de los mails que reemplazan al de una cuenta dada de baja
+# (``usuarios.bajas.email_de_baja``). Sin punto: no es un mail válido para los
+# formularios, así que nadie puede registrarse con él. Nunca se le manda nada
+# (``es_email_de_baja``, usado por cada punto de envío de mails).
+DOMINIO_BAJA = "invalid"
+SUFIJO_EMAIL_BAJA = f"@{DOMINIO_BAJA}"
+
+
+def es_email_de_baja(email):
+    """Whether ``email`` is the placeholder of a closed account (never emailed)."""
+    return (email or "").strip().lower().endswith(SUFIJO_EMAIL_BAJA)
+
+
+def destinatarios_validos(destinatarios):
+    """``destinatarios`` without the placeholders of closed accounts (nor empty ones)."""
+    return [d for d in destinatarios if d and not es_email_de_baja(d)]
+
+
 class Persona(AbstractUser):
     """Shared authentication identity for patients and psychologists."""
 
@@ -104,6 +122,12 @@ class Persona(AbstractUser):
     dni = models.CharField(max_length=20, unique=True, null=True, blank=True)
     genero = models.CharField(max_length=20, blank=True)
     telefono = models.CharField(max_length=20)
+    # Baja de la cuenta (usuarios.bajas): sus datos personales se anonimizaron
+    # y el acceso quedó bloqueado. Sus turnos y pagos se conservan.
+    dado_de_baja_en = models.DateTimeField(null=True, blank=True, editable=False)
+
+    # Cómo se muestra una cuenta dada de baja (Paciente y Psicologo tienen el suyo).
+    TEXTO_DADO_DE_BAJA = "Cuenta dada de baja"
 
     class Meta(AbstractUser.Meta):
         constraints = [
@@ -127,7 +151,13 @@ class Persona(AbstractUser):
         super().save(*args, **kwargs)
 
     def __str__(self):
-        """Return the person's full name or username as a fallback."""
+        """Return the person's full name or username as a fallback.
+
+        A closed account (baja) shows ``TEXTO_DADO_DE_BAJA`` ("Paciente dado
+        de baja", "Profesional dado de baja"): its data was anonymized.
+        """
+        if self.dado_de_baja_en is not None:
+            return self.TEXTO_DADO_DE_BAJA
         full_name = f"{self.first_name} {self.last_name}".strip()
         return full_name or self.username
 
@@ -157,6 +187,8 @@ class Paciente(Persona):
     aporte = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )  # lo que la obra social le paga al profesional
+
+    TEXTO_DADO_DE_BAJA = "Paciente dado de baja"
 
 
 class Psicologo(Persona):
@@ -191,6 +223,8 @@ class Psicologo(Persona):
         default=24,
         validators=[MaxValueValidator(HORAS_LIMITE_CAMBIOS_MAX)],
     )
+
+    TEXTO_DADO_DE_BAJA = "Profesional dado de baja"
 
     class Meta:
         # Mismos nombres que heredaba sin Meta propio (de AbstractUser).
@@ -331,6 +365,16 @@ class FichaPaciente(models.Model):
     # profesional ("Agregar paciente", "Reenviar invitación", "Corregir el
     # mail"): para la espera mínima entre reenvíos.
     invitacion_enviada_en = models.DateTimeField(null=True, blank=True)
+    # Paciente que dio de baja su cuenta con notas clínicas de este
+    # profesional (historia.services.conservar_historias_del_paciente): la
+    # ficha no se borra (Ley 26.529, art. 18: la historia clínica se conserva)
+    # y guarda cómo se identificaba al paciente ANTES de anonimizar su cuenta.
+    # Vacíos mientras el paciente tenga su cuenta.
+    baja_nombre = models.CharField(max_length=150, blank=True, editable=False)
+    baja_apellido = models.CharField(max_length=150, blank=True, editable=False)
+    baja_dni = models.CharField(max_length=20, blank=True, editable=False)
+    baja_fecha_nacimiento = models.DateField(null=True, blank=True, editable=False)
+    paciente_dado_de_baja_en = models.DateTimeField(null=True, blank=True, editable=False)
 
     class Meta:
         constraints = [
@@ -339,6 +383,30 @@ class FichaPaciente(models.Model):
                 name="ficha_paciente_unica_por_psicologo",
             ),
         ]
+
+    @property
+    def paciente_dado_de_baja(self):
+        """Whether the patient closed their account (the file is read-only history)."""
+        return self.paciente_dado_de_baja_en is not None
+
+    def nombre_paciente(self):
+        """How the professional identifies the patient (snapshot after a baja)."""
+        if self.paciente_dado_de_baja:
+            nombre = f"{self.baja_nombre} {self.baja_apellido}".strip()
+            return nombre or Paciente.TEXTO_DADO_DE_BAJA
+        return str(self.paciente)
+
+    def dni_paciente(self):
+        """The patient's DNI (snapshot after a baja), or ``""``."""
+        if self.paciente_dado_de_baja:
+            return self.baja_dni
+        return self.paciente.dni or ""
+
+    def fecha_nacimiento_paciente(self):
+        """The patient's birth date (snapshot after a baja), or ``None``."""
+        if self.paciente_dado_de_baja:
+            return self.baja_fecha_nacimiento
+        return self.paciente.fechaNacimiento
 
     def clean(self):
         """The health insurance must be one of the same psychologist's."""
@@ -753,6 +821,12 @@ class Turno(models.Model):
     # Clave del límite por IP (services.clave_ip_reserva): la IPv4 tal cual
     # o la red /64 de una IPv6 ("2001:db8:1:2::/64").
     reserva_ip = models.CharField(max_length=45, null=True, blank=True)
+    # Versiones de la política de privacidad y de los términos que aceptó
+    # quien reservó sin sesión (casilla obligatoria del paso 3). Si al
+    # confirmar se crea su cuenta, quedan como su primera AceptacionLegal.
+    # Se vacían al confirmar, como el resto de los datos de la reserva.
+    reserva_version_privacidad = models.CharField(max_length=20, blank=True)
+    reserva_version_terminos = models.CharField(max_length=20, blank=True)
     # Una reserva pendiente de pago que nunca llegó a ser turno: venció sin
     # pago o la canceló el paciente antes de pagar. Queda "cancelado" (libera
     # el horario) pero no se puede borrar porque tiene pagos (PROTECT), así

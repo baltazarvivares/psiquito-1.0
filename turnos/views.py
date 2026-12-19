@@ -26,6 +26,8 @@ from planes.services import (
     mensaje_limite_pacientes,
     puede_agregar_paciente,
 )
+from usuarios.forms import AceptarLegalForm
+from usuarios.legal import versiones_vigentes
 
 from . import analisis
 from . import calendario as cal
@@ -1135,7 +1137,8 @@ def quitar_paciente_vista(request, id_paciente):
     else:
         messages.success(
             request,
-            f"Quitaste a {paciente} de tus pacientes. Sus turnos anteriores no se borraron.",
+            f"Quitaste a {paciente} de tus pacientes. Sus turnos anteriores no se borraron "
+            "y, si le escribiste notas clínicas, siguen en \"Notas clínicas\".",
         )
     return redirect(_safe_next(request) or reverse("turnos:pacientes"))
 
@@ -1603,7 +1606,11 @@ def _reservar_anonimo(request, psicologo, reserva, datos_turno):
         return redirect("turnos:reserva_datos", slug=psicologo.slug)
     try:
         turno, tipo = reservar_turno_publico(
-            psicologo, datos_turno, datos_paciente, ip=_ip_cliente(request)
+            psicologo,
+            datos_turno,
+            datos_paciente,
+            ip=_ip_cliente(request),
+            versiones_legales=versiones_vigentes(),
         )
     except ReservaLimitada as exc:
         messages.error(request, str(exc))
@@ -1650,16 +1657,24 @@ def reserva_confirmar(request, slug):
         request.session.pop(RESERVA_PUBLICA_SESSION_KEY, None)
         return redirect("turnos:agenda_publica", slug=psicologo.slug)
 
-    if request.method == "POST":
-        datos_turno = {
-            "fecha": fecha,
-            "hora": hora,
-            "modalidad": reserva["modalidad"],
-            "estado": Turno.ESTADO_PENDIENTE,
-            "precio": psicologo.precio_turno,
-        }
-        if paciente_logueado is None:
+    # Sin sesión, la reserva puede crear la cuenta: casilla obligatoria de
+    # aceptación de los términos y la privacidad (no hace falta con cuenta).
+    legal_form = AceptarLegalForm(
+        request.POST if request.method == "POST" and paciente_logueado is None else None
+    )
+    status = 200
+    datos_turno = {
+        "fecha": fecha,
+        "hora": hora,
+        "modalidad": reserva["modalidad"],
+        "estado": Turno.ESTADO_PENDIENTE,
+        "precio": psicologo.precio_turno,
+    }
+    if request.method == "POST" and paciente_logueado is None:
+        if legal_form.is_valid():
             return _reservar_anonimo(request, psicologo, reserva, datos_turno)
+        status = 400
+    elif request.method == "POST":
         try:
             turno = guardar_turno_con_paciente(
                 psicologo,
@@ -1702,8 +1717,10 @@ def reserva_confirmar(request, slug):
             "datos_paciente": datos_paciente,
             "usa_cuenta_propia": paciente_logueado is not None,
             "precio": psicologo.precio_turno,
+            "legal_form": legal_form,
             "paso": 3,
         },
+        status=status,
     )
 
 

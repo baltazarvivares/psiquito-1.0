@@ -1,0 +1,13 @@
+{% autoescape off %}Hola{% if nombre %} {{ nombre }}{% endif %},
+
+Tu cuenta de Psiquito fue dada de baja. Borramos tus datos personales (nombre, mail, DNI, teléfono{% if es_profesional %}, matrícula y agenda pública{% endif %}) y ya no se puede ingresar con ella.
+
+{% if es_profesional %}Los turnos y pagos pasados quedan guardados sin tus datos personales, porque son también registros contables y de tus pacientes, que conservan sus propias cuentas.{% else %}Los turnos y pagos pasados quedan guardados sin tus datos personales, porque son también registros del profesional que te atendió.{% endif %}
+
+Si no pediste esta baja{% if email_contacto %}, escribinos a {{ email_contacto }}{% else %}, respondé este mail{% endif %}.
+
+Más información en la política de privacidad:
+{{ url_privacidad }}
+
+Psiquito
+{% endautoescape %}

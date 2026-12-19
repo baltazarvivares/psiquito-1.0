@@ -388,8 +388,8 @@ class FichaTests(_PanelMixin, TestCase):
         for dato in ("Zoraida", "Reservadísima", "zoraida.secreta", "61000001", "1199990000"):
             self.assertNotContains(respuesta, dato)
         # Cada formulario con su CSRF (más el de cerrar sesión).
-        # Salir + 5 acciones (las de quitar que no aplican no tienen form).
-        self.assertContains(respuesta, "csrfmiddlewaretoken", count=6)
+        # Salir + 6 acciones con la baja (las de quitar que no aplican no tienen form).
+        self.assertContains(respuesta, "csrfmiddlewaretoken", count=7)
 
     def test_formularios_de_quitar_solo_si_aplican(self):
         urls = {
@@ -421,9 +421,9 @@ class FichaTests(_PanelMixin, TestCase):
             max_altas_pacientes=5,
         )
         respuesta = self.client.get(self.url_ficha)
-        # 8 acciones, cada una con su casilla "required" y el nombre de la cuenta.
-        self.assertContains(respuesta, 'type="checkbox" name="confirmar"', count=8)
-        self.assertContains(respuesta, "Cuenta: Ana Horarios (psico1@example.com).", count=8)
+        # 9 acciones (con la baja), cada una con su casilla "required" y el nombre de la cuenta.
+        self.assertContains(respuesta, 'type="checkbox" name="confirmar"', count=9)
+        self.assertContains(respuesta, "Cuenta: Ana Horarios (psico1@example.com).", count=9)
         for texto in (
             "Confirmo que quiero extenderle la prueba gratis.",
             "Confirmo que quiero darle Pro manual (sin cargo).",
@@ -433,6 +433,7 @@ class FichaTests(_PanelMixin, TestCase):
             "Confirmo que vuelve a la comisión de su plan desde ahora.",
             "Confirmo que quiero fijarle este límite de altas propio.",
             "Confirmo que vuelve al límite de altas global desde ahora.",
+            "Confirmo que quiero dar de baja esta cuenta",
         ):
             self.assertContains(respuesta, texto)
 
@@ -1471,7 +1472,7 @@ class InterfazTests(_PanelMixin, TestCase):
         respuesta = self.client.get(self.url_ficha + sufijo)
         self.assertEqual(respuesta.context["volver"], volver)
         self.assertContains(respuesta, f'<a href="{escape(volver)}">', count=1)
-        self.assertContains(respuesta, f'name="volver" value="{escape(volver)}"', count=4)
+        self.assertContains(respuesta, f'name="volver" value="{escape(volver)}"', count=5)
         # Las acciones vuelven a la ficha con los filtros.
         respuesta = self.client.post(
             reverse("administracion:dar_pro", args=[self.psicologo.pk]),
@@ -1521,7 +1522,8 @@ class InterfazTests(_PanelMixin, TestCase):
         )
         respuesta = self.client.get(self.url_ficha)
         self.assertNotContains(respuesta, "No aplica")
-        self.assertContains(respuesta, 'class="btn btn-danger"', count=4)
+        # Las 4 de quitar y la de dar de baja.
+        self.assertContains(respuesta, 'class="btn btn-danger"', count=5)
         self.assertContains(respuesta, "Volver a la lista")
 
 

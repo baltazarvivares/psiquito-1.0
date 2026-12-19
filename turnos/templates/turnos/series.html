@@ -38,7 +38,7 @@
               <tr>
                 <td data-label="Paciente">
                   <div class="primary-cell">{{ serie.paciente }}</div>
-                  <div class="secondary-cell">{{ serie.paciente.email }}</div>
+                  {% if not serie.paciente.dado_de_baja_en %}<div class="secondary-cell">{{ serie.paciente.email }}</div>{% endif %}
                 </td>
                 <td data-label="Se repite">
                   <span class="badge badge--modalidad"><span aria-hidden="true">↻</span> {{ serie.get_frecuencia_display }}</span>

@@ -13,5 +13,7 @@ Mis turnos (una vez creada tu contraseña):
 
 Si no fuiste vos, ignorá este mail.
 
+Cómo cuidamos tus datos: {{ url_privacidad }}
+
 Psiquito
 {% endautoescape %}

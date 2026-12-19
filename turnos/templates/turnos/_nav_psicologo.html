@@ -6,6 +6,7 @@
       <li><a href="{% url 'turnos:agenda' %}" class="section-tabs__item{% if seccion == 'lista' %} section-tabs__item--active{% endif %}"{% if seccion == 'lista' %} aria-current="page"{% endif %}>Inicio</a></li>
       <li><a href="{% url 'turnos:calendario' %}" class="section-tabs__item{% if seccion == 'calendario' %} section-tabs__item--active{% endif %}"{% if seccion == 'calendario' %} aria-current="page"{% endif %}>Calendario</a></li>
       <li><a href="{% url 'turnos:pacientes' %}" class="section-tabs__item{% if seccion == 'pacientes' %} section-tabs__item--active{% endif %}"{% if seccion == 'pacientes' %} aria-current="page"{% endif %}>Pacientes</a></li>
+      <li><a href="{% url 'historia:indice' %}" class="section-tabs__item{% if seccion == 'notas' %} section-tabs__item--active{% endif %}"{% if seccion == 'notas' %} aria-current="page"{% endif %}>Notas clínicas</a></li>
       <li><a href="{% url 'pagos:panel' %}" class="section-tabs__item{% if seccion == 'pagos' %} section-tabs__item--active{% endif %}"{% if seccion == 'pagos' %} aria-current="page"{% endif %}>Pagos{% if pagos_por_devolver %} <span class="section-tabs__contador"><span aria-hidden="true">⚠</span> {{ pagos_por_devolver }}<span class="visually-hidden"> a devolver</span></span>{% endif %}</a></li>
     </ul>
   </div>

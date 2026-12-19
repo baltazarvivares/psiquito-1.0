@@ -12,4 +12,6 @@ def nombre_profesional(persona):
     ``get_full_name`` strips the spaces, so a name made only of spaces
     also counts as empty.
     """
+    if getattr(persona, "dado_de_baja_en", None) is not None:
+        return str(persona)  # "Profesional dado de baja": sin datos personales
     return persona.get_full_name() or SIN_NOMBRE
