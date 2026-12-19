@@ -1,0 +1,11 @@
+{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
+
+No pudimos cobrar la cuota de tu plan Pro de Psiquito. Mercado Pago lo va a volver a intentar en los próximos días y, mientras tanto, seguís en el plan Pro.
+
+Revisá tu medio de pago en Mercado Pago (que tenga fondos o límite disponible y no esté vencido). Si Mercado Pago no logra cobrar, la suscripción se pausa o se cancela y tu cuenta vuelve al plan Gratis.
+
+Tu plan:
+{{ url_planes }}
+
+Psiquito
+{% endautoescape %}

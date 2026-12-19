@@ -44,6 +44,7 @@
   /* Tipografía */
   --fuente: system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   --texto-xs: 15px;
+  --texto-sm: 16px;
   --texto-base: 17px;
   --texto-md: 20px;
   --texto-lg: 24px;
@@ -59,7 +60,13 @@
   --esp-7: 48px;
   --radio-sm: 8px;
   --radio-md: 12px;
+  /* Píldoras (etiquetas redondeadas): el mismo radio que .role-pill y los chips. */
+  --radio-pildora: 980px;
   --toque-min: 44px;
+
+  /* Grosores de borde además del de 1px */
+  --borde-grueso: 2px;
+  --borde-acento: 5px;
 
   /* Alias de los nombres anteriores */
   --bg: var(--fondo);
@@ -3312,6 +3319,46 @@ form fieldset.field legend {
   gap: var(--esp-3);
 }
 
+.paciente-item__quitar {
+  margin: 0;
+}
+
+.paciente-item__quitar .btn {
+  width: 100%;
+}
+
+.paciente-item__fuera {
+  margin: 0;
+  color: var(--texto-secundario);
+  font-size: var(--texto-xs);
+}
+
+/* Paciente sin contraseña: "Reenviar invitación" y "Corregir el mail". */
+.paciente-item__invitacion {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
+.paciente-item__corregir summary {
+  cursor: pointer;
+  min-height: var(--toque-min);
+  display: flex;
+  align-items: center;
+  color: var(--primario);
+  font-weight: 600;
+}
+
+.paciente-item__corregir[open] summary {
+  margin-bottom: var(--esp-2);
+}
+
+.paciente-item__corregir .etiqueta-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
 @media (max-width: 720px) {
   .paciente-item {
     grid-template-columns: minmax(0, 1fr);
@@ -3823,4 +3870,723 @@ form fieldset.field legend {
   font-size: var(--texto-base);
   font-weight: 600;
   color: var(--texto-secundario);
+}
+
+/* ---------- Planes (Gratis / Pro) ---------- */
+
+.planes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: var(--esp-4);
+  margin-bottom: var(--esp-5);
+}
+
+.plan-tarjeta {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0;
+}
+
+/* El plan actual: borde más grueso + la etiqueta "Tu plan" (no solo color). */
+.plan-tarjeta--actual {
+  border-color: var(--primario);
+  box-shadow: inset 0 0 0 1px var(--primario);
+}
+
+.plan-tarjeta__precio {
+  margin: 0;
+  font-size: var(--texto-xl);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.plan-tarjeta__periodo {
+  font-size: var(--texto-base);
+  font-weight: 500;
+  color: var(--texto-secundario);
+}
+
+.plan-tarjeta__pesos {
+  margin: var(--esp-1) 0 0;
+  font-size: var(--texto-md);
+  font-weight: 600;
+}
+
+.plan-tarjeta__lista {
+  list-style: none;
+  margin: var(--esp-4) 0;
+  padding: 0;
+}
+
+.plan-tarjeta__lista li {
+  position: relative;
+  padding-left: 1.6em;
+  margin-bottom: var(--esp-2);
+}
+
+/* Decorativo: el texto alternativo vacío evita que se lea "marca de verificación". */
+.plan-tarjeta__lista li::before {
+  content: "✓";
+  content: "✓" / "";
+  position: absolute;
+  left: 0;
+  color: var(--primario);
+  font-weight: 700;
+}
+
+.plan-tarjeta .form-actions {
+  margin-top: auto;
+}
+
+/* Deshabilitado: borde punteado y texto secundario (no solo opacidad). */
+.plan-tarjeta .btn:disabled {
+  background: var(--superficie-suave);
+  color: var(--texto-secundario);
+  border: 1px dashed var(--borde-campo);
+  cursor: not-allowed;
+}
+
+/* ==========================================================================
+   Panel de administración (/panel-admin/)
+   ========================================================================== */
+
+/* Todo el texto del panel, de 16px para arriba: el texto chico del sistema
+   (--texto-xs) sube a --texto-sm dentro del panel y de su login. */
+.panel-admin {
+  --texto-xs: var(--texto-sm);
+}
+
+/* ---------- Estado del plan (ícono + texto, un color por estado) ---------- */
+
+.estado-admin {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--esp-1) var(--esp-2);
+}
+
+.estado-admin__etiqueta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-1);
+  padding: 2px var(--esp-3);
+  border-radius: var(--radio-pildora);
+  border: 1px solid currentColor;
+  font-size: var(--texto-sm);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.estado-admin__icono {
+  font-size: var(--texto-base);
+  line-height: 1;
+}
+
+.estado-admin--exito {
+  background: var(--estado-confirmado-fondo);
+  color: var(--estado-confirmado);
+}
+
+.estado-admin--aviso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+}
+
+.estado-admin--peligro {
+  background: var(--estado-cancelado-fondo);
+  color: var(--estado-cancelado);
+}
+
+.estado-admin--neutro {
+  background: var(--superficie-suave);
+  color: var(--texto);
+  border-color: var(--borde-campo);
+}
+
+/* Marca de cobro rechazado: además del color, borde más grueso. */
+.estado-admin--marca {
+  border-width: var(--borde-grueso);
+}
+
+.estado-admin__detalle {
+  display: block;
+  margin-top: var(--esp-1);
+}
+
+/* ---------- Lista ---------- */
+
+.admin-filtros {
+  margin-bottom: var(--esp-4);
+}
+
+.admin-resumen {
+  margin: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+}
+
+.admin-resumen strong {
+  color: var(--texto);
+}
+
+.tabla-admin caption {
+  text-align: left;
+  padding: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+  font-size: var(--texto-sm);
+}
+
+/* El nombre del profesional es el encabezado de cada fila: se ve como una
+   celda destacada, no como un encabezado de columna. */
+.tabla-admin th[scope="row"] {
+  font-size: var(--texto-base);
+  font-weight: 600;
+  color: var(--texto);
+  padding: var(--esp-4) var(--esp-3);
+  border-bottom: 1px solid var(--borde);
+  vertical-align: top;
+}
+
+.tabla-admin tbody tr:last-child th {
+  border-bottom: none;
+}
+
+/* El link del nombre: zona de toque de 44px. */
+.tabla-admin th[scope="row"] a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  margin: calc(-1 * var(--esp-3)) 0;
+  text-decoration: underline;
+}
+
+/* Corta el email solo si no entra (break-word no angosta la columna). */
+.tabla-admin__email {
+  overflow-wrap: break-word;
+}
+
+.tabla-admin__numero,
+.admin-numero {
+  font-variant-numeric: tabular-nums;
+}
+
+.tabla-admin .tabla-admin__numero {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Profesional sin nombre ni apellido: el link dice "Sin nombre cargado" en
+   cursiva, para que no se confunda con un nombre. */
+.tabla-admin__sin-nombre {
+  font-style: italic;
+}
+
+/* Columna Acciones: el botón (44px de alto por .btn) en una sola línea. */
+.tabla-admin__acciones {
+  white-space: nowrap;
+}
+
+/* Paginación: números con aria-current, cada link de 44px. */
+.paginacion-admin {
+  flex-direction: column;
+  gap: var(--esp-2);
+}
+
+.paginacion-admin .paginacion__actual {
+  margin: 0;
+}
+
+.paginacion-admin__lista {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--esp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.paginacion-admin__link,
+.paginacion-admin__elipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--esp-1);
+  min-width: var(--toque-min);
+  min-height: var(--toque-min);
+  padding: 0 var(--esp-3);
+  border-radius: var(--radio-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.paginacion-admin__link {
+  border: 1px solid var(--borde-campo);
+  background: var(--superficie);
+  color: var(--texto);
+  font-weight: 600;
+}
+
+.paginacion-admin__link:hover {
+  background: var(--superficie-suave);
+  color: var(--texto);
+  text-decoration: none;
+}
+
+.paginacion-admin__link[aria-current="page"] {
+  background: var(--primario);
+  border-color: var(--primario);
+  color: var(--superficie);
+}
+
+.paginacion-admin__elipsis {
+  color: var(--texto-secundario);
+}
+
+/* ---------- Ficha ---------- */
+
+.admin-volver {
+  margin: 0 0 var(--esp-3);
+}
+
+.admin-volver a {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--esp-2);
+  min-height: var(--toque-min);
+  font-weight: 600;
+}
+
+.admin-ficha-header__email {
+  overflow-wrap: anywhere;
+}
+
+.admin-ficha-header__estado {
+  margin-top: var(--esp-3);
+}
+
+.admin-datos {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+}
+
+.alert--aviso {
+  background: var(--estado-pendiente-fondo);
+  color: var(--estado-pendiente);
+  border-color: var(--estado-pendiente);
+}
+
+.admin-aviso-mp,
+.admin-error-accion {
+  margin-bottom: var(--esp-5);
+}
+
+/* Tablas de la ficha: el contenedor con scroll es enfocable (tabindex) para
+   moverlo con el teclado; mismo foco que el resto (sin tapar la tabla). */
+.admin-tabla-wrap[tabindex]:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.admin-acciones {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: var(--esp-4);
+  margin-top: var(--esp-4);
+}
+
+.admin-accion {
+  display: flex;
+  flex-direction: column;
+  padding: var(--esp-4);
+  border: 1px solid var(--borde);
+  border-radius: var(--radio-md);
+  background: var(--superficie);
+}
+
+.admin-accion--quitar {
+  border-left: var(--borde-acento) solid var(--peligro);
+}
+
+/* No aplica: borde punteado y fondo suave (además del texto que lo explica). */
+.admin-accion--no-aplica {
+  border-style: dashed;
+  border-color: var(--borde-campo);
+  background: var(--superficie-suave);
+}
+
+.admin-accion__titulo {
+  margin: 0 0 var(--esp-1);
+  font-size: var(--texto-base);
+}
+
+.admin-accion__ayuda {
+  margin: 0 0 var(--esp-3);
+  color: var(--texto-secundario);
+}
+
+.admin-accion form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--esp-3);
+}
+
+.admin-accion__campos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+  gap: var(--esp-3);
+}
+
+.admin-accion form p {
+  margin: 0;
+}
+
+.admin-accion__botones {
+  margin-top: auto;
+}
+
+/* ---------- Celular: las tablas pasan a tarjetas ---------- */
+
+@media (max-width: 640px) {
+  .admin-tabla-wrap {
+    overflow: visible;
+  }
+
+  .tabla-admin--apilable thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .tabla-admin--apilable,
+  .tabla-admin--apilable caption,
+  .tabla-admin--apilable tbody,
+  .tabla-admin--apilable tr,
+  .tabla-admin--apilable th,
+  .tabla-admin--apilable td {
+    display: block;
+    width: 100%;
+  }
+
+  .tabla-admin--apilable tr {
+    margin-bottom: var(--esp-3);
+    padding: var(--esp-2) var(--esp-4);
+    border: 1px solid var(--borde);
+    border-radius: var(--radio-md);
+    background: var(--superficie);
+  }
+
+  .tabla-admin--apilable td,
+  .tabla-admin--apilable th[scope="row"],
+  .tabla-admin--apilable tbody tr:last-child td,
+  .tabla-admin--apilable tbody tr:last-child th {
+    padding: var(--esp-2) 0;
+    border-bottom: 1px solid var(--borde);
+  }
+
+  .tabla-admin--apilable td:last-child,
+  .tabla-admin--apilable tbody tr:last-child td:last-child {
+    border-bottom: none;
+  }
+
+  .tabla-admin--apilable .tabla-admin__numero {
+    text-align: left;
+  }
+
+  /* Lista: los datos numéricos de a dos por fila, para que la tarjeta sea corta. */
+  .tabla-admin--apilable tr:has(> .tabla-admin__numero) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    column-gap: var(--esp-4);
+  }
+
+  .tabla-admin--apilable tr > :not(.tabla-admin__numero) {
+    grid-column: 1 / -1;
+  }
+
+  .tabla-admin--apilable td.tabla-admin__numero,
+  .tabla-admin--apilable tbody tr:last-child td.tabla-admin__numero {
+    border-bottom: none;
+  }
+
+  .tabla-admin--apilable th[scope="row"] a {
+    margin: 0;
+  }
+
+  /* Acciones: sin etiqueta (el texto del botón alcanza) y a todo el ancho
+     de la tarjeta. */
+  .tabla-admin--apilable .tabla-admin__acciones {
+    padding-top: var(--esp-3);
+  }
+
+  .tabla-admin--apilable .tabla-admin__acciones .btn {
+    width: 100%;
+  }
+
+  /* Nombre de la columna arriba de cada dato (el nombre de la fila no lo
+     necesita: es el título de la tarjeta). */
+  .tabla-admin--apilable td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: var(--esp-1);
+    font-size: var(--texto-sm);
+    font-weight: 600;
+    color: var(--texto-secundario);
+  }
+
+  .admin-filtros .form-actions .btn {
+    flex: 1 1 auto;
+  }
+}
+
+/* ==========================================================================
+   Legal y privacidad: casilla de aceptación, pie con los textos legales,
+   páginas /privacidad/ y /terminos/, "Mi cuenta" y la baja.
+   ========================================================================== */
+
+/* Casilla de aceptación: la etiqueta entera es zona de toque (44px) y el
+   texto puede ocupar varias líneas (por eso arriba y no centrado). */
+.aceptar-legal {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--esp-3);
+  min-height: var(--toque-min);
+  padding: var(--esp-2) 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aceptar-legal input[type="checkbox"] {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--primario);
+}
+
+.aceptar-legal a {
+  font-weight: 600;
+}
+
+.campo-aceptacion {
+  margin-top: var(--esp-3);
+}
+
+/* Pie de todas las páginas. */
+.pie-legal {
+  width: 100%;
+  margin-top: var(--esp-6);
+  padding: var(--esp-4);
+  border-top: 1px solid var(--borde);
+  text-align: center;
+}
+
+.pie-legal__links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--esp-1) var(--esp-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pie-legal__links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  color: var(--texto-secundario);
+  font-size: var(--texto-sm);
+}
+
+/* Textos legales: renglón cómodo de leer. */
+.texto-legal {
+  line-height: 1.6;
+}
+
+.texto-legal h2 {
+  margin: var(--esp-6) 0 var(--esp-3);
+  font-size: var(--texto-md);
+}
+
+.texto-legal h3 {
+  margin: var(--esp-5) 0 var(--esp-2);
+  font-size: var(--texto-base);
+}
+
+.texto-legal ul,
+.texto-legal ol {
+  padding-left: var(--esp-5);
+}
+
+.texto-legal li + li {
+  margin-top: var(--esp-2);
+}
+
+.texto-legal__indice {
+  margin-top: var(--esp-5);
+  padding: var(--esp-4) var(--esp-5);
+  background: var(--superficie-suave);
+  border-radius: var(--radio-md);
+}
+
+.texto-legal__indice h2 {
+  margin-top: 0;
+}
+
+.texto-legal__indice a {
+  display: inline-block;
+  min-height: var(--toque-min);
+  padding: var(--esp-2) 0;
+}
+
+.texto-legal__datos {
+  margin: var(--esp-3) 0;
+}
+
+.texto-legal__datos dd {
+  overflow-wrap: anywhere;
+}
+
+/* El texto que exige la Disposición 10/2008, bien visible. */
+.texto-legal__aviso-aaip,
+.texto-legal__destacado {
+  padding: var(--esp-4);
+  border-left: var(--borde-acento) solid var(--primario);
+  background: var(--primario-suave);
+  border-radius: var(--radio-sm);
+}
+
+.texto-legal__destacado {
+  border-left-color: var(--estado-pendiente);
+  background: var(--estado-pendiente-fondo);
+  color: var(--texto);
+}
+
+.lista-documentos {
+  padding-left: var(--esp-5);
+}
+
+.lista-documentos a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  font-weight: 600;
+}
+
+/* Acción irreversible (dar de baja la cuenta). */
+.card--peligro {
+  border-left: var(--borde-acento) solid var(--peligro);
+}
+
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--esp-4);
+}
+
+.form-stack .form-actions {
+  flex-wrap: wrap;
+}
+
+/* ---------- Notas clínicas (historia/paciente.html) ---------- */
+
+.notas-clinicas {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.nota-clinica {
+  padding: var(--esp-4) 0;
+  border-bottom: 1px solid var(--borde);
+}
+
+.nota-clinica:last-child {
+  border-bottom: none;
+}
+
+.nota-clinica--editable {
+  border-left: var(--borde-acento) solid var(--primario);
+  padding-left: var(--esp-4);
+}
+
+.nota-clinica__titulo {
+  margin: 0 0 var(--esp-1);
+  font-size: var(--texto-md);
+}
+
+.nota-clinica__meta {
+  margin: 0 0 var(--esp-3);
+  font-size: var(--texto-sm);
+  color: var(--texto-secundario);
+}
+
+.nota-clinica__estado {
+  font-weight: 600;
+  color: var(--texto);
+}
+
+/* El texto se muestra tal como se escribió (saltos de línea incluidos). */
+.nota-clinica__texto {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--texto-base);
+  line-height: 1.6;
+}
+
+.nota-clinica__texto--ilegible {
+  color: var(--peligro);
+  font-style: italic;
+}
+
+.nota-clinica__agregados {
+  list-style: none;
+  margin: var(--esp-4) 0 0;
+  padding: 0 0 0 var(--esp-4);
+  border-left: var(--borde-grueso) solid var(--borde);
+}
+
+.nota-clinica__agregado + .nota-clinica__agregado {
+  margin-top: var(--esp-4);
+}
+
+.nota-clinica__acciones {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--esp-3);
+  margin-top: var(--esp-4);
+}
+
+.nota-clinica__detalle {
+  margin-top: var(--esp-4);
+  flex: 1 1 320px;
+}
+
+.nota-clinica__acciones .nota-clinica__detalle {
+  margin-top: 0;
+}
+
+.nota-clinica__detalle > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--toque-min);
+  font-weight: 600;
+  color: var(--primario);
+  cursor: pointer;
+}
+
+.nota-clinica__detalle > summary:focus-visible {
+  outline: 3px solid var(--foco);
+  outline-offset: 2px;
+}
+
+.nota-clinica textarea,
+#nueva-nota textarea {
+  width: 100%;
+  min-height: 12em;
+  font: inherit;
+  line-height: 1.5;
 }

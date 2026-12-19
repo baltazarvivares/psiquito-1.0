@@ -1,0 +1,161 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Notas clínicas · Psiquito{% endblock %}
+
+{% block role_badge %}
+  <span class="role-pill">Psicólogo/a · Mat. {{ psicologo.matricula }}</span>
+{% endblock %}
+
+{% block content %}
+  <p class="admin-volver">
+    {% if historia.solo_lectura %}
+      <a href="{% url 'historia:indice' %}"><span aria-hidden="true">←</span> Volver a Notas clínicas</a>
+    {% else %}
+      <a href="{% url 'turnos:pacientes' %}"><span aria-hidden="true">←</span> Volver a Pacientes</a>
+    {% endif %}
+  </p>
+  <div class="page-header">
+    <div>
+      <h1>Notas clínicas de {{ historia.nombre_paciente }}</h1>
+      <p class="page-subtitle">Solo vos ves estas notas: ni tu paciente, ni otros profesionales, ni el equipo de Psiquito. Se guardan cifradas.</p>
+    </div>
+  </div>
+
+  {% include "turnos/_nav_psicologo.html" %}
+
+  {% if not configurado %}
+    <div class="alert alert--error" role="alert">
+      <span class="alert__icono" aria-hidden="true">⚠</span>
+      <span>Las notas clínicas no están disponibles: falta configurar NOTAS_CLAVE en el servidor.</span>
+    </div>
+  {% else %}
+
+  <section class="card" aria-labelledby="titulo-datos-paciente">
+    <h2 class="card__title" id="titulo-datos-paciente">Paciente</h2>
+    <dl class="datos-turno">
+      <div><dt>Nombre</dt><dd>{{ historia.nombre_paciente }}</dd></div>
+      <div><dt>DNI</dt><dd>{{ historia.dni_paciente|default:"No cargado" }}</dd></div>
+      <div><dt>Notas</dt><dd>{{ historia.notas|length }}</dd></div>
+    </dl>
+    {% if historia.solo_lectura %}
+      <div class="alert alert--info">
+        <span class="alert__icono" aria-hidden="true">ℹ</span>
+        <span>Este paciente dio de baja su cuenta{% if historia.ficha.paciente_dado_de_baja_en %} el {{ historia.ficha.paciente_dado_de_baja_en|date:"d/m/Y" }}{% endif %}. Sus notas se conservan como historia clínica (Ley 26.529), con los datos que tenía al darse de baja. Podés leerlas y descargarlas, pero no agregar notas ni agregados.</span>
+      </div>
+    {% endif %}
+    {% if historia.notas %}
+      <form method="post" action="{% url 'historia:descargar_paciente' paciente.pk %}" class="form-actions">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-secondary">Descargar las notas (.txt)<span class="visually-hidden"> de {{ historia.nombre_paciente }}</span></button>
+      </form>
+      <p class="secondary-cell">Para entregarle una copia a tu paciente. El archivo tiene datos de salud: guardalo en un lugar seguro y no lo mandes por canales sin cifrar.</p>
+    {% endif %}
+  </section>
+
+  {% if historia.puede_escribir %}
+    <details class="create-panel" id="nueva-nota"{% if form.errors or not historia.notas %} open{% endif %}>
+      <summary>
+        <span>+ Nueva nota</span>
+        <span class="create-panel__hint">Se puede editar o borrar durante {{ horas_edicion }} horas</span>
+      </summary>
+      <div class="create-panel__body">
+        <form method="post" action="{% url 'historia:paciente' paciente.pk %}" class="form-stack">
+          {% csrf_token %}
+          {% include "historia/_errores_form.html" with form=form %}
+          <div class="form-grid">
+            {% include "historia/_campo.html" with field=form.fecha_sesion %}
+            {% include "historia/_campo.html" with field=form.turno %}
+          </div>
+          {% include "historia/_campo.html" with field=form.texto %}
+          <p class="secondary-cell">Durante las {{ horas_edicion }} horas siguientes vas a poder corregirla o borrarla. Después queda fija: solo se le pueden sumar agregados, con su fecha y hora.</p>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Guardar la nota</button>
+          </div>
+        </form>
+      </div>
+    </details>
+  {% endif %}
+
+  <section class="card" aria-labelledby="titulo-notas">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-notas">Notas</h2>
+      {% if historia.notas %}<p class="secondary-cell">{{ historia.notas|length }} nota{{ historia.notas|length|pluralize }}, de la más reciente a la más antigua</p>{% endif %}
+    </div>
+
+    {% if historia.notas %}
+      <ol class="notas-clinicas" role="list">
+        {% for nota in historia.notas %}
+          <li class="nota-clinica{% if nota.editable %} nota-clinica--editable{% endif %}" id="nota-{{ nota.pk }}">
+            <article aria-labelledby="nota-{{ nota.pk }}-titulo">
+              <h3 class="nota-clinica__titulo" id="nota-{{ nota.pk }}-titulo">Sesión del {{ nota.fecha_sesion|date:"d/m/Y" }}{% if nota.turno %} <span class="secondary-cell">· turno del {{ nota.turno.fecha|date:"d/m/Y" }} a las {{ nota.turno.hora|time:"H:i" }}</span>{% endif %}</h3>
+              <p class="nota-clinica__meta">
+                Escrita el {{ nota.creada_en|date:"d/m/Y H:i" }}{% if nota.editada_en %} · editada el {{ nota.editada_en|date:"d/m/Y H:i" }}{% endif %}
+                {% if nota.editable and historia.puede_escribir %}
+                  · <span class="nota-clinica__estado"><span aria-hidden="true">✎</span> Editable hasta el {{ nota.editable_hasta|date:"d/m H:i" }}</span>
+                {% else %}
+                  · <span class="nota-clinica__estado"><span aria-hidden="true">■</span> Fija</span>
+                {% endif %}
+              </p>
+              <div class="nota-clinica__texto{% if not nota.legible %} nota-clinica__texto--ilegible{% endif %}">{{ nota.texto_para_mostrar }}</div>
+
+              {% if nota.agregados.all %}
+                <h4 class="visually-hidden">Agregados</h4>
+                <ol class="nota-clinica__agregados" role="list">
+                  {% for agregado in nota.agregados.all %}
+                    <li class="nota-clinica__agregado">
+                      <p class="nota-clinica__meta">Agregado del {{ agregado.creado_en|date:"d/m/Y H:i" }}</p>
+                      <div class="nota-clinica__texto{% if not agregado.legible %} nota-clinica__texto--ilegible{% endif %}">{{ agregado.texto_para_mostrar }}</div>
+                    </li>
+                  {% endfor %}
+                </ol>
+              {% endif %}
+
+              {% if nota.form_edicion %}
+                <div class="nota-clinica__acciones">
+                  <details class="nota-clinica__detalle"{% if nota.con_error %} open{% endif %}>
+                    <summary>Editar<span class="visually-hidden"> la nota del {{ nota.fecha_sesion|date:"d/m/Y" }}</span></summary>
+                    <form method="post" action="{% url 'historia:editar_nota' nota.pk %}" class="form-stack">
+                      {% csrf_token %}
+                      {% include "historia/_errores_form.html" with form=nota.form_edicion %}
+                      <div class="form-grid">
+                        {% include "historia/_campo.html" with field=nota.form_edicion.fecha_sesion %}
+                        {% include "historia/_campo.html" with field=nota.form_edicion.turno %}
+                      </div>
+                      {% include "historia/_campo.html" with field=nota.form_edicion.texto %}
+                      <div class="form-actions">
+                        <button type="submit" class="btn btn-primary">Guardar los cambios</button>
+                      </div>
+                    </form>
+                  </details>
+                  <form method="post" action="{% url 'historia:borrar_nota' nota.pk %}" class="inline-form">
+                    {% csrf_token %}
+                    <button type="submit" class="btn btn-danger" data-confirm="¿Borrar la nota de la sesión del {{ nota.fecha_sesion|date:'d/m/Y' }}? No se puede recuperar.">Borrar<span class="visually-hidden"> la nota del {{ nota.fecha_sesion|date:"d/m/Y" }}</span></button>
+                  </form>
+                </div>
+              {% elif nota.form_agregado %}
+                <details class="nota-clinica__detalle"{% if nota.con_error %} open{% endif %}>
+                  <summary>Agregar un agregado<span class="visually-hidden"> a la nota del {{ nota.fecha_sesion|date:"d/m/Y" }}</span></summary>
+                  <form method="post" action="{% url 'historia:agregar_agregado' nota.pk %}" class="form-stack">
+                    {% csrf_token %}
+                    {% include "historia/_errores_form.html" with form=nota.form_agregado %}
+                    {% include "historia/_campo.html" with field=nota.form_agregado.texto %}
+                    <p class="secondary-cell">El agregado queda con la fecha y hora de hoy y no se puede editar ni borrar.</p>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-primary">Guardar el agregado</button>
+                    </div>
+                  </form>
+                </details>
+              {% endif %}
+            </article>
+          </li>
+        {% endfor %}
+      </ol>
+    {% else %}
+      <div class="empty-state">
+        <strong>Todavía no hay notas de este paciente.</strong>
+        <p>Escribí la primera con <a href="#nueva-nota">Nueva nota</a>.</p>
+      </div>
+    {% endif %}
+  </section>
+  {% endif %}
+{% endblock %}

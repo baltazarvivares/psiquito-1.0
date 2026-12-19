@@ -21,5 +21,7 @@ Después vas a poder ingresar a Psiquito con este email ({{ paciente.email }}) y
 Si el link ya no funciona, pedí uno nuevo desde "Olvidé mi contraseña":
 {{ url_recuperar }}
 
+Al crear tu contraseña te vamos a pedir que aceptes los términos y condiciones ({{ url_terminos }}) y la política de privacidad de Psiquito ({{ url_privacidad }}).
+
 Psiquito
 {% endautoescape %}

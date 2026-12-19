@@ -1,0 +1,68 @@
+# Tareas programadas de Psiquito. Instalar como /etc/cron.d/psiquito
+# (dueño root, permisos 644, SIN extensión en el nombre y con fin de línea
+# LF: cron ignora los archivos de /etc/cron.d con punto en el nombre).
+# Ver docs/DESPLIEGUE.md, paso 12, y docs/PAGOS.md, sección 4.1.
+#
+# Horarios en la zona horaria DEL SERVIDOR: configurala como Argentina con
+#   sudo timedatectl set-timezone America/Argentina/Buenos_Aires
+#   sudo systemctl restart cron
+# (el cron de Ubuntu no usa CRON_TZ en las líneas; Argentina no tiene
+# horario de verano, así que no hay horas que se salteen o se repitan).
+#
+# Cada línea corre deploy/cron/tarea.sh, que pone un lock por comando, corta
+# las corridas colgadas (TIEMPO_MAX) y escribe en /var/log/psiquito/<comando>.log.
+# Formato: minuto hora día-del-mes mes día-de-la-semana usuario comando
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Sin MTA local: los avisos van a los logs (y los 500 de la web, a ADMINS).
+MAILTO=""
+TAREA=/srv/psiquito/app/deploy/cron/tarea.sh
+# Bucket de los backups de la base (deploy/backup/backup_db.sh).
+PSIQUITO_BACKUP_BUCKET=TU-BUCKET
+
+# Pagos y retenciones, cada 10 minutos: primero la reconciliación con
+# Mercado Pago y DESPUÉS la limpieza. Encadenados con ";" (no "&&"):
+# reconciliar_pagos termina con error si MP está deshabilitado o si algún
+# turno no se pudo revisar, y limpiar_retenciones tiene que correr igual
+# (libera horarios vencidos y borra los datos de las reservas sin
+# confirmar, por privacidad). TIEMPO_MAX=8m corta cada paso a los 8
+# minutos, así que el par puede durar hasta ~16 (más que el intervalo de
+# 10). El flock del par evita que se solapen: si la corrida anterior sigue,
+# la nueva se saltea entera (sin aviso en el log) y la próxima retoma.
+*/10 * * * * psiquito flock -n /run/lock/psiquito-pagos.lock bash -c 'TIEMPO_MAX=8m bash "$TAREA" reconciliar_pagos; TIEMPO_MAX=8m bash "$TAREA" limpiar_retenciones'
+
+# Pedido de reconfirmación a los pacientes con turno pendiente mañana.
+# Cada hora, todo el día (decisión del usuario): es idempotente (marca cada
+# turno antes de mandar). Un turno pedido para mañana recibe el mail cuando
+# tiene 12 horas de creado, aunque eso pase de madrugada; así ningún turno
+# se queda sin reconfirmación.
+5 * * * * psiquito bash "$TAREA" enviar_reconfirmaciones
+
+# Series de turnos: mantiene generadas las sesiones hasta 6 meses adelante.
+# Una vez por día alcanza (el horizonte avanza de a un día).
+15 2 * * * psiquito bash "$TAREA" extender_series
+
+# Plan Pro, una vez por día: primero la cotización del dólar y después el
+# ajuste de las suscripciones. Con ";": si la cotización falla, el ajuste
+# corre igual con la última guardada (dentro de PLAN_COTIZACION_MAX_DIAS) y
+# además re-sincroniza con MP.
+0 3 * * * psiquito flock -n /run/lock/psiquito-planes.lock bash -c 'bash "$TAREA" actualizar_cotizacion_dolar; bash "$TAREA" ajustar_suscripciones'
+
+# Renovación de los tokens de Mercado Pago de los profesionales.
+0 4 * * * psiquito bash "$TAREA" renovar_tokens_mp
+
+# Sesiones vencidas: borra las filas de django_session que ya expiraron
+# (las de las cuentas dadas de baja dejan de servir al instante, pero la
+# fila queda hasta que vence; ver docs/PRIVACIDAD.md).
+30 4 * * * psiquito bash "$TAREA" clearsessions
+
+# Backup de la base a S3 (corre como psiquito: pg_dump entra por el socket
+# local con autenticación peer, sin contraseña).
+15 5 * * * psiquito bash /srv/psiquito/app/deploy/backup/backup_db.sh >> /var/log/psiquito/backup_db.log 2>&1
+
+# recifrar_tokens_mp NO se programa: es manual, solo al rotar MP_TOKENS_CLAVE
+# (docs/PAGOS.md, 2.3 y 4.1). Para correrlo a mano:
+#   sudo -u psiquito bash /srv/psiquito/app/deploy/cron/tarea.sh recifrar_tokens_mp --dry-run
+#   sudo -u psiquito bash /srv/psiquito/app/deploy/cron/tarea.sh recifrar_tokens_mp
+# 0 6 * * * psiquito bash "$TAREA" recifrar_tokens_mp

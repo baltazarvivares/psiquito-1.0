@@ -12,9 +12,11 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 
 import os
 import sys
+from email.utils import parseaddr
 from pathlib import Path
 from dotenv import load_dotenv
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, ValidationError
+from django.core.validators import validate_email
 from django.urls import reverse_lazy
 
 from pagos.config import (
@@ -28,6 +30,22 @@ from pagos.config import (
     validar_site_url_produccion,
     validar_site_url_sin_debug,
     validar_statement_descriptor,
+)
+from historia.config import (
+    NOTAS_EDICION_HORAS_MAX,
+    NOTAS_EDICION_HORAS_MIN,
+    validar_claves_notas,
+)
+from planes.config import (
+    validar_casa_dolar,
+    validar_precio_usd,
+    validar_token_opcional,
+    validar_url_cotizacion,
+)
+from usuarios.config import (
+    avisar_datos_legales_faltantes,
+    validar_cuit,
+    validar_email_contacto,
 )
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -90,6 +108,9 @@ INSTALLED_APPS = [
     'turnos',
     'usuarios',
     'pagos',
+    'planes',
+    'administracion',
+    'historia',
 ]
 
 MIDDLEWARE = [
@@ -100,6 +121,8 @@ MIDDLEWARE = [
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
+    # Pide aceptar los términos y la política vigentes (LEGAL_VERSION_*).
+    'usuarios.middleware.AceptacionLegalMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
@@ -150,6 +173,9 @@ DATABASES = {
             "DB_CONN_MAX_AGE", os.getenv("DB_CONN_MAX_AGE", "60"), minimo=0
         ),
         "CONN_HEALTH_CHECKS": True,
+        # Permite usar otra base de test (DB_TEST_NAME) para correr suites en
+        # paralelo; vacío = la de Django (test_<DB_NAME>).
+        "TEST": {"NAME": os.getenv("DB_TEST_NAME", "").strip() or None},
     }
 }
 
@@ -189,6 +215,20 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = 'static/'
+# Destino de `collectstatic`. En producción lo sirve nginx en /static/ (ver
+# deploy/nginx/psiquito.conf); p. ej. STATIC_ROOT=/srv/psiquito/static.
+STATIC_ROOT = Path(os.getenv("STATIC_ROOT", "").strip() or BASE_DIR / "staticfiles")
+# En producción los nombres llevan un hash del contenido (turnos.3f2a….css):
+# nginx los cachea un año y cada deploy cambia el nombre de lo que cambió.
+# Hay que correr `collectstatic` antes de arrancar (sin el manifiesto los
+# links quedan sin hash y nginx no los encuentra). Un archivo que falta no da
+# 500: ver psiquito/estaticos.py. En desarrollo y en los tests, los nombres
+# de siempre.
+if not DEBUG and not EJECUTANDO_TESTS:
+    STORAGES = {
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {"BACKEND": "psiquito.estaticos.EstaticosConHash"},
+    }
 
 
 # Email
@@ -209,13 +249,43 @@ except ValueError as exc:
     raise ImproperlyConfigured("EMAIL_PORT debe ser un número.") from exc
 EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
 EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", False)
-EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "baltajvivares@gmail.com")
+EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "").strip()
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
-DEFAULT_FROM_EMAIL = os.getenv(
-    "DEFAULT_FROM_EMAIL",
-    EMAIL_HOST_USER or "no-reply@localhost",
+# Remitente: DEFAULT_FROM_EMAIL o, si no está, el usuario SMTP cuando es un
+# mail (con Amazon SES el usuario SMTP no es un mail: ahí hay que definirlo).
+DEFAULT_FROM_EMAIL_DEFINIDO = os.getenv("DEFAULT_FROM_EMAIL", "").strip()
+DEFAULT_FROM_EMAIL = (
+    DEFAULT_FROM_EMAIL_DEFINIDO
+    or (EMAIL_HOST_USER if "@" in EMAIL_HOST_USER else "")
+    or "no-reply@localhost"
 )
+# Remitente de los mails de error a ADMINS (mail_admins).
+SERVER_EMAIL = os.getenv("SERVER_EMAIL", "").strip() or DEFAULT_FROM_EMAIL
 EMAIL_TIMEOUT = 10
+
+
+def env_admins(name):
+    """ADMINS: mails separados por coma (cada uno puede ser "Nombre <mail>")."""
+    admins = env_list(name)
+    for admin in admins:
+        _, direccion = parseaddr(admin)
+        try:
+            validate_email(direccion)
+        except ValidationError as exc:
+            raise ImproperlyConfigured(
+                f"{name} tiene un mail inválido. Usá mails separados por coma, "
+                'por ejemplo "Ana <ana@ejemplo.com>,otro@ejemplo.com".'
+            ) from exc
+    return admins
+
+
+# Reciben por mail los errores 500 (con DEBUG desactivado). Vacío = nadie.
+ADMINS = env_admins("ADMINS")
+# El mail del 500 no lleva los valores del POST, el GET, la query string ni
+# las cookies, ni la ruta pedida (hay tokens en la ruta), ni el DETAIL de los errores de
+# la base, ni los settings: ver psiquito/reporte_errores.py.
+DEFAULT_EXCEPTION_REPORTER = "psiquito.reporte_errores.ReporteErrores"
+DEFAULT_EXCEPTION_REPORTER_FILTER = "psiquito.reporte_errores.FiltroReporteErrores"
 
 # Base absoluta para los links de los mails enviados sin request (p. ej. el
 # comando enviar_reconfirmaciones). En producción: https://tu-dominio.
@@ -268,13 +338,9 @@ MP_WEBHOOK_SECRET = os.getenv("MP_WEBHOOK_SECRET", "").strip()
 # panel de MP. MP_TOKENS_CLAVE: una o varias claves Fernet separadas por coma
 # para cifrar los tokens de cada profesional; la primera cifra y todas
 # descifran (para rotarla, agregá la nueva adelante).
-# MP_COMISION_PORCENTAJE: comisión de Psiquito, de 0 (default) a 50.
 MP_CLIENT_ID = os.getenv("MP_CLIENT_ID", "").strip()
 MP_CLIENT_SECRET = os.getenv("MP_CLIENT_SECRET", "").strip()
 MP_TOKENS_CLAVES = validar_claves_tokens(os.getenv("MP_TOKENS_CLAVE", ""))
-MP_COMISION_PORCENTAJE = validar_comision_porcentaje(
-    os.getenv("MP_COMISION_PORCENTAJE", "0")
-)
 # Cobros habilitados = marketplace completo (client id + client secret +
 # webhook secret + clave de tokens). En "prueba" con la configuración a
 # medias quedan apagados y avisa al arrancar (warning con los NOMBRES de las
@@ -282,6 +348,30 @@ MP_COMISION_PORCENTAJE = validar_comision_porcentaje(
 # "produccion" falta cualquiera y no arranca.
 MP_HABILITADO = validar_config_mp(
     MP_ENTORNO, MP_CLIENT_ID, MP_CLIENT_SECRET, MP_WEBHOOK_SECRET, MP_TOKENS_CLAVES
+)
+
+# Notas clínicas (app historia, ver docs/PRIVACIDAD.md). NOTAS_CLAVE: una o
+# varias claves Fernet separadas por coma, DISTINTAS de las de
+# MP_TOKENS_CLAVE; la primera cifra y todas descifran (para rotarla, agregá
+# la nueva adelante y corré recifrar_notas_clinicas). Obligatoria sin DEBUG:
+# no arranca sin ella. En desarrollo y en los tests puede faltar (las
+# pantallas de notas avisan que no están configuradas; los tests usan
+# override_settings). Si se pierde la clave, se pierden las notas.
+# El nombre lleva "KEYS" para que Django lo enmascare en los reportes de
+# error (SafeExceptionReporterFilter oculta los settings con KEY/TOKEN/...).
+NOTAS_FERNET_KEYS = validar_claves_notas(
+    os.getenv("NOTAS_CLAVE", ""),
+    exigir=not DEBUG and not EJECUTANDO_TESTS,
+    claves_mp=MP_TOKENS_CLAVES,
+)
+# Horas desde que se escribe una nota durante las que se puede editar o
+# borrar; después queda fija y solo admite agregados (Ley 26.529: la
+# historia clínica no se altera sin dejar rastro).
+NOTAS_EDICION_HORAS = validar_entero(
+    "NOTAS_EDICION_HORAS",
+    os.getenv("NOTAS_EDICION_HORAS", "24"),
+    minimo=NOTAS_EDICION_HORAS_MIN,
+    maximo=NOTAS_EDICION_HORAS_MAX,
 )
 # Mismo valor: la vinculación de cuentas (OAuth) necesita lo mismo que cobrar.
 MP_MARKETPLACE_CONFIGURADO = MP_HABILITADO
@@ -304,6 +394,51 @@ PAGO_RETENCION_MINUTOS_DEFAULT = validar_entero(
     minimo=RETENCION_MINUTOS_MIN,
     maximo=RETENCION_MINUTOS_MAX,
 )
+# Planes (app planes). La comisión de Psiquito (marketplace_fee) depende del
+# plan del profesional al crear cada cobro: Gratis 3% y Pro 0% por defecto
+# (de 0 a 50, hasta 2 decimales; vacío = el default). El plan Gratis admite
+# hasta PLAN_GRATIS_MAX_PACIENTES pacientes en la cartera.
+PLAN_GRATIS_COMISION_PORCENTAJE = validar_comision_porcentaje(
+    "PLAN_GRATIS_COMISION_PORCENTAJE",
+    os.getenv("PLAN_GRATIS_COMISION_PORCENTAJE", "3"),
+    default="3",
+)
+PLAN_PRO_COMISION_PORCENTAJE = validar_comision_porcentaje(
+    "PLAN_PRO_COMISION_PORCENTAJE",
+    os.getenv("PLAN_PRO_COMISION_PORCENTAJE", "0"),
+    default="0",
+)
+PLAN_GRATIS_MAX_PACIENTES = validar_entero(
+    "PLAN_GRATIS_MAX_PACIENTES",
+    os.getenv("PLAN_GRATIS_MAX_PACIENTES", "15").strip() or "15",
+    minimo=1,
+)
+# Precio del plan Pro en dólares (se cobra en pesos con la cotización del
+# día de PLAN_PRO_DOLAR_CASA, que se consulta en PLAN_DOLAR_API_URL).
+PLAN_PRO_PRECIO_USD = validar_precio_usd(
+    "PLAN_PRO_PRECIO_USD", os.getenv("PLAN_PRO_PRECIO_USD", "10"), default="10"
+)
+PLAN_PRO_DOLAR_CASA = validar_casa_dolar(
+    "PLAN_PRO_DOLAR_CASA", os.getenv("PLAN_PRO_DOLAR_CASA", "oficial"), default="oficial"
+)
+PLAN_DOLAR_API_URL = validar_url_cotizacion(
+    "PLAN_DOLAR_API_URL",
+    os.getenv("PLAN_DOLAR_API_URL", ""),
+    default="https://dolarapi.com/v1/dolares/{casa}",
+)
+# Antigüedad máxima (días) de la última cotización guardada para cobrar el
+# plan Pro: más vieja, no se crean suscripciones ni se ajustan montos.
+PLAN_COTIZACION_MAX_DIAS = validar_entero(
+    "PLAN_COTIZACION_MAX_DIAS",
+    os.getenv("PLAN_COTIZACION_MAX_DIAS", "3").strip() or "3",
+    minimo=1,
+)
+# Access token de la cuenta de MP de Psiquito (cobra las suscripciones Pro).
+# Opcional: sin él se pide uno con client_credentials (MP_CLIENT_ID /
+# MP_CLIENT_SECRET, la cuenta dueña de la aplicación). Ver planes/mp.py.
+MP_PSIQUITO_ACCESS_TOKEN = validar_token_opcional(
+    "MP_PSIQUITO_ACCESS_TOKEN", os.getenv("MP_PSIQUITO_ACCESS_TOKEN", "")
+)
 if not EJECUTANDO_TESTS:
     # Mercado Pago redirige y notifica a SITE_URL, y los mails llevan links a
     # SITE_URL: sin DEBUG (producción) y con MP en producción, https.
@@ -321,7 +456,9 @@ if EMAIL_BACKEND == "django.core.mail.backends.smtp.EmailBackend":
             ("EMAIL_HOST", EMAIL_HOST),
             ("EMAIL_HOST_USER", EMAIL_HOST_USER),
             ("EMAIL_HOST_PASSWORD", EMAIL_HOST_PASSWORD),
-            ("DEFAULT_FROM_EMAIL", DEFAULT_FROM_EMAIL),
+            # Sin DEFAULT_FROM_EMAIL ni un usuario SMTP que sea un mail, el
+            # remitente sería no-reply@localhost y el servidor lo rechazaría.
+            ("DEFAULT_FROM_EMAIL", DEFAULT_FROM_EMAIL_DEFINIDO or "@" in EMAIL_HOST_USER),
         )
         if not value
     ]
@@ -341,6 +478,10 @@ if not DEBUG and not EJECUTANDO_TESTS:
         "SECURE_HSTS_SECONDS", os.getenv("SECURE_HSTS_SECONDS", "31536000"), minimo=0
     )
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    # Pedir la inclusión en la lista de precarga de HSTS de los navegadores
+    # (hstspreload.org). Es difícil de revertir: activarlo solo cuando el
+    # dominio y TODOS sus subdominios sirvan https de forma permanente.
+    SECURE_HSTS_PRELOAD = env_bool("SECURE_HSTS_PRELOAD", False)
     SECURE_CONTENT_TYPE_NOSNIFF = True
     SECURE_REFERRER_POLICY = "same-origin"
     # Detrás de un proxy inverso que termina el TLS (nginx, balanceador),
@@ -369,6 +510,11 @@ LOGGING = {
         "ocultar_secretos_mp": {"()": "pagos.logging_filters.OcultarSecretosMP"},
         "require_debug_true": {"()": "django.utils.log.RequireDebugTrue"},
         "require_debug_false": {"()": "django.utils.log.RequireDebugFalse"},
+        # Los 503 que la app devuelve a propósito no mandan mail (ver
+        # docs/DESPLIEGUE.md, ADMINS).
+        "descartar_503_intencionales": {
+            "()": "psiquito.reporte_errores.DescartarServicioNoDisponible"
+        },
     },
     "handlers": {
         "consola_pagos": {
@@ -386,9 +532,15 @@ LOGGING = {
             "filters": ["require_debug_true", "ocultar_secretos_mp"],
         },
         "mail_admins": {
-            "class": "django.utils.log.AdminEmailHandler",
+            # Sin la ruta pedida (lleva tokens) ni datos del pedido: ver
+            # psiquito/reporte_errores.py.
+            "class": "psiquito.reporte_errores.MailErroresAdmins",
             "level": "ERROR",
-            "filters": ["require_debug_false", "ocultar_secretos_mp"],
+            "filters": [
+                "require_debug_false",
+                "descartar_503_intencionales",
+                "ocultar_secretos_mp",
+            ],
         },
     },
     "root": {
@@ -406,10 +558,53 @@ LOGGING = {
             "level": "WARNING" if EJECUTANDO_TESTS else "INFO",
             "propagate": False,
         },
+        "planes": {
+            "handlers": ["consola_pagos"],
+            "level": "WARNING" if EJECUTANDO_TESTS else "INFO",
+            "propagate": False,
+        },
     },
 }
 
 AUTH_USER_MODEL = 'turnos.Persona'
+
+# Panel del administrador del sitio (/panel-admin/): un único
+# administrador, la cuenta activa con este email (sin distinguir mayúsculas).
+# Vacío = panel deshabilitado (responde 404 a todos).
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
+
+# Textos legales (/privacidad/ y /terminos/, ver docs/PRIVACIDAD.md). Los
+# datos del responsable de la base de datos (Ley 25.326) vienen del .env y
+# nunca se escriben en el código: nombre o razón social, CUIT, domicilio y
+# el mail donde se ejercen los derechos de acceso, rectificación y
+# supresión. Vacíos, las páginas muestran "[completar]"; en producción
+# (DEBUG=false) se avisa al arrancar con un warning que nombra los que faltan.
+LEGAL_RESPONSABLE_NOMBRE = os.getenv("LEGAL_RESPONSABLE_NOMBRE", "").strip()
+LEGAL_RESPONSABLE_CUIT = validar_cuit(
+    "LEGAL_RESPONSABLE_CUIT", os.getenv("LEGAL_RESPONSABLE_CUIT", "")
+)
+LEGAL_RESPONSABLE_DOMICILIO = os.getenv("LEGAL_RESPONSABLE_DOMICILIO", "").strip()
+LEGAL_CONTACTO_EMAIL = validar_email_contacto(
+    "LEGAL_CONTACTO_EMAIL", os.getenv("LEGAL_CONTACTO_EMAIL", "")
+)
+if not DEBUG and not EJECUTANDO_TESTS:
+    avisar_datos_legales_faltantes({
+        "LEGAL_RESPONSABLE_NOMBRE": LEGAL_RESPONSABLE_NOMBRE,
+        "LEGAL_RESPONSABLE_CUIT": LEGAL_RESPONSABLE_CUIT,
+        "LEGAL_RESPONSABLE_DOMICILIO": LEGAL_RESPONSABLE_DOMICILIO,
+        "LEGAL_CONTACTO_EMAIL": LEGAL_CONTACTO_EMAIL,
+    })
+# Versión y fecha de vigencia de cada texto (no son variables de entorno:
+# cambian junto con el texto, en el mismo commit). Subir la versión hace que
+# cada usuario tenga que aceptar la nueva al entrar (usuarios/middleware.py).
+LEGAL_VERSION_PRIVACIDAD = "1.1"
+LEGAL_VIGENCIA_PRIVACIDAD = "2026-12-18"
+LEGAL_VERSION_TERMINOS = "1.1"
+LEGAL_VIGENCIA_TERMINOS = "2026-12-18"
+# Pedir la aceptación de la versión vigente a quien inició sesión. Apagado al
+# correr los tests (sus usuarios de prueba no tienen aceptaciones); los tests
+# del middleware lo prenden con override_settings.
+LEGAL_PEDIR_ACEPTACION = not EJECUTANDO_TESTS
 
 # Inicio de sesión por email (también en el admin), no por nombre de usuario.
 AUTHENTICATION_BACKENDS = ["usuarios.backends.EmailBackend"]

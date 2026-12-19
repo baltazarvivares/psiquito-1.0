@@ -20,6 +20,7 @@ from django.db import OperationalError, transaction
 from django.urls import reverse
 from django.utils import timezone
 
+from planes.services import comision_porcentaje_de
 from turnos.models import Psicologo, Turno
 
 from . import cuentas, mp
@@ -86,18 +87,21 @@ def transicion_permitida(estado_anterior, estado_nuevo):
     )
 
 
-def calcular_comision(monto):
-    """Psiquito's fee for ``monto``: ``MP_COMISION_PORCENTAJE`` percent, half-up to cents."""
-    porcentaje = Decimal(settings.MP_COMISION_PORCENTAJE)
-    return (Decimal(monto) * porcentaje / 100).quantize(CENTAVOS, rounding=ROUND_HALF_UP)
+def calcular_comision(monto, porcentaje):
+    """Psiquito's fee for ``monto``: ``porcentaje`` percent, half-up to cents."""
+    return (Decimal(monto) * Decimal(porcentaje) / 100).quantize(
+        CENTAVOS, rounding=ROUND_HALF_UP
+    )
 
 
 def crear_pago(turno, monto, moneda):
     """Create the "pendiente" payment of ``turno`` (validated with ``full_clean``).
 
     The psychologist is always the appointment's one; amount, currency and
-    Psiquito's fee (``calcular_comision``, sent as ``marketplace_fee``) are
-    fixed now (later changes to the configuration do not affect it).
+    Psiquito's fee (``calcular_comision`` with the percentage of the
+    psychologist's plan right now, ``planes.services.comision_porcentaje_de``;
+    sent as ``marketplace_fee``) are fixed now: later changes to the
+    configuration or the plan do not affect it.
     """
     pago = Pago(
         turno=turno,
@@ -105,7 +109,7 @@ def crear_pago(turno, monto, moneda):
         monto=monto,
         moneda=moneda,
         estado=Pago.ESTADO_PENDIENTE,
-        comision=calcular_comision(monto),
+        comision=calcular_comision(monto, comision_porcentaje_de(turno.psicologo)),
     )
     pago.full_clean()
     pago.save()
@@ -837,6 +841,30 @@ PREFIJO_DEVOLUCION_PEDIDA = "Devolución pedida desde el panel por "
 # que llegue una nueva. Evento sin cambio de estado.
 DETALLE_REVISADO_POR_PROFESIONAL = "Revisado por el profesional."
 MENSAJE_NADA_PARA_REVISAR = "Este pago no tiene nada pendiente de revisión."
+
+# Eventos cuyo ``detalle`` sigue con texto escrito por el profesional (puede
+# nombrar al paciente): en una baja se borra ese texto y queda el prefijo.
+PREFIJOS_CON_TEXTO_LIBRE = (PREFIJO_DEVUELTO_FUERA_MP, DETALLE_REVISADO_POR_PROFESIONAL)
+TEXTO_ELIMINADO_POR_BAJA = "[texto eliminado por baja]"
+
+
+def borrar_textos_libres_de_eventos(pagos):
+    """Replace the free text of the events of ``pagos`` (a queryset) for a baja.
+
+    Only the part typed by the professional (after a prefix of
+    ``PREFIJOS_CON_TEXTO_LIBRE``) is replaced by ``TEXTO_ELIMINADO_POR_BAJA``;
+    the prefix, statuses, amounts, origin and dates stay (the system texts,
+    e.g. the MP refund id, too). Returns how many events changed.
+    """
+    cambiados = 0
+    for prefijo in PREFIJOS_CON_TEXTO_LIBRE:
+        nuevo = f"{prefijo.rstrip()} {TEXTO_ELIMINADO_POR_BAJA}"
+        cambiados += (
+            EventoPago.objects.filter(pago__in=pagos, detalle__startswith=prefijo)
+            .exclude(detalle__in=(prefijo, prefijo.rstrip(), nuevo))
+            .update(detalle=nuevo)
+        )
+    return cambiados
 
 
 def _pesos(valor):

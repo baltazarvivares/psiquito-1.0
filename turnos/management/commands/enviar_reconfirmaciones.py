@@ -72,10 +72,9 @@ class Command(BaseCommand):
         enviados = fallidos = 0
 
         for turno in turnos:
-            descripcion = (
-                f"turno {turno.pk} · {turno.fecha:%d/%m/%Y} {turno.hora:%H:%M} · "
-                f"{turno.paciente} <{turno.paciente.email}>"
-            )
+            # Solo el id: la salida va a /var/log/psiquito/ y el nombre, el
+            # mail y el horario del paciente son datos de salud (Ley 25.326).
+            descripcion = f"turno {turno.pk}"
             if dry_run:
                 self.stdout.write(f"[dry-run] {descripcion}")
                 continue

@@ -41,6 +41,8 @@
     </div>
   {% endif %}
 
+  {% load planes_panel %}{% aviso_cobro_rechazado %}
+
   {# Si el alta desde esta pantalla falló, el formulario va primero. #}
   {% if show_create_form %}
     {% include "turnos/_panel_alta_turno.html" %}
@@ -277,9 +279,14 @@
                       <div><dt>Pago por Mercado Pago</dt><dd>{% if turno.cobro_pagado or turno.estado == 'pendiente' %}{% include "turnos/_cobro_badge.html" %}{% else %}Sin pagar{% endif %}</dd></div>
                     {% endif %}
                     {% if turno.serie %}<div><dt>Serie</dt><dd><span aria-hidden="true">↻</span> {{ turno.serie.etiqueta_sesion }}</dd></div>{% endif %}
+                    {# Si el paciente dio de baja su cuenta, sus datos personales se borraron: no se muestran. #}
+                    {% if turno.paciente.dado_de_baja_en %}
+                    <div><dt>Datos de contacto</dt><dd>Dio de baja su cuenta: sus datos personales se borraron.</dd></div>
+                    {% else %}
                     <div><dt>Teléfono</dt><dd>{% if turno.paciente.telefono %}<a href="tel:{{ turno.paciente.telefono }}">{{ turno.paciente.telefono }}</a>{% else %}—{% endif %}</dd></div>
                     <div><dt>Mail</dt><dd>{% if turno.paciente.email %}<a href="mailto:{{ turno.paciente.email }}">{{ turno.paciente.email }}</a>{% else %}—{% endif %}</dd></div>
                     <div><dt>DNI</dt><dd>{{ turno.paciente.dni|default:"—" }}</dd></div>
+                    {% endif %}
                   </dl>
 
                   <div class="turno-detalle__acciones">

@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <title>Sitio no disponible · Psiquito</title>
+  <!--
+    Página de los errores 502, 503 y 504 que da nginx cuando gunicorn no
+    responde (reinicio, caída, demora). La sirve nginx sin pasar por Django
+    (deploy/nginx/psiquito.conf; deploy.sh la copia a
+    /var/www/psiquito-errores/). Mismo armado que templates/500.html: sin
+    CSS externo ni recursos, los estilos van acá con los valores de los
+    tokens de turnos/static/css/turnos.css.
+  -->
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 32px 16px 48px;
+      background: #FAF7F2;
+      color: #2B2A28;
+      font-family: system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 17px;
+      line-height: 1.6;
+    }
+    .skip-link {
+      position: absolute;
+      left: 16px;
+      top: -100px;
+      padding: 12px 16px;
+      background: #FFFFFF;
+      color: #2B2A28;
+      font-weight: 600;
+      border: 2px solid #2E4F86;
+      border-radius: 8px;
+    }
+    .skip-link:focus { top: 12px; }
+    :focus-visible { outline: 3px solid #2E4F86; outline-offset: 2px; }
+    main:focus { outline: none; }
+    header { text-align: center; margin-bottom: 24px; }
+    .marca { margin: 0; font-size: 24px; font-weight: 600; }
+    .lema { margin: 4px 0 0; color: #57534E; }
+    main { width: 100%; max-width: 460px; }
+    .card {
+      background: #FFFFFF;
+      border: 1px solid #D9D2C7;
+      border-radius: 12px;
+      padding: 32px 24px;
+    }
+    .alert {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      padding: 12px 16px;
+      border: 1px solid #A23B2A;
+      border-left-width: 5px;
+      border-radius: 12px;
+      background: #FBE9E5;
+      color: #A23B2A;
+      font-weight: 500;
+    }
+    .alert__icono { flex: none; font-size: 20px; line-height: 1.3; }
+    h1 { margin: 24px 0 8px; font-size: 30px; font-weight: 600; line-height: 1.3; }
+    .subtitulo { margin: 0 0 16px; color: #57534E; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 52px;
+      padding: 12px 28px;
+      font-size: 20px;
+      font-weight: 600;
+      line-height: 1.3;
+      border-radius: 8px;
+      background: #3F6B5E;
+      color: #FFFFFF;
+      text-decoration: none;
+    }
+    .btn:hover { background: #345A4F; }
+    @media (max-width: 720px) {
+      body { padding: 16px 12px 32px; }
+      .card { padding: 24px 16px; }
+    }
+  </style>
+</head>
+<body>
+  <a href="#contenido" class="skip-link">Saltar al contenido</a>
+
+  <header>
+    <p class="marca">Psiquito</p>
+    <p class="lema">Turnos para psicólogos y sus pacientes</p>
+  </header>
+
+  <main id="contenido" tabindex="-1">
+    <div class="card">
+      <div class="alert">
+        <span class="alert__icono" aria-hidden="true">⚠</span>
+        <span>Sitio no disponible por un momento</span>
+      </div>
+      <h1>Volvemos en unos minutos</h1>
+      <p class="subtitulo">No es un problema tuyo: el sitio se está actualizando o no responde en este momento.</p>
+      <p>Esperá unos minutos y recargá la página. Si estabas guardando algo o pagando un turno, antes de repetirlo fijate si quedó hecho (en tu agenda o en el mail de confirmación).</p>
+      <p><a href="/" class="btn">Ir al inicio</a></p>
+    </div>
+  </main>
+</body>
+</html>

@@ -938,3 +938,27 @@ if (menusAcciones.length) {
 
   actualizar();
 })();
+
+// ---------------------------------------------------------------------------
+// Links que abren un panel desplegable (<details id="...">), p. ej.
+// "Agregar paciente". Sin JS el link solo baja hasta el panel. El foco va al
+// aviso del panel si lo tiene ([data-aviso-panel], p. ej. "llegaste al
+// máximo"), para que se lea antes de completar; si no, al primer campo.
+// ---------------------------------------------------------------------------
+document.querySelectorAll("[data-abrir-panel]").forEach((link) => {
+  const panel = document.getElementById(link.dataset.abrirPanel);
+  if (!panel || panel.tagName !== "DETAILS") {
+    return;
+  }
+  link.addEventListener("click", (evento) => {
+    evento.preventDefault();
+    panel.open = true;
+    panel.scrollIntoView({ block: "start" });
+    const destino =
+      panel.querySelector("[data-aviso-panel]") ||
+      panel.querySelector("input:not([type=hidden]), select, textarea");
+    if (destino) {
+      destino.focus({ preventScroll: true });
+    }
+  });
+});

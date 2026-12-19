@@ -31,6 +31,8 @@
 
       {% include "turnos/_datos_paciente_campos.html" %}
 
+      <p class="secondary-cell">Usamos estos datos solo para gestionar tu turno con {{ psicologo }}. Más información en la <a href="{% url 'usuarios:privacidad' %}" target="_blank" rel="noopener">política de privacidad<span class="visually-hidden"> (se abre en otra pestaña)</span></a>.</p>
+
       <div class="form-actions">
         <button type="submit" class="btn btn-primary">Continuar a confirmar</button>
       </div>

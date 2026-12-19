@@ -1,0 +1,47 @@
+{% extends "base_panel.html" %}
+
+{% block title %}Mi cuenta · Psiquito{% endblock %}
+
+{% block role_badge %}{% include "usuarios/_encabezado_cuenta.html" %}{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Mi cuenta</h1>
+      <p class="page-subtitle">Tus datos personales: qué aceptaste, cómo descargarlos y cómo dar de baja tu cuenta.</p>
+    </div>
+    {% if es_paciente and not es_profesional %}<a href="{% url 'turnos:agenda' %}" class="btn btn-secondary">Volver a Mis turnos</a>{% endif %}
+  </div>
+
+  {% if es_profesional %}{% include "turnos/_nav_psicologo.html" %}{% endif %}
+
+  <section class="card" aria-labelledby="titulo-legal">
+    <h2 class="card__title" id="titulo-legal">Términos y privacidad</h2>
+    {% if ultima_aceptacion %}
+      <p>Aceptaste la política de privacidad (versión {{ ultima_aceptacion.version_privacidad }}) y los términos y condiciones (versión {{ ultima_aceptacion.version_terminos }}) el {{ ultima_aceptacion.aceptada_en|date:"d/m/Y" }} a las {{ ultima_aceptacion.aceptada_en|time:"H:i" }} hs.</p>
+    {% else %}
+      <p>Todavía no hay registro de que hayas aceptado los textos vigentes.</p>
+    {% endif %}
+    <ul class="lista-documentos">
+      <li><a href="{% url 'usuarios:privacidad' %}">Política de privacidad</a></li>
+      <li><a href="{% url 'usuarios:terminos' %}">Términos y condiciones</a></li>
+    </ul>
+  </section>
+
+  <section class="card" aria-labelledby="titulo-mis-datos">
+    <h2 class="card__title" id="titulo-mis-datos">Descargar mis datos</h2>
+    <p>Un archivo (JSON) con todo lo que Psiquito guarda de tu cuenta: tus datos personales, tus turnos, tus pagos y lo que aceptaste.{% if es_profesional %} Tus turnos van con el nombre de cada paciente, pero sin su mail, DNI ni teléfono.{% endif %} No incluye datos internos de Mercado Pago.</p>
+    <p class="secondary-cell" id="ayuda-mis-datos">Podés descargarlo una vez cada {{ minutos_entre_exportaciones }} minutos.</p>
+    <form method="post" action="{% url 'usuarios:descargar_mis_datos' %}">
+      {% csrf_token %}
+      <button type="submit" class="btn btn-secondary" aria-describedby="ayuda-mis-datos"><span aria-hidden="true">⬇</span> Descargar mis datos</button>
+    </form>
+    {% if es_profesional %}<p class="secondary-cell">Para corregir tus datos, andá a <a href="{% url 'turnos:perfil' %}">Mi perfil</a>.</p>{% elif es_paciente %}<p class="secondary-cell">Para corregir tus datos, pedíselo a tu profesional o escribinos (los datos de contacto están en la <a href="{% url 'usuarios:privacidad' %}#derechos">política de privacidad</a>).</p>{% endif %}
+  </section>
+
+  <section class="card card--peligro" aria-labelledby="titulo-baja">
+    <h2 class="card__title" id="titulo-baja">Dar de baja mi cuenta</h2>
+    <p>Borra tus datos personales y cierra la cuenta para siempre. No se puede deshacer.</p>
+    <a href="{% url 'usuarios:baja_cuenta' %}" class="btn btn-danger">Dar de baja mi cuenta…</a>
+  </section>
+{% endblock %}

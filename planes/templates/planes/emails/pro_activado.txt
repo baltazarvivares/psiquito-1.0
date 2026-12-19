@@ -1,0 +1,13 @@
+{% autoescape off %}Hola {{ psicologo.first_name|default:psicologo }},
+
+Tu suscripción al plan Pro de Psiquito quedó activa: ya no pagás comisión por los cobros de tus pacientes y podés tener pacientes ilimitados.
+{% if suscripcion.con_prueba_gratis %}
+El primer mes es de prueba, sin cargo. Después Mercado Pago te cobra $ {{ suscripcion.monto_ars|floatformat:0 }} por mes (el equivalente en pesos de USD {{ suscripcion.precio_usd|floatformat:-2 }}; el monto se actualiza cada mes con la cotización del dólar).
+{% else %}
+Mercado Pago te cobra $ {{ suscripcion.monto_ars|floatformat:0 }} por mes (el equivalente en pesos de USD {{ suscripcion.precio_usd|floatformat:-2 }}; el monto se actualiza cada mes con la cotización del dólar).
+{% endif %}
+Podés ver o cancelar tu suscripción en:
+{{ url_planes }}
+
+Psiquito
+{% endautoescape %}

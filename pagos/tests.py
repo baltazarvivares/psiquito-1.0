@@ -3,6 +3,7 @@ import uuid
 from datetime import date, time
 from decimal import Decimal
 
+from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import IntegrityError, transaction
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -2582,10 +2583,11 @@ class PanelPagosFiltrosTests(_PanelPagosMixin, TestCase):
 
     def test_paginas_del_profesional_con_contador_tienen_tope_de_consultas(self):
         # Detalle del pago (7 hoy, con la cuenta de MP que lo cobró) e inicio de
-        # la agenda (13 hoy, con la nav, el aviso de pagos y la configuración de
-        # cobro + cuenta de MP del "Cobro" del alta rápida, en una consulta): el
-        # contador es una sola consulta en ambas.
-        for url, tope in ((self._url_detalle(), 7), (reverse("turnos:agenda"), 13)):
+        # la agenda (14 hoy, con la nav, el aviso de pagos, el aviso de cobro
+        # rechazado del plan Pro y la configuración de cobro + cuenta de MP del
+        # "Cobro" del alta rápida, en una consulta): el contador es una sola
+        # consulta en ambas.
+        for url, tope in ((self._url_detalle(), 7), (reverse("turnos:agenda"), 14)):
             with self.subTest(url=url):
                 with CaptureQueriesContext(connection) as capturadas:
                     respuesta = self.client.get(url)
@@ -3376,19 +3378,22 @@ class ValidarMarketplaceConfigTests(SimpleTestCase):
         self.assertIn("número 2", str(ctx.exception))
 
     def test_comision_porcentaje(self):
-        self.assertEqual(validar_comision_porcentaje(""), Decimal("0"))
-        self.assertEqual(validar_comision_porcentaje(None), Decimal("0"))
-        self.assertEqual(validar_comision_porcentaje("0"), Decimal("0"))
-        self.assertEqual(validar_comision_porcentaje("7.5"), Decimal("7.50"))
-        self.assertEqual(validar_comision_porcentaje("12.25"), Decimal("12.25"))
-        self.assertEqual(validar_comision_porcentaje("50"), Decimal("50"))
-        self.assertIsInstance(validar_comision_porcentaje("5"), Decimal)
+        nombre = "PLAN_GRATIS_COMISION_PORCENTAJE"
+        self.assertEqual(validar_comision_porcentaje(nombre, ""), Decimal("0"))
+        self.assertEqual(validar_comision_porcentaje(nombre, None), Decimal("0"))
+        self.assertEqual(validar_comision_porcentaje(nombre, " ", default="3"), Decimal("3"))
+        self.assertEqual(validar_comision_porcentaje(nombre, "0"), Decimal("0"))
+        self.assertEqual(validar_comision_porcentaje(nombre, "7.5"), Decimal("7.50"))
+        self.assertEqual(validar_comision_porcentaje(nombre, "12.25"), Decimal("12.25"))
+        self.assertEqual(validar_comision_porcentaje(nombre, "50"), Decimal("50"))
+        self.assertIsInstance(validar_comision_porcentaje(nombre, "5"), Decimal)
 
     def test_comision_porcentaje_invalida(self):
         for valor in ("-1", "50.01", "100", "abc", "5.125", "NaN", "Infinity", "5,5"):
             with self.subTest(valor=valor):
-                with self.assertRaises(ImproperlyConfigured):
-                    validar_comision_porcentaje(valor)
+                with self.assertRaises(ImproperlyConfigured) as ctx:
+                    validar_comision_porcentaje("PLAN_PRO_COMISION_PORCENTAJE", valor)
+                self.assertIn("PLAN_PRO_COMISION_PORCENTAJE", str(ctx.exception))
 
     def test_marketplace_completo(self):
         for entorno in ("prueba", "produccion"):
@@ -3457,7 +3462,9 @@ class ValidarMarketplaceConfigTests(SimpleTestCase):
     def test_settings_expone_las_variables(self):
         from django.conf import settings
 
-        self.assertIsInstance(settings.MP_COMISION_PORCENTAJE, Decimal)
+        self.assertFalse(hasattr(settings, "MP_COMISION_PORCENTAJE"))
+        self.assertIsInstance(settings.PLAN_GRATIS_COMISION_PORCENTAJE, Decimal)
+        self.assertIsInstance(settings.PLAN_PRO_COMISION_PORCENTAJE, Decimal)
         self.assertIsInstance(settings.MP_TOKENS_CLAVES, list)
         self.assertIsInstance(settings.MP_MARKETPLACE_CONFIGURADO, bool)
         self.assertIsInstance(settings.MP_CLIENT_ID, str)
@@ -4918,20 +4925,37 @@ class ComisionTests(_PagoPendienteMixin, TestCase):
     def setUp(self):
         self._crear_reserva_pendiente()
 
-    def test_comision_por_defecto_cero(self):
-        with override_settings(MP_COMISION_PORCENTAJE=Decimal("0")):
-            pago = crear_pago(self.turno, Decimal("5000.00"), "ARS")
-        self.assertEqual(pago.comision, Decimal("0.00"))
+    @override_settings(
+        PLAN_GRATIS_COMISION_PORCENTAJE=Decimal("3.00"),
+        PLAN_PRO_COMISION_PORCENTAJE=Decimal("0.00"),
+    )
+    def test_comision_segun_el_plan_al_crear_el_pago(self):
+        # Plan Gratis (sin suscripción): 3%.
+        pago = crear_pago(self.turno, Decimal("5000.00"), "ARS")
+        self.assertEqual(pago.comision, Decimal("150.00"))
+        # Plan Pro: 0%. El pago anterior conserva su comisión.
+        from planes.models import Suscripcion
 
-    @override_settings(MP_COMISION_PORCENTAJE=Decimal("10.00"))
+        Suscripcion.objects.create(
+            psicologo=self.psicologo, estado=Suscripcion.ESTADO_AUTORIZADA,
+            monto_ars=Decimal("15000"), precio_usd=Decimal("10"),
+            cotizacion_usada=Decimal("1500"),
+        )
+        pro = crear_pago(self.turno, Decimal("5000.00"), "ARS")
+        self.assertEqual(pro.comision, Decimal("0.00"))
+        pago.refresh_from_db()
+        self.assertEqual(pago.comision, Decimal("150.00"))
+
+    @override_settings(PLAN_GRATIS_COMISION_PORCENTAJE=Decimal("10.00"))
     def test_comision_redondeada_y_guardada(self):
-        self.assertEqual(calcular_comision(Decimal("3333.35")), Decimal("333.34"))  # 333.335
-        self.assertEqual(calcular_comision(Decimal("3333.25")), Decimal("333.33"))  # 333.325
+        diez = Decimal("10")
+        self.assertEqual(calcular_comision(Decimal("3333.35"), diez), Decimal("333.34"))  # 333.335
+        self.assertEqual(calcular_comision(Decimal("3333.25"), diez), Decimal("333.33"))  # 333.325
         pago = crear_pago(self.turno, Decimal("3333.35"), "ARS")
         pago.refresh_from_db()
         self.assertEqual(pago.comision, Decimal("333.34"))
 
-    @override_settings(MP_COMISION_PORCENTAJE=Decimal("10.00"))
+    @override_settings(PLAN_GRATIS_COMISION_PORCENTAJE=Decimal("10.00"))
     def test_pago_adicional_sin_comision(self):
         adicional = pagos_services.crear_pago_adicional(
             self.turno, Decimal("5000.00"), "ARS", "777", Pago.ESTADO_A_DEVOLVER,
@@ -4948,7 +4972,7 @@ class DatosPreferenciaMarketplaceTests(_PagoPendienteMixin, TestCase):
         self._crear_reserva_pendiente()
 
     def test_sin_comision_no_manda_marketplace_fee(self):
-        self.assertEqual(self.pago.comision, Decimal("0"))
+        self.pago.comision = Decimal("0")
         self.assertNotIn("marketplace_fee", datos_preferencia(self.pago, vendedor=VENDEDOR))
 
     def test_con_comision_manda_marketplace_fee_en_float(self):
@@ -6069,7 +6093,12 @@ class CobrarParaConfirmarPagosTests(_NotificacionesMPMixin, TestCase):
         self.assertEqual(crear.call_args.kwargs["access_token"], TOKEN_QUE_SE_NOTA)
         self._refrescar()
         self.assertEqual(self.pago.mp_collector_id, VENDEDOR)
-        self.assertEqual(self.pago.comision, pagos_services.calcular_comision(Decimal("5000")))
+        self.assertEqual(
+            self.pago.comision,
+            pagos_services.calcular_comision(
+                Decimal("5000"), settings.PLAN_GRATIS_COMISION_PORCENTAJE
+            ),
+        )
 
     def test_turno_que_ya_empezo_no_se_puede_pagar(self):
         ahora = timezone.make_aware(datetime.combine(self.turno.fecha, self.turno.hora))

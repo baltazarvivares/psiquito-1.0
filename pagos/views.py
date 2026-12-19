@@ -3,6 +3,7 @@ y el panel de pagos del profesional (lista, detalle, devolución, configuración
 
 import json
 import logging
+import re
 
 from django.conf import settings
 from django.contrib import messages
@@ -243,7 +244,17 @@ MAX_DATA_ID = 32
 TIPO_PAGO = "payment"
 # Vinculación / desvinculación de la aplicación por parte de un vendedor.
 TIPO_MP_CONNECT = "mp-connect"
-TIPOS_ACEPTADOS = frozenset({TIPO_PAGO, TIPO_MP_CONNECT})
+# Suscripciones Pro (cuenta de Psiquito, app ``planes``). También se aceptan
+# los nombres de "topic" de las notificaciones IPN.
+TIPO_SUSCRIPCION = "subscription_preapproval"
+TIPO_COBRO_SUSCRIPCION = "subscription_authorized_payment"
+TIPOS_SUSCRIPCION = frozenset({TIPO_SUSCRIPCION, "preapproval"})
+TIPOS_COBRO_SUSCRIPCION = frozenset({TIPO_COBRO_SUSCRIPCION, "authorized_payment"})
+TIPOS_ACEPTADOS = frozenset(
+    {TIPO_PAGO, TIPO_MP_CONNECT} | TIPOS_SUSCRIPCION | TIPOS_COBRO_SUSCRIPCION
+)
+# ``data.id`` de un preapproval: alfanumérico (MP usa hex de 32).
+PATRON_PREAPPROVAL_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _tipo_notificacion(request, cuerpo):
@@ -265,8 +276,10 @@ def webhook(request):
     2. Signature (``x-signature`` / ``x-request-id`` headers and the query's
        ``data.id``, see ``pagos.firma``) missing, wrong or out of
        ``MP_WEBHOOK_TOLERANCIA_SEGUNDOS`` -> 401, nothing else is read.
-    3. Body that is not a JSON object -> 400. Types other than "payment"
-       and "mp-connect" -> 200, ignored.
+    3. Body that is not a JSON object -> 400. Types other than "payment",
+       "mp-connect" and the Pro subscription ones -> 200, ignored.
+    3b. "subscription_preapproval" / "subscription_authorized_payment": see
+       ``_notificacion_suscripcion`` (always Psiquito's token).
     4. "mp-connect": see ``_mp_connect``.
     5. "payment": missing or non-numeric ``data.id`` -> 400. The body is
        never trusted: the seller candidates (query ``vendedor``, which our
@@ -314,6 +327,8 @@ def webhook(request):
         return HttpResponse(status=200)
     if tipo == TIPO_MP_CONNECT:
         return _mp_connect(cuerpo)
+    if tipo in TIPOS_SUSCRIPCION or tipo in TIPOS_COBRO_SUSCRIPCION:
+        return _notificacion_suscripcion(tipo, data_id)
 
     payment_id = firma.normalizar_data_id(data_id)
     if not payment_id.isdigit() or len(payment_id) > MAX_DATA_ID:
@@ -351,6 +366,48 @@ def webhook(request):
         logger.warning("Mercado Pago no conoce el pago %s: notificación ignorada.", payment_id)
     else:
         logger.info("Notificación del pago %s de Mercado Pago: %s.", payment_id, resultado)
+    return HttpResponse(status=200)
+
+
+def _notificacion_suscripcion(tipo, data_id):
+    """A Pro subscription changed (``subscription_preapproval``) or was charged.
+
+    Always asked to Mercado Pago with Psiquito's own token (the
+    subscriptions are charged to Psiquito's account, never a seller's): the
+    query's ``vendedor`` and the body are ignored. Invalid ``data.id`` ->
+    400. Processed, stale, or unknown to MP / to us -> 200 (logged);
+    transient MP error -> 503 and any other MP error (e.g. Psiquito's token
+    rejected) -> 500, so MP retries (``ajustar_suscripciones`` re-syncs
+    daily anyway).
+    """
+    from planes import services as planes_services
+
+    objeto_id = (data_id or "").strip()
+    es_cobro = tipo in TIPOS_COBRO_SUSCRIPCION
+    valido = (
+        objeto_id.isdigit() and len(objeto_id) <= MAX_DATA_ID
+        if es_cobro
+        else bool(PATRON_PREAPPROVAL_ID.match(objeto_id))
+    )
+    if not valido:
+        logger.warning("Notificación de suscripción de Mercado Pago sin data.id válido.")
+        return HttpResponse(status=400)
+    try:
+        if es_cobro:
+            resultado = planes_services.registrar_cobro(objeto_id)
+        else:
+            resultado = planes_services.sincronizar_suscripcion(
+                objeto_id, origen=planes_services.EventoSuscripcion.ORIGEN_WEBHOOK
+            )
+    except mp.ErrorMPTransitorio:
+        return HttpResponse(status=503)
+    except mp.ErrorMPPermanente:
+        logger.error(
+            "No se pudo consultar %s %s a Mercado Pago.",
+            "el cobro de suscripción" if es_cobro else "la suscripción", objeto_id,
+        )
+        return HttpResponse(status=500)
+    logger.info("Notificación %s %s de Mercado Pago: %s.", tipo, objeto_id, resultado)
     return HttpResponse(status=200)
 
 

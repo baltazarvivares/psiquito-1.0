@@ -1,0 +1,11 @@
+# Dependencias DIRECTAS de Psiquito, con los rangos aceptados.
+# No se instala desde acá: lo que se instala (en desarrollo, en la CI y en el
+# servidor) es requirements.txt, con TODAS las versiones fijas (==), incluidas
+# las dependencias de estas. Cómo actualizar: ver README.md, "Dependencias".
+Django>=6.1,<6.2
+python-dotenv>=1.0,<2.0
+mercadopago>=3.7,<4
+cryptography>=44,<47
+psycopg[binary]>=3.2,<4
+# Solo en el servidor (Linux): gunicorn no corre en Windows.
+gunicorn>=27,<28 ; sys_platform != "win32"

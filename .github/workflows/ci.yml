@@ -1,0 +1,112 @@
+# Integración continua: en cada push a main y en cada pull request instala las
+# dependencias fijas (requirements.txt), revisa la configuración y las
+# migraciones y corre la suite completa contra PostgreSQL 18.
+# Sin secretos reales: la SECRET_KEY y la clave de las notas se generan en
+# cada corrida y se descartan; las variables de Mercado Pago quedan vacías
+# (los cobros quedan apagados y los tests mockean MP).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  # Todos los PR, también los apilados sobre otra rama.
+  pull_request:
+
+permissions:
+  contents: read
+
+# Un push nuevo a la misma rama o PR cancela la corrida anterior.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    # La suite tarda ~25 min en una máquina de desarrollo.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12: el del servidor (Ubuntu 24.04). 3.14: el de desarrollo.
+        python-version: ["3.12", "3.14"]
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          # Solo para la base descartable de la CI. El usuario es superusuario
+          # del contenedor, así que puede crear la base de tests.
+          POSTGRES_USER: psiquito
+          POSTGRES_PASSWORD: psiquito-ci
+          POSTGRES_DB: psiquito
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U psiquito -d psiquito"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Lo mínimo para que settings arranque (ver .env.example). No hay .env
+      # en la CI: todo lo demás toma su valor por defecto.
+      DB_NAME: psiquito
+      DB_USER: psiquito
+      DB_PASSWORD: psiquito-ci
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Generar claves de prueba
+        # Claves nuevas en cada corrida, solo para esta CI (nunca las del .env).
+        run: |
+          secret_key="$(python -c 'from django.core.management.utils import get_random_secret_key as g; print(g())')"
+          notas_clave="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$notas_clave"
+          echo "SECRET_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "NOTAS_CLAVE_CI=$notas_clave" >> "$GITHUB_ENV"
+
+      - name: Chequeo de la configuración (como en producción)
+        # Con DEBUG=false settings exige SITE_URL https y NOTAS_CLAVE. Mismo
+        # chequeo que deploy/deploy.sh (paso 3) más el `check` común.
+        env:
+          DEBUG: "false"
+          SITE_URL: https://ci.psiquito.invalid
+          ALLOWED_HOSTS: ci.psiquito.invalid
+        run: |
+          export NOTAS_CLAVE="$NOTAS_CLAVE_CI"
+          python manage.py check
+          python manage.py check --deploy --fail-level ERROR
+
+      - name: Migraciones al día
+        # Falla si algún cambio de modelos no tiene su migración.
+        env:
+          DEBUG: "false"
+          SITE_URL: https://ci.psiquito.invalid
+          ALLOWED_HOSTS: ci.psiquito.invalid
+        run: |
+          export NOTAS_CLAVE="$NOTAS_CLAVE_CI"
+          python manage.py makemigrations --check --dry-run
+
+      - name: Tests (en serie)
+        # Sin --parallel (necesitaría tblib). `manage.py test` no exige
+        # SITE_URL ni NOTAS_CLAVE: los tests que usan las notas las fijan con
+        # override_settings.
+        run: python manage.py test --noinput

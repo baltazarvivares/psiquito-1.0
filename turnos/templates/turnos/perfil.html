@@ -70,4 +70,9 @@
       {% include "turnos/_editar_link_agenda.html" %}
     {% endwith %}
   </section>
+  <section class="card" aria-labelledby="titulo-mi-cuenta">
+    <h2 class="card__title" id="titulo-mi-cuenta">Tus datos y tu cuenta</h2>
+    <p>Descargá una copia de tus datos, revisá los términos que aceptaste o pedí la baja de tu cuenta.</p>
+    <a href="{% url 'usuarios:mi_cuenta' %}" class="btn btn-secondary">Ir a Mi cuenta</a>
+  </section>
 {% endblock %}

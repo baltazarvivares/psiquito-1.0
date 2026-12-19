@@ -1,0 +1,127 @@
+{% extends "administracion/base.html" %}
+{% load administracion_tags %}
+
+{% block title %}Profesionales · Administración · Psiquito{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <div>
+      <h1>Profesionales</h1>
+      <p class="page-subtitle">Las cuentas de profesionales, su plan y su actividad. De los pacientes solo se muestran cantidades.</p>
+    </div>
+    <div class="form-actions">
+      <a href="{% url 'administracion:configuracion' %}" class="btn btn-secondary">Límite de altas de pacientes</a>
+      <a href="{% url 'administracion:bajas' %}" class="btn btn-secondary">Bajas de cuentas</a>
+    </div>
+  </div>
+
+  <section class="card" aria-labelledby="titulo-profesionales">
+    <div class="card__header">
+      <h2 class="card__title" id="titulo-profesionales">Cuentas de profesionales</h2>
+    </div>
+
+    <form method="get" action="{{ request.path }}" class="filters-bar admin-filtros" role="search" aria-label="Buscar profesionales" novalidate>
+      {% with field=form.q %}
+        <div class="field">
+          <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+          <input type="search" name="{{ field.html_name }}" id="{{ field.auto_id }}" value="{{ field.value|default_if_none:'' }}" maxlength="100" autocomplete="off"{% if field.errors %} aria-invalid="true" aria-describedby="{{ field.auto_id }}-error"{% endif %}>
+          {% if field.errors %}
+            <div class="field-error" id="{{ field.auto_id }}-error" data-para="{{ field.auto_id }}">{{ field.errors|striptags }}</div>
+          {% endif %}
+        </div>
+      {% endwith %}
+      {% with field=form.estado %}
+        <div class="field">
+          <label for="{{ field.id_for_label }}">{{ field.label }}</label>
+          {{ field }}
+        </div>
+      {% endwith %}
+      <div class="form-actions form-actions--en-linea">
+        <button type="submit" class="btn btn-primary">Buscar</button>
+        {% if busqueda or estado_filtro %}
+          <a href="{{ request.path }}" class="btn btn-secondary">Limpiar filtros</a>
+        {% endif %}
+      </div>
+    </form>
+
+    <p class="admin-resumen">
+      <strong>{{ pagina.paginator.count }} profesional{{ pagina.paginator.count|pluralize:"es" }}</strong>{% if busqueda %} que coincide{{ pagina.paginator.count|pluralize:"n" }} con «{{ busqueda }}»{% endif %}{% if estado_filtro %} en estado «{{ etiqueta_filtro }}»{% endif %}{% if pagina.paginator.num_pages > 1 %} · página {{ pagina.number }} de {{ pagina.paginator.num_pages }}{% endif %}
+    </p>
+
+    {% if filas %}
+      <div class="table-wrap admin-tabla-wrap">
+        <table class="tabla-admin tabla-admin--apilable" role="table">
+          <caption id="caption-profesionales">
+            Profesionales, ordenados por fecha de alta: los más nuevos primero.
+          </caption>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">Nombre</th>
+              <th scope="col" role="columnheader">Email</th>
+              <th scope="col" role="columnheader">Plan/estado</th>
+              <th scope="col" role="columnheader" class="tabla-admin__numero">Alta</th>
+              <th scope="col" role="columnheader" class="tabla-admin__numero">Turnos</th>
+              <th scope="col" role="columnheader" class="tabla-admin__numero">Pacientes</th>
+              <th scope="col" role="columnheader" class="tabla-admin__numero">Comisión</th>
+              <th scope="col" role="columnheader">Acciones</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            {% for psicologo, estado in filas %}
+              <tr role="row">
+                <th scope="row" role="rowheader" data-label="Nombre"><a href="{% url 'administracion:profesional' psicologo.pk %}{{ sufijo_ficha }}"{% if not psicologo.get_full_name %} class="tabla-admin__sin-nombre"{% endif %}>{{ psicologo|nombre_profesional }}</a></th>
+                <td role="cell" data-label="Email" class="tabla-admin__email">{{ psicologo.email }}</td>
+                <td role="cell" data-label="Plan/estado">
+                  {% include "administracion/_estado.html" %}
+                </td>
+                <td role="cell" data-label="Alta" class="tabla-admin__numero">{{ psicologo.date_joined|date:"d/m/Y" }}</td>
+                <td role="cell" data-label="Turnos" class="tabla-admin__numero">{{ psicologo.cantidad_turnos }}</td>
+                <td role="cell" data-label="Pacientes" class="tabla-admin__numero">{{ psicologo.cantidad_pacientes }}</td>
+                <td role="cell" data-label="Comisión" class="tabla-admin__numero">
+                  {{ estado.comision|floatformat:"-2" }}&nbsp;%
+                  {% if estado.comision_personalizada %}<span class="estado-admin__detalle secondary-cell">Personalizada</span>{% endif %}
+                </td>
+                <td role="cell" class="tabla-admin__acciones">
+                  <a href="{% url 'administracion:profesional' psicologo.pk %}{{ sufijo_ficha }}" class="btn btn-secondary btn-sm">Ver y modificar<span class="visually-hidden">&nbsp;la cuenta de {% firstof psicologo.get_full_name psicologo.email %}</span></a>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      {% if paginas %}
+        <nav class="paginacion paginacion-admin" aria-label="Páginas de profesionales">
+          <p class="paginacion__actual">Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}</p>
+          <ul class="paginacion-admin__lista">
+            {% if pagina.has_previous %}
+              <li><a class="paginacion-admin__link" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ pagina.previous_page_number }}" rel="prev"><span aria-hidden="true">←</span> Anterior</a></li>
+            {% endif %}
+            {% for numero in paginas %}
+              {% if numero == elipsis %}
+                <li aria-hidden="true"><span class="paginacion-admin__elipsis">…</span></li>
+              {% elif numero == pagina.number %}
+                <li><a class="paginacion-admin__link" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ numero }}" aria-current="page"><span class="visually-hidden">Página </span>{{ numero }}</a></li>
+              {% else %}
+                <li><a class="paginacion-admin__link" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ numero }}"><span class="visually-hidden">Página </span>{{ numero }}</a></li>
+              {% endif %}
+            {% endfor %}
+            {% if pagina.has_next %}
+              <li><a class="paginacion-admin__link" href="?{% if parametros %}{{ parametros }}&amp;{% endif %}pagina={{ pagina.next_page_number }}" rel="next">Siguiente <span aria-hidden="true">→</span></a></li>
+            {% endif %}
+          </ul>
+        </nav>
+      {% endif %}
+    {% else %}
+      <div class="empty-state" role="status">
+        {% if busqueda or estado_filtro %}
+          <strong>No hay profesionales que coincidan{% if busqueda %} con «{{ busqueda }}»{% endif %}{% if estado_filtro %} en estado «{{ etiqueta_filtro }}»{% endif %}.</strong>
+          <p>Probá con otra búsqueda o tocá «Limpiar filtros».</p>
+        {% else %}
+          <strong>Todavía no hay profesionales registrados.</strong>
+          <p>Cuando un profesional cree su cuenta, va a aparecer acá.</p>
+        {% endif %}
+      </div>
+    {% endif %}
+  </section>
+{% endblock %}
